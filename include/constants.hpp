@@ -17,6 +17,12 @@ inline constexpr const char *IR_EMITTER_PATH =
     "/usr/local/bin/linux-enable-ir-emitter";
 
 inline constexpr size_t MAX_USERNAME_LENGTH = 32;
+inline constexpr size_t MAX_LABEL_LENGTH = 32;
+inline constexpr size_t SFACE_EMBEDDING_DIM = 128;
+inline constexpr int YUNET_FACE_SCORE_INDEX = 14;
+inline constexpr int IR_EMITTER_VERSION_TIMEOUT_MS = 2000;
+inline constexpr int IR_EMITTER_TRIGGER_TIMEOUT_MS = 5000;
+inline constexpr int IR_BURST_RETRY_ATTEMPTS = 2;
 inline constexpr int SECURE_FILE_MODE = 0600;
 inline constexpr double RGB_CHANNELS = 3.0;
 inline constexpr uid_t DEFAULT_MIN_UID = 1000;
