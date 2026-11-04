@@ -1,4 +1,5 @@
 #pragma once
+#include "constants.hpp"
 #include "../common/resources.hpp"
 #include "../common/user_lookup.hpp"
 
@@ -60,7 +61,9 @@ enumerateCameras(const ICameraBackend &backend);
 enumerateCameras();
 
 // Helpers
-[[nodiscard]] std::string getIREmitterVersion(std::string_view path);
+[[nodiscard]] std::string getIREmitterVersion(
+    std::string_view path,
+    int timeout_ms = linuxcampam::IR_EMITTER_VERSION_TIMEOUT_MS);
 
 // Computes ms remaining until deadline.
 // Clamps to [0, INT_MAX] to prevent infinite poll() blocks.
@@ -73,6 +76,8 @@ poll_remaining_ms(std::chrono::steady_clock::time_point deadline,
 
 // Security Utils
 [[nodiscard]] bool isValidUsername(std::string_view username);
+[[nodiscard]] bool isValidLabel(std::string_view label);
+[[nodiscard]] bool isValidEmbedding(const std::vector<float> &embedding);
 [[nodiscard]] std::optional<std::filesystem::path> getHomeDir(uid_t uid);
 
 } // namespace linuxcampam
