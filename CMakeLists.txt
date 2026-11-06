@@ -244,6 +244,7 @@ if(TARGET gtest)
         tests/test_presence_actions.cpp
         tests/test_deadline_worker.cpp
         tests/test_camera_frames.cpp
+        tests/test_utils.cpp
     )
     
     # The tests link against the service_core library to test internal logic without
