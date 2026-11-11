@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -17,6 +18,11 @@ inline constexpr size_t kMaxCameraPathLength = 256;
 struct CameraPathInfo {
   std::string canonical_path;
   int device_id = -1;
+};
+
+struct DevicePathOps {
+  std::function<std::optional<std::string>(std::string_view)> canonicalize;
+  std::function<std::optional<mode_t>(std::string_view)> stat_mode;
 };
 
 // Check if string matches /dev/video[0-9]+
@@ -88,31 +94,49 @@ struct CameraPathInfo {
 // Resolves a camera path (canonicalizing symlinks if present and existing).
 // If require_char_device is true, verifies that the target node exists and is S_ISCHR.
 [[nodiscard]] inline std::optional<CameraPathInfo> resolveCameraPath(
-    std::string_view raw_path, bool require_char_device = false) {
+    std::string_view raw_path, bool require_char_device = false,
+    const DevicePathOps *ops = nullptr) {
   if (!isValidCameraPath(raw_path)) {
     return std::nullopt;
   }
 
-  std::error_code ec;
-  fs::path p(raw_path);
-
-  // If path exists on filesystem, canonicalize symlinks
-  if (fs::exists(p, ec)) {
-    fs::path canonical = fs::canonical(p, ec);
-    if (ec) {
+  std::optional<std::string> canon_opt;
+  if (ops && ops->canonicalize) {
+    canon_opt = ops->canonicalize(raw_path);
+  } else {
+    std::error_code ec;
+    fs::path p(raw_path);
+    const auto status = fs::status(p, ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) {
       return std::nullopt;
     }
+    if (!ec && fs::exists(status)) {
+      fs::path canonical = fs::canonical(p, ec);
+      if (ec) {
+        return std::nullopt;
+      }
+      canon_opt = canonical.string();
+    }
+  }
 
-    struct stat st {};
-    if (stat(canonical.c_str(), &st) != 0) {
-      return std::nullopt;
+  if (canon_opt.has_value()) {
+    const std::string &canon_str = *canon_opt;
+    std::optional<mode_t> mode;
+    if (ops && ops->stat_mode) {
+      mode = ops->stat_mode(canon_str);
+    } else {
+      struct stat st {};
+      if (stat(canon_str.c_str(), &st) == 0) {
+        mode = st.st_mode;
+      }
     }
 
-    if (require_char_device && !S_ISCHR(st.st_mode)) {
+    if (!mode.has_value()) {
       return std::nullopt;
     }
-
-    std::string canon_str = canonical.string();
+    if (require_char_device && !S_ISCHR(*mode)) {
+      return std::nullopt;
+    }
     if (!isStandardVideoDeviceString(canon_str)) {
       return std::nullopt;
     }
