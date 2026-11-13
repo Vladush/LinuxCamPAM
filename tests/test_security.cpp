@@ -112,13 +112,45 @@ TEST(SecurityTest, ResolveCameraPathValidation) {
   // Non-existent device fails when require_char_device = true
   EXPECT_FALSE(resolveCameraPath("/dev/video9999", true).has_value());
 
-  // Regular file is rejected by require_char_device = true
-  std::string tmp_pattern = "/tmp/fake_cam_XXXXXX";
-  int fd = mkstemp(tmp_pattern.data());
-  ASSERT_GE(fd, 0);
-  close(fd);
-  EXPECT_FALSE(resolveCameraPath(tmp_pattern, true).has_value());
-  unlink(tmp_pattern.c_str());
+  // Regular file (non-char device) is rejected by require_char_device = true
+  linuxcampam::DevicePathOps reg_file_ops;
+  reg_file_ops.canonicalize = [](std::string_view p) -> std::optional<std::string> {
+    return std::string(p);
+  };
+  reg_file_ops.stat_mode = [](std::string_view) -> std::optional<mode_t> {
+    return static_cast<mode_t>(S_IFREG | 0600);
+  };
+  EXPECT_FALSE(resolveCameraPath("/dev/video0", true, &reg_file_ops).has_value());
+
+  // Character device passes require_char_device = true
+  linuxcampam::DevicePathOps char_dev_ops = reg_file_ops;
+  char_dev_ops.stat_mode = [](std::string_view) -> std::optional<mode_t> {
+    return static_cast<mode_t>(S_IFCHR | 0660);
+  };
+  auto char_res = resolveCameraPath("/dev/video0", true, &char_dev_ops);
+  ASSERT_TRUE(char_res.has_value());
+  EXPECT_EQ(char_res->canonical_path, "/dev/video0");
+  EXPECT_EQ(char_res->device_id, 0);
+
+  // Symlink escaping outside /dev/video* is rejected even if target is a char device
+  linuxcampam::DevicePathOps escape_ops = char_dev_ops;
+  escape_ops.canonicalize = [](std::string_view) -> std::optional<std::string> {
+    return std::string("/etc/passwd");
+  };
+  EXPECT_FALSE(
+      resolveCameraPath("/dev/v4l/by-id/usb-cam-index0", true, &escape_ops)
+          .has_value());
+
+  // Persistent udev symlink resolving to /dev/video4 char device succeeds
+  linuxcampam::DevicePathOps udev_ops = char_dev_ops;
+  udev_ops.canonicalize = [](std::string_view) -> std::optional<std::string> {
+    return std::string("/dev/video4");
+  };
+  auto udev_res =
+      resolveCameraPath("/dev/v4l/by-id/usb-cam-index0", true, &udev_ops);
+  ASSERT_TRUE(udev_res.has_value());
+  EXPECT_EQ(udev_res->canonical_path, "/dev/video4");
+  EXPECT_EQ(udev_res->device_id, 4);
 }
 
 TEST(SecurityTest, ConfigPathValidation) {
@@ -176,36 +208,27 @@ TEST(SecurityTest, EmbeddingNaNAndInfValues) {
   EXPECT_FALSE(std::isinf(embedding.at(2)));
 }
 
-// Helper to check if embedding is valid (no NaN/Inf)
-bool isValidEmbedding(const std::vector<float> &emb) {
-  if (emb.size() != kEmbeddingDim)
-    return false;
-  return std::none_of(emb.begin(), emb.end(), [](float v) {
-    return std::isnan(v) || std::isinf(v);
-  });
-}
-
 TEST(SecurityTest, EmbeddingValidation) {
   constexpr size_t kWrongDim = 64;
   constexpr size_t kSpecialIndex = 50;
 
   // Valid embedding
   std::vector<float> valid(kEmbeddingDim, kDefaultEmbeddingVal);
-  EXPECT_TRUE(isValidEmbedding(valid));
+  EXPECT_TRUE(linuxcampam::isValidEmbedding(valid));
 
   // Wrong size
   std::vector<float> wrong_size(kWrongDim, kDefaultEmbeddingVal);
-  EXPECT_FALSE(isValidEmbedding(wrong_size));
+  EXPECT_FALSE(linuxcampam::isValidEmbedding(wrong_size));
 
   // Contains NaN
   std::vector<float> with_nan(kEmbeddingDim, kDefaultEmbeddingVal);
   with_nan.at(kSpecialIndex) = std::numeric_limits<float>::quiet_NaN();
-  EXPECT_FALSE(isValidEmbedding(with_nan));
+  EXPECT_FALSE(linuxcampam::isValidEmbedding(with_nan));
 
   // Contains Inf
   std::vector<float> with_inf(kEmbeddingDim, kDefaultEmbeddingVal);
   with_inf.at(kSpecialIndex) = std::numeric_limits<float>::infinity();
-  EXPECT_FALSE(isValidEmbedding(with_inf));
+  EXPECT_FALSE(linuxcampam::isValidEmbedding(with_inf));
 }
 
 // ============================================================================
