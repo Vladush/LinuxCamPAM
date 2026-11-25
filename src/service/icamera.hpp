@@ -3,6 +3,7 @@
 #include "constants.hpp"
 
 #include <opencv2/opencv.hpp>
+#include <string_view>
 
 class ICamera {
 public:

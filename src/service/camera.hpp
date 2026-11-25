@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../common/device_validator.hpp"
 #include "constants.hpp"
 #include "icamera.hpp"
 
@@ -7,15 +8,20 @@
 #include <functional>
 #include <memory>
 #include <opencv2/opencv.hpp>
+#include <optional>
 #include <string>
 #include <string_view>
 
-namespace fs = std::filesystem;
-
 class ICameraSession {
 public:
+  ICameraSession() = default;
   virtual ~ICameraSession() = default;
-  virtual bool open(std::string_view path, int device_id) = 0;
+  ICameraSession(const ICameraSession &) = delete;
+  ICameraSession &operator=(const ICameraSession &) = delete;
+  ICameraSession(ICameraSession &&) = delete;
+  ICameraSession &operator=(ICameraSession &&) = delete;
+
+  virtual bool open(std::string_view path) = 0;
   [[nodiscard]] virtual bool isOpened() const = 0;
   [[nodiscard]] virtual bool detectExposureSupport(std::string_view path) = 0;
   virtual bool read(cv::Mat &frame) = 0;
@@ -29,11 +35,13 @@ public:
 class Camera : public ICamera {
 public:
   using SessionFactory = std::function<std::unique_ptr<ICameraSession>()>;
+  using DeviceResolver = std::function<
+      std::optional<linuxcampam::CameraPathInfo>(std::string_view)>;
 
   explicit Camera(std::string_view device_path, bool is_ir = false,
-                  const fs::path &ir_cmd_path = "",
-                  bool ambient_subtraction = false,
-                  SessionFactory session_factory = nullptr);
+                  const std::filesystem::path &ir_cmd_path = "",
+                  SessionFactory session_factory = nullptr,
+                  DeviceResolver device_resolver = nullptr);
   ~Camera() override;
 
   // Delete copy/move to enforce unique ownership (Rule of 5)
@@ -60,24 +68,28 @@ public:
     return supports_manual_exposure_;
   }
 
-  void setAmbientSubtraction(bool enabled) { ambient_subtraction_ = enabled; }
-  [[nodiscard]] bool ambientSubtraction() const { return ambient_subtraction_; }
-
   void setSessionFactory(SessionFactory factory) {
     session_factory_ = std::move(factory);
+  }
+
+  void setIrEmitterTimeoutMs(int timeout_ms) {
+    if (timeout_ms > 0) {
+      ir_emitter_timeout_ms_ = timeout_ms;
+    }
   }
 
 private:
   std::string raw_device_path_;
   std::string device_path;
-  fs::path ir_emitter_path_;
-  int device_id = -1;
+  std::filesystem::path ir_emitter_path_;
   bool is_ir_camera = false;
   bool supports_manual_exposure_ = false;
-  bool ambient_subtraction_ = false;
+  int ir_emitter_timeout_ms_ = linuxcampam::IR_EMITTER_TRIGGER_TIMEOUT_MS;
   SessionFactory session_factory_;
+  DeviceResolver device_resolver_;
 
   [[nodiscard]] std::unique_ptr<ICameraSession> createSession() const;
+  [[nodiscard]] std::optional<linuxcampam::CameraPathInfo> resolveDevice() const;
   bool openAndWarmup(ICameraSession &session);
   cv::Mat captureSingleOnSession(ICameraSession &session);
   cv::Mat captureAverageOnSession(ICameraSession &session, int num_frames);
