@@ -65,23 +65,39 @@ HardwareManager::~HardwareManager() noexcept {
 }
 
 bool HardwareManager::seize_sensor() {
-    if (!write_sysfs((sys_i2c_path_ / i2c_address / "power" / "wakeup").string(), "disabled")) {
-        return false;
-    }
+    if (seized_) return true;
     if (!resolve_hid_device()) return false;
     resolve_current_driver();
-    
-    // The existing driver (e.g., hid-sensor-hub) is NOT unbound and hid-generic is not forced.
-    // hid-generic rejects sensor hubs, and hidraw supports concurrent access natively.
-    // The driver currently bound to the device will continue providing the hidraw node.
 
+    const auto wakeup = sys_i2c_path_ / i2c_address / "power" / "wakeup";
+    std::string original;
+    {
+        std::ifstream file(wakeup);
+        if (!(file >> original) || (original != "enabled" && original != "disabled")) {
+            hid_id.clear();
+            previous_hid_driver.clear();
+            return false;
+        }
+    }
+    if (!write_sysfs(wakeup.string(), "disabled")) {
+        hid_id.clear();
+        previous_hid_driver.clear();
+        return false;
+    }
+    original_wakeup_ = std::move(original);
+    seized_ = true;
     return true;
 }
 
 void HardwareManager::release_sensor() {
-    if (hid_id.empty()) return;
-    // Drivers are no longer unbound/bound, so just restore power/wakeup state
-    (void)write_sysfs((sys_i2c_path_ / i2c_address / "power" / "wakeup").string(), "enabled");
+    if (!seized_) return;
+    const auto wakeup = sys_i2c_path_ / i2c_address / "power" / "wakeup";
+    if (original_wakeup_ && write_sysfs(wakeup.string(), *original_wakeup_)) {
+        seized_ = false;
+        original_wakeup_.reset();
+        hid_id.clear();
+        previous_hid_driver.clear();
+    }
 }
 
 std::optional<std::string> HardwareManager::get_hidraw_node() const {
