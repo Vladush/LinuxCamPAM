@@ -1,11 +1,22 @@
 #include "../src/HardwareManager.hpp"
-#include <gtest/gtest.h>
 #include <filesystem>
 #include <fstream>
+#include <gtest/gtest.h>
+#include <string>
+#include <sys/stat.h>
 #include <system_error>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
+
+namespace {
+std::string readWakeupFile(const fs::path &wakeup_path) {
+  std::ifstream in(wakeup_path);
+  std::string val;
+  in >> val;
+  return val;
+}
+} // namespace
 
 class HardwareManagerTest : public ::testing::Test {
 private:
@@ -20,14 +31,24 @@ protected:
   fs::path get_sys_hid() const { return sys_hid_; }
   fs::path get_dev_dir() const { return dev_dir_; }
 
+  fs::path setupMockI2cDevice(const std::string &addr,
+                              const std::string &initial_wakeup) const {
+    fs::path device_dir = sys_i2c_ / addr;
+    fs::create_directories(device_dir / "power");
+    std::ofstream(device_dir / "power" / "wakeup") << initial_wakeup;
+    fs::create_directories(device_dir / "0018:ABCD:1234.0001");
+    return device_dir / "power" / "wakeup";
+  }
+
   void SetUp() override {
     std::error_code ec;
-    temp_dir_ = fs::temp_directory_path() / ("linuxcampam_hw_test_" + std::to_string(getpid()));
+    temp_dir_ = fs::temp_directory_path() /
+                ("linuxcampam_hw_test_" + std::to_string(getpid()));
     fs::remove_all(temp_dir_, ec);
     fs::create_directories(temp_dir_ / "sys/bus/i2c/devices");
     fs::create_directories(temp_dir_ / "sys/bus/hid/devices");
     fs::create_directories(temp_dir_ / "dev");
-    
+
     sys_i2c_ = temp_dir_ / "sys/bus/i2c/devices";
     sys_hid_ = temp_dir_ / "sys/bus/hid/devices";
     dev_dir_ = temp_dir_ / "dev";
@@ -41,7 +62,6 @@ protected:
 
 TEST_F(HardwareManagerTest, ConstructorAndDestructor) {
   HardwareManager hm("test_addr", get_sys_i2c(), get_sys_hid(), get_dev_dir());
-  // Destructor should not throw
 }
 
 TEST_F(HardwareManagerTest, SeizeSensorFailsIfPathMissing) {
@@ -49,16 +69,71 @@ TEST_F(HardwareManagerTest, SeizeSensorFailsIfPathMissing) {
   EXPECT_FALSE(hm.seize_sensor());
 }
 
-TEST_F(HardwareManagerTest, SeizeSensorSucceedsWithMockDirs) {
-  fs::path device_dir = get_sys_i2c() / "test_addr";
-  fs::create_directories(device_dir / "power");
-  
-  std::ofstream(device_dir / "power" / "wakeup") << "enabled";
+TEST_F(HardwareManagerTest, SeizeAndReleaseRestoresOriginalEnabledAndDisabled) {
+  for (const std::string initial : {"enabled", "disabled"}) {
+    SCOPED_TRACE(initial);
+    const fs::path wakeup = setupMockI2cDevice("addr_" + initial, initial);
+    {
+      HardwareManager hm("addr_" + initial, get_sys_i2c(), get_sys_hid(),
+                         get_dev_dir());
+      EXPECT_TRUE(hm.seize_sensor());
+      EXPECT_EQ(readWakeupFile(wakeup), "disabled");
+      // Idempotent second seize succeeds without altering state
+      EXPECT_TRUE(hm.seize_sensor());
+      EXPECT_EQ(readWakeupFile(wakeup), "disabled");
+    }
+    EXPECT_EQ(readWakeupFile(wakeup), initial);
+  }
+}
 
-  fs::create_directories(device_dir / "0018:ABCD:1234.0001");
+TEST_F(HardwareManagerTest, SeizeFailureDoesNotCacheSuccessOrHidId) {
+  if (geteuid() == 0) {
+    GTEST_SKIP() << "chmod 0444 does not block writes for root";
+  }
+  const fs::path wakeup = setupMockI2cDevice("ro_addr", "enabled");
+  ASSERT_EQ(chmod(wakeup.c_str(), 0444), 0);
+  struct RestorePerms {
+    fs::path p;
+    ~RestorePerms() { chmod(p.c_str(), 0644); }
+    RestorePerms(const RestorePerms &) = delete;
+    RestorePerms &operator=(const RestorePerms &) = delete;
+    RestorePerms(RestorePerms &&) = delete;
+    RestorePerms &operator=(RestorePerms &&) = delete;
+  } restore{wakeup};
 
-  HardwareManager hm("test_addr", get_sys_i2c(), get_sys_hid(), get_dev_dir());
+  fs::create_directories(get_sys_hid() / "0018:ABCD:1234.0001" / "hidraw" /
+                         "hidraw0");
+
+  HardwareManager hm("ro_addr", get_sys_i2c(), get_sys_hid(), get_dev_dir());
+  EXPECT_FALSE(hm.seize_sensor());
+  EXPECT_FALSE(hm.get_hidraw_node().has_value());
+  EXPECT_EQ(readWakeupFile(wakeup), "enabled");
+
+  // Second attempt must still fail rather than returning cached success
+  EXPECT_FALSE(hm.seize_sensor());
+  EXPECT_FALSE(hm.get_hidraw_node().has_value());
+}
+
+TEST_F(HardwareManagerTest, ReleaseFailureKeepsSeizedStateUntilRestoreSucceeds) {
+  const fs::path wakeup = setupMockI2cDevice("restore_addr", "enabled");
+
+  HardwareManager hm("restore_addr", get_sys_i2c(), get_sys_hid(),
+                     get_dev_dir());
+  ASSERT_TRUE(hm.seize_sensor());
+  EXPECT_EQ(readWakeupFile(wakeup), "disabled");
+
+  // Replace wakeup with a directory so restore write fails
+  fs::remove(wakeup);
+  fs::create_directory(wakeup);
+  hm.release_sensor();
+  // Still seized because restore failed
   EXPECT_TRUE(hm.seize_sensor());
+
+  // Restore regular file and retry release
+  fs::remove(wakeup);
+  std::ofstream(wakeup) << "disabled";
+  hm.release_sensor();
+  EXPECT_EQ(readWakeupFile(wakeup), "enabled");
 }
 
 TEST_F(HardwareManagerTest, GetHidrawNodeReturnsNoneIfMissing) {
@@ -67,10 +142,7 @@ TEST_F(HardwareManagerTest, GetHidrawNodeReturnsNoneIfMissing) {
 }
 
 TEST_F(HardwareManagerTest, GetHidrawNodeSucceeds) {
-  fs::path device_dir = get_sys_i2c() / "test_addr";
-  fs::create_directories(device_dir / "power");
-  std::ofstream(device_dir / "power" / "wakeup") << "enabled";
-  fs::create_directories(device_dir / "0018:ABCD:1234.0001");
+  setupMockI2cDevice("test_addr", "enabled");
 
   HardwareManager hm("test_addr", get_sys_i2c(), get_sys_hid(), get_dev_dir());
   EXPECT_TRUE(hm.seize_sensor());
