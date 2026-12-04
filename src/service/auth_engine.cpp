@@ -9,6 +9,8 @@
 #include "logger.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
@@ -61,6 +63,17 @@ static std::optional<json> loadUserJsonSafe(const fs::path& user_file) {
   }
 }
 
+static std::optional<std::string> tryGetEntryLabel(const json &entry) {
+  if (!entry.is_object()) {
+    return std::nullopt;
+  }
+  const auto it = entry.find("label");
+  if (it == entry.end() || !it->is_string()) {
+    return std::nullopt;
+  }
+  return it->get<std::string>();
+}
+
 inline void gpuSync(bool do_flush, int delay_ms) {
   if (do_flush && cv::ocl::useOpenCL()) {
     try {
@@ -91,10 +104,8 @@ inline std::string getModelVersion(const fs::path &model_path) {
 // Tests can override this later using setCameraFactory().
 AuthEngine::AuthEngine() {
   camera_factory_ = [this](const Configuration::CameraDefinition &def) {
-    bool ambient_sub = def.ambient_subtraction.value_or(config.ir_ambient_subtraction);
     return std::make_unique<Camera>(def.path, def.type == "ir",
-                                    config.ir_emitter_path.string(),
-                                    ambient_sub);
+                                    config.ir_emitter_path.string());
   };
 }
 AuthEngine::~AuthEngine() {}
@@ -335,6 +346,9 @@ cv::Mat AuthEngine::detectFaces(const cv::Mat &frame, cv::Mat &out_faces) {
 int AuthEngine::generateEmbedding(const cv::Mat &frame,
                                   std::vector<float> &out_embedding,
                                   cv::Mat &out_aligned_face) {
+  out_embedding.clear();
+  out_aligned_face.release();
+
   if (frame.empty())
     return 0;
 
@@ -344,12 +358,18 @@ int AuthEngine::generateEmbedding(const cv::Mat &frame,
   }
 
   cv::Mat faces;
-  cv::Mat bgr = detectFaces(frame, faces);
+  cv::Mat bgr;
+  try {
+    bgr = detectFaces(frame, faces);
+  } catch (const cv::Exception &e) {
+    log_error("generateEmbedding: Detection failed: " + std::string(e.what()));
+    return 0;
+  }
   if (bgr.empty())
     return 0;
 
-  int num_faces = faces.rows;
-  if (num_faces == 0) {
+  const int num_faces = faces.rows;
+  if (faces.empty() || num_faces <= 0) {
     linuxcampam::FrameMetrics metrics = linuxcampam::evaluateFrame(frame);
     log_warn("Profiling: Detection complete. 0 faces found above threshold (" +
              std::to_string(config.detection_threshold) +
@@ -359,14 +379,22 @@ int AuthEngine::generateEmbedding(const cv::Mat &frame,
     return 0;
   }
 
-  constexpr int FACE_SCORE_INDEX = 14;
-  float best_score = faces.at<float>(0, FACE_SCORE_INDEX);
+  if (faces.cols <= linuxcampam::YUNET_FACE_SCORE_INDEX ||
+      faces.type() != CV_32F) {
+    log_error("generateEmbedding: Unexpected detector output shape/type");
+    return 0;
+  }
+
+  const float best_score =
+      faces.at<float>(0, linuxcampam::YUNET_FACE_SCORE_INDEX);
+  if (!std::isfinite(best_score)) {
+    log_warn("generateEmbedding: Non-finite detector score");
+    return 0;
+  }
+
   log_info("Profiling: Detection complete. Faces: " + std::to_string(num_faces) +
            " | Best score: " + std::to_string(best_score) +
            " | Threshold: " + std::to_string(config.detection_threshold));
-
-  if (num_faces < 1)
-    return 0;
 
   log_debug("Profiling: About to align and recognize");
 
@@ -379,9 +407,19 @@ int AuthEngine::generateEmbedding(const cv::Mat &frame,
     log_debug("Profiling: Recognition complete");
     gpuSync(config.gpu_flush, config.gpu_throttle_ms);
 
-    if (!emb_mat.empty()) {
-      emb_mat.reshape(1, 1).copyTo(out_embedding);
+    if (emb_mat.empty() || emb_mat.type() != CV_32F ||
+        emb_mat.total() != linuxcampam::SFACE_EMBEDDING_DIM) {
+      log_warn("generateEmbedding: Unexpected recognizer output shape/type");
+      return;
     }
+
+    std::vector<float> candidate;
+    emb_mat.reshape(1, 1).copyTo(candidate);
+    if (!linuxcampam::isValidEmbedding(candidate)) {
+      log_warn("generateEmbedding: Non-finite or invalid embedding generated");
+      return;
+    }
+    out_embedding = std::move(candidate);
   };
 
   try {
@@ -394,12 +432,32 @@ int AuthEngine::generateEmbedding(const cv::Mat &frame,
       fallbackToCPU();
       if (!recognizer) {
         log_error("generateEmbedding: Failed to switch to CPU recognizer");
+        out_embedding.clear();
+        out_aligned_face.release();
         return 0;
       }
-      run_recognition();
+      try {
+        run_recognition();
+      } catch (const cv::Exception &cpu_e) {
+        log_error("generateEmbedding: CPU recognition fallback failed: " +
+                  std::string(cpu_e.what()));
+        out_embedding.clear();
+        out_aligned_face.release();
+        return 0;
+      }
     } else {
-      throw;
+      log_error("generateEmbedding: Recognition failed: " +
+                std::string(e.what()));
+      out_embedding.clear();
+      out_aligned_face.release();
+      return 0;
     }
+  }
+
+  if (!linuxcampam::isValidEmbedding(out_embedding)) {
+    out_embedding.clear();
+    out_aligned_face.release();
+    return 0;
   }
 
   return num_faces;
@@ -494,7 +552,7 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
         return result;
       }
       if (config.policy == Configuration::AuthPolicy::ADAPTIVE &&
-          ac.config.mandatory) {
+          (ac.config.mandatory || ac.config.type == "ir")) {
         log_warn("Critical Mandatory Camera " + id + " failed. Abort.");
         result.reason = "Mandatory Camera " + id + " failed";
         return result;
@@ -516,7 +574,7 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
           return result;
         }
         if (config.policy == Configuration::AuthPolicy::ADAPTIVE &&
-            ac.config.mandatory) {
+            (ac.config.mandatory || ac.config.type == "ir")) {
           log_warn("Mandatory Camera " + id + " is too dark. Failing.");
           result.reason = "Mandatory Camera " + id + " too dark";
           return result;
@@ -532,21 +590,43 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
     std::string emb_key = "embedding_" + ac.config.type;
     std::vector<std::vector<float>> all_embeddings;
 
+    auto try_add_embedding = [&](const json &data_node, std::string_view entry_label) {
+      if (!data_node.is_array()) {
+        log_warn("Skipping non-array embedding '" + std::string(entry_label) +
+                 "' for " + std::string(username));
+        return;
+      }
+      try {
+        auto vec = data_node.get<std::vector<float>>();
+        if (!linuxcampam::isValidEmbedding(vec)) {
+          log_warn("Skipping malformed embedding '" + std::string(entry_label) +
+                   "' for " + std::string(username));
+          return;
+        }
+        all_embeddings.push_back(std::move(vec));
+      } catch (const json::exception &e) {
+        log_warn("Skipping unreadable embedding '" + std::string(entry_label) +
+                 "' for " + std::string(username) + ": " + e.what());
+      }
+    };
+
     if (j.contains(emb_array_key) && j.at(emb_array_key).is_array()) {
       for (const auto &entry : j.at(emb_array_key)) {
-        if (entry.contains("data")) {
-          all_embeddings.push_back(entry.at("data").get<std::vector<float>>());
+        if (entry.is_object() && entry.contains("data")) {
+          const std::string entry_label =
+              tryGetEntryLabel(entry).value_or("unknown");
+          try_add_embedding(entry.at("data"), entry_label);
         }
       }
     } else if (j.contains(emb_key)) {
-      all_embeddings.push_back(j.at(emb_key).get<std::vector<float>>());
+      try_add_embedding(j.at(emb_key), "legacy");
     }
 
     if (all_embeddings.empty()) {
       if (callback)
         callback(id, frame, false, 0.0f, "No embeddings found");
       failures++;
-      if (ac.config.mandatory) mandatory_failures++;
+      if ((ac.config.mandatory || ac.config.type == "ir")) mandatory_failures++;
       continue;
     }
 
@@ -560,7 +640,7 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
       return result;
     }
 
-    if (num_faces >= 1) {
+    if (num_faces >= 1 && linuxcampam::isValidEmbedding(curr_emb_vec)) {
       if (num_faces > 1) {
         log_warn("Multiple faces detected (" + std::to_string(num_faces) +
                  "), using largest.");
@@ -571,17 +651,35 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
                 curr_emb.ptr<float>());
 
       float best_camera_score = 0.0f;
+      bool match_failed = false;
 
-      // Match against all embeddings
-      // Using direct match logic for efficiency
-      for (auto &emb_vec : all_embeddings) {
-        // A non-const reference is used to avoid const_cast since cv::Mat constructor requires a non-const pointer.
-        // cv::FaceRecognizerSF::match treats inputs as read-only. Avoids allocations per embedding.
-        cv::Mat emb_ref(1, static_cast<int>(emb_vec.size()), CV_32F, emb_vec.data());
-        float score = static_cast<float>(recognizer->match(
-            curr_emb, emb_ref, cv::FaceRecognizerSF::FR_COSINE));
-        if (score > best_camera_score)
-          best_camera_score = score;
+      try {
+        for (auto &emb_vec : all_embeddings) {
+          if (emb_vec.size() != curr_emb_vec.size()) {
+            continue;
+          }
+          // Non-const pointer required by cv::Mat view; recognizer->match treats inputs read-only.
+          cv::Mat emb_ref(1, static_cast<int>(emb_vec.size()), CV_32F, emb_vec.data());
+          const float score = static_cast<float>(recognizer->match(
+              curr_emb, emb_ref, cv::FaceRecognizerSF::FR_COSINE));
+          if (!std::isfinite(score)) {
+            log_warn("Ignoring non-finite similarity score on camera " + id);
+            continue;
+          }
+          if (score > best_camera_score)
+            best_camera_score = score;
+        }
+      } catch (const cv::Exception &e) {
+        log_error("Recognizer match failed on camera " + id + ": " + e.what());
+        match_failed = true;
+      }
+
+      if (match_failed) {
+        failures++;
+        if ((ac.config.mandatory || ac.config.type == "ir")) mandatory_failures++;
+        if (callback)
+          callback(id, frame, false, 0.0f, "Match failed");
+        continue;
       }
 
       if (best_camera_score > overall_best_score)
@@ -592,7 +690,7 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
         successes++;
       } else {
         failures++;
-        if (ac.config.mandatory) mandatory_failures++;
+        if ((ac.config.mandatory || ac.config.type == "ir")) mandatory_failures++;
       }
 
       if (callback)
@@ -602,7 +700,7 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
     } else {
       any_no_face = true;
       failures++;
-      if (ac.config.mandatory) mandatory_failures++;
+      if ((ac.config.mandatory || ac.config.type == "ir")) mandatory_failures++;
       if (callback)
         callback(id, frame, false, 0.0f, "NO_FACE_DETECTED");
     }
@@ -867,7 +965,8 @@ AuthEngine::enrollUser(std::string_view username) {
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 bool AuthEngine::setLabel(std::string_view username,
                           std::string_view label) {
-  if (!linuxcampam::isValidUsername(username))
+  if (!linuxcampam::isValidUsername(username) ||
+      !linuxcampam::isValidLabel(label))
     return false;
 
   fs::path user_file = config.users_dir / (std::string(username) + ".json");
@@ -888,13 +987,13 @@ bool AuthEngine::setLabel(std::string_view username,
 
       auto &arr = j.at(emb_array_key);
       auto it = std::find_if(arr.begin(), arr.end(), [&](const json &entry) {
-        return entry.value("label", "") == label;
+        return tryGetEntryLabel(entry) == label;
       });
 
       if (it != arr.end()) {
-        it->at("data") = embedding_data;
-        it->at("created") = std::time(nullptr);
-        it->at("model_version") = getModelVersion(recognition_model_path);
+        it->update({{"data", embedding_data},
+                    {"created", std::time(nullptr)},
+                    {"model_version", getModelVersion(recognition_model_path)}});
       } else {
         if (config.max_embeddings > 0 &&
             arr.size() >= static_cast<size_t>(config.max_embeddings)) {
@@ -929,17 +1028,54 @@ bool AuthEngine::setLabel(std::string_view username,
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 bool AuthEngine::trainUser(std::string_view username,
                            std::string_view label, bool create_new) {
-  if (!ensureModelsLoaded())
-    return false;
   if (!linuxcampam::isValidUsername(username)) {
     log_warn("Security Warn: Invalid username string: " + std::string(username));
     return false;
   }
+
+  const std::string effective_label = create_new && label.empty()
+      ? "trained_" + std::to_string(std::time(nullptr)) : std::string(label);
+  constexpr size_t kMaxLegacyLabelLength = 256;
+  const bool has_control_char = std::any_of(
+      effective_label.begin(), effective_label.end(), [](char c) {
+        return std::iscntrl(static_cast<unsigned char>(c)) != 0;
+      });
+  if (effective_label.empty() ||
+      effective_label.size() > kMaxLegacyLabelLength || has_control_char) {
+    return false;
+  }
+  if (create_new && !linuxcampam::isValidLabel(effective_label)) {
+    return false;
+  }
+
   fs::path user_file = config.users_dir / (std::string(username) + ".json");
   auto j_opt = loadUserJsonSafe(user_file);
   if (!j_opt)
     return false;
   json j = *j_opt;
+
+  if (!create_new && !linuxcampam::isValidLabel(effective_label)) {
+    const bool matches_existing = std::any_of(
+        active_cameras.begin(), active_cameras.end(), [&](const ActiveCamera &ac) {
+          const std::string emb_array_key = "embeddings_" + ac.config.type;
+          if (j.contains(emb_array_key) && j.at(emb_array_key).is_array()) {
+            const auto &arr = j.at(emb_array_key);
+            if (std::any_of(arr.begin(), arr.end(), [&](const json &entry) {
+                  return tryGetEntryLabel(entry) == effective_label;
+                })) {
+              return true;
+            }
+          }
+          const std::string legacy_key = "embedding_" + ac.config.type;
+          return effective_label == "default" && j.contains(legacy_key);
+        });
+    if (!matches_existing) {
+      return false;
+    }
+  }
+
+  if (!ensureModelsLoaded())
+    return false;
 
   bool updated_any = false;
 
@@ -972,33 +1108,49 @@ bool AuthEngine::trainUser(std::string_view username,
     auto &arr = j.at(emb_array_key);
 
     if (create_new) {
-      // Add as new embedding
       if (config.max_embeddings > 0 &&
           arr.size() >=
               static_cast<size_t>(config.max_embeddings)) {
         log_warn("Max embeddings reached for " + std::string(username));
         return false;
       }
-      std::string entry_label = label.empty()
-                                    ? "trained_" + std::to_string(std::time(nullptr))
-                                    : std::string(label);
       arr.push_back({
-          {"label", entry_label},
+          {"label", effective_label},
           {"data", new_vec},
-          {"created", std::time(nullptr)}
+          {"created", std::time(nullptr)},
+          {"model_version", getModelVersion(recognition_model_path)}
       });
-      log_info("Train: Added new embedding '" + entry_label + "'");
+      log_info("Train: Added new embedding '" + effective_label + "'");
       updated_any = true;
     } else {
-      // Refine existing label (average)
       auto it = std::find_if(arr.begin(), arr.end(),
-                             [&label](const json &entry) { return entry.value("label", "") == label; });
+                             [&effective_label](const json &entry) {
+                               return tryGetEntryLabel(entry) == effective_label;
+                             });
       if (it != arr.end()) {
         auto &entry = *it;
-        std::vector<float> old_vec = entry.at("data").get<std::vector<float>>();
+        if (!entry.contains("data") || !entry.at("data").is_array()) {
+          log_warn("Train: Existing embedding '" + effective_label +
+                   "' has invalid data; skipping.");
+          continue;
+        }
+        std::vector<float> old_vec;
+        try {
+          old_vec = entry.at("data").get<std::vector<float>>();
+        } catch (const json::exception &e) {
+          log_warn("Train: Failed to read existing embedding '" +
+                   effective_label + "': " + e.what());
+          continue;
+        }
+        if (!linuxcampam::isValidEmbedding(old_vec) ||
+            old_vec.size() != new_vec.size()) {
+          log_warn("Train: Existing embedding '" + effective_label +
+                   "' failed validation; skipping.");
+          continue;
+        }
+
         cv::Mat old_emb(1, static_cast<int>(old_vec.size()), CV_32F,
                         old_vec.data());
-        // Reconstruct new_emb from vector
         cv::Mat new_emb(1, static_cast<int>(new_vec.size()), CV_32F,
                         new_vec.data());
 
@@ -1006,18 +1158,31 @@ bool AuthEngine::trainUser(std::string_view username,
         cv::normalize(avg, avg);
         std::vector<float> avg_vec;
         avg.reshape(1, 1).copyTo(avg_vec);
-        entry.at("data") = avg_vec;
-        entry.at("created") = std::time(nullptr);
-        log_info("Train: Refined embedding '" + std::string(label) + "'");
+        if (!linuxcampam::isValidEmbedding(avg_vec)) {
+          log_warn("Train: Normalized embedding invalid for '" +
+                   effective_label + "'; skipping.");
+          continue;
+        }
+        entry.update({{"data", avg_vec}, {"created", std::time(nullptr)},
+                      {"model_version", getModelVersion(recognition_model_path)}});
+        log_info("Train: Refined embedding '" + effective_label + "'");
         updated_any = true;
       } else {
-        // Create new if label doesn't exist
+        if (!linuxcampam::isValidLabel(effective_label)) {
+          return false;
+        }
+        if (config.max_embeddings > 0 &&
+            arr.size() >= static_cast<size_t>(config.max_embeddings)) {
+          log_warn("Max embeddings reached for " + std::string(username));
+          return false;
+        }
         arr.push_back({
-            {"label", label},
+            {"label", effective_label},
             {"data", new_vec},
-            {"created", std::time(nullptr)}
+            {"created", std::time(nullptr)},
+            {"model_version", getModelVersion(recognition_model_path)}
         });
-        log_info("Train: Created new embedding '" + std::string(label) + "'");
+        log_info("Train: Created new embedding '" + effective_label + "'");
         updated_any = true;
       }
     }
@@ -1048,15 +1213,15 @@ AuthEngine::listEmbeddings(std::string_view username) {
     std::string emb_array_key = "embeddings_" + ac.config.type;
     if (j.contains(emb_array_key) && j.at(emb_array_key).is_array()) {
       for (const auto &entry : j.at(emb_array_key)) {
-        if (entry.contains("label")) {
-          unique_labels.insert(entry.at("label").get<std::string>());
+        if (auto lbl = tryGetEntryLabel(entry)) {
+          unique_labels.insert(*lbl);
         }
       }
     }
     // Check legacy format
     std::string emb_key = "embedding_" + ac.config.type;
     if (j.contains(emb_key)) {
-      unique_labels.insert("default (legacy)");
+      unique_labels.insert("default");
     }
   }
   return {unique_labels.begin(), unique_labels.end()};
@@ -1065,7 +1230,12 @@ AuthEngine::listEmbeddings(std::string_view username) {
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 bool AuthEngine::removeEmbedding(std::string_view username,
                                  std::string_view label) {
-  if (!linuxcampam::isValidUsername(username))
+  constexpr size_t kMaxLegacyLabelLength = 256;
+  const bool has_control_char = std::any_of(label.begin(), label.end(), [](char c) {
+    return std::iscntrl(static_cast<unsigned char>(c)) != 0;
+  });
+  if (!linuxcampam::isValidUsername(username) || label.empty() ||
+      label.size() > kMaxLegacyLabelLength || has_control_char)
     return false;
 
   fs::path user_file = config.users_dir / (std::string(username) + ".json");
@@ -1077,10 +1247,11 @@ bool AuthEngine::removeEmbedding(std::string_view username,
   bool removed = false;
   for (auto &ac : active_cameras) {
     std::string emb_array_key = "embeddings_" + ac.config.type;
-    if (j.contains(emb_array_key) && j.at(emb_array_key).is_array()) {
-      auto &arr = j.at(emb_array_key);
+    if (j.contains(emb_array_key) || j.contains("embedding_" + ac.config.type)) {
+      auto &arr = embeddingArray(j, ac.config.type);
+      if (!arr.is_array()) return false;
       for (auto it = arr.begin(); it != arr.end();) {
-        if (it->contains("label") && it->at("label") == label) {
+        if (tryGetEntryLabel(*it) == label) {
           it = arr.erase(it);
           removed = true;
         } else {
