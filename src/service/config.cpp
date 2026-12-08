@@ -60,6 +60,35 @@ inline std::optional<bool> parse_bool(std::string_view str) {
   return config_parser::parse_bool_strict(str);
 }
 
+std::string normalize_hdr_mode(std::string_view key, std::string_view val) {
+  if (val == "on" || val == "auto" || val == "off") {
+    return std::string(val);
+  }
+  if (auto b = config_parser::parse_bool_strict(val)) {
+    return *b ? "on" : "off";
+  }
+  throw std::invalid_argument("Invalid value for " + std::string(key) + ": " +
+                              std::string(val) + " (expected: on, auto, off)");
+}
+
+void reject_deferred_ambient_setting(std::string_view key, std::string_view val,
+                                     bool is_deprecated) {
+  auto b = config_parser::parse_bool_strict(val);
+  if (!b) {
+    throw std::invalid_argument("Invalid boolean for " + std::string(key) +
+                                ": " + std::string(val));
+  }
+  if (*b) {
+    throw std::invalid_argument(
+        std::string(key) +
+        " is deferred and not supported in this release; must be false or omitted");
+  }
+  if (is_deprecated) {
+    log_warn("[Config] " + std::string(key) +
+             " is deprecated; use Capture.ir_ambient_subtraction");
+  }
+}
+
 } // namespace
 
 bool Configuration::load(const fs::path &config_path,
@@ -177,14 +206,7 @@ void Configuration::parse_ini_into_self(
 
   // Capture Settings (Global)
   if (ini.count("Capture.enroll_hdr")) {
-    std::string val = get("Capture.enroll_hdr");
-    if (val == "on" || val == "auto" || val == "off") {
-      enroll_hdr = val;
-    } else if (auto b = config_parser::parse_bool_strict(val)) {
-      enroll_hdr = *b ? "on" : "off";
-    } else {
-      throw std::invalid_argument("Invalid value for Capture.enroll_hdr: " + val + " (expected: on, auto, off)");
-    }
+    enroll_hdr = normalize_hdr_mode("Capture.enroll_hdr", get("Capture.enroll_hdr"));
   }
   if (ini.count("Capture.enroll_averaging"))
     enroll_averaging = get_bool("Capture.enroll_averaging", "false");
@@ -200,11 +222,7 @@ void Configuration::parse_ini_into_self(
                                   linuxcampam::MIN_AVERAGE_FRAMES,
                                   linuxcampam::MAX_AVERAGE_FRAMES);
 
-  // Validate all recognized aliases for ir_ambient_subtraction.
   // Ambient subtraction is deferred in this release; requests to enable it are rejected.
-  std::optional<bool> parsed_ambient_subtraction;
-  std::string primary_key_found;
-
   const std::array<std::pair<const char *, bool>, 3> ambient_aliases = {{
       {"Capture.ir_ambient_subtraction", false},
       {"Hardware.ir_ambient_subtraction", true},
@@ -213,30 +231,9 @@ void Configuration::parse_ini_into_self(
 
   for (const auto &[key, is_deprecated] : ambient_aliases) {
     if (ini.count(key)) {
-      std::string val = get(key);
-      auto b = config_parser::parse_bool_strict(val);
-      if (!b) {
-        throw std::invalid_argument("Invalid boolean for " + std::string(key) + ": " + val);
-      }
-      if (*b) {
-        throw std::invalid_argument(std::string(key) +
-            " is deferred and not supported in this release; must be false or omitted");
-      }
-      if (is_deprecated) {
-        log_warn("[Config] " + std::string(key) +
-                 " is deprecated; use Capture.ir_ambient_subtraction");
-      }
-      if (parsed_ambient_subtraction && *parsed_ambient_subtraction != *b) {
-        throw std::invalid_argument("Conflicting settings for " + primary_key_found +
-                                    " and " + std::string(key));
-      }
-      parsed_ambient_subtraction = b;
-      if (primary_key_found.empty()) {
-        primary_key_found = key;
-      }
+      reject_deferred_ambient_setting(key, get(key), is_deprecated);
     }
   }
-  ir_ambient_subtraction = parsed_ambient_subtraction.value_or(false);
 
   // Cameras
   std::string cam_names = get("Cameras.names", "");
@@ -255,19 +252,14 @@ void Configuration::parse_ini_into_self(
       def.path = path_str;
       def.type = get("Camera." + id + ".type", "generic");
       def.min_brightness = get_int("Camera." + id + ".min_brightness", "0", 0, kMaxBrightness);
-      def.mandatory = get_bool("Camera." + id + ".mandatory", "false");
+      def.mandatory = get_bool("Camera." + id + ".mandatory",
+                               def.type == "ir" ? "true" : "false");
+      if (policy == AuthPolicy::ADAPTIVE && def.type == "ir" && !def.mandatory) {
+        throw std::invalid_argument("Adaptive policy requires IR camera " + id);
+      }
       if (ini.count("Camera." + id + ".enroll_hdr")) {
-        std::string raw = get("Camera." + id + ".enroll_hdr");
-        if (raw == "on" || raw == "auto" || raw == "off" || raw == "true" || raw == "false") {
-          def.enroll_hdr = raw;
-        } else {
-          std::string msg = "Invalid value for Camera.";
-          msg += id;
-          msg += ".enroll_hdr: ";
-          msg += raw;
-          msg += " (expected: on, auto, off)";
-          throw std::invalid_argument(msg);
-        }
+        const std::string key = "Camera." + id + ".enroll_hdr";
+        def.enroll_hdr = normalize_hdr_mode(key, get(key));
       }
       if (ini.count("Camera." + id + ".enroll_averaging")) {
         std::string raw = get("Camera." + id + ".enroll_averaging");
@@ -288,22 +280,8 @@ void Configuration::parse_ini_into_self(
             linuxcampam::MIN_AVERAGE_FRAMES, linuxcampam::MAX_AVERAGE_FRAMES);
       }
       if (ini.count("Camera." + id + ".ambient_subtraction")) {
-        std::string raw = get("Camera." + id + ".ambient_subtraction");
-        if (auto b = config_parser::parse_bool_strict(raw)) {
-          if (*b) {
-            std::string msg = "Camera.";
-            msg += id;
-            msg += ".ambient_subtraction is deferred and not supported in this release; must be false or omitted";
-            throw std::invalid_argument(msg);
-          }
-          def.ambient_subtraction = false;
-        } else {
-          std::string msg = "Invalid boolean for Camera.";
-          msg += id;
-          msg += ".ambient_subtraction: ";
-          msg += raw;
-          throw std::invalid_argument(msg);
-        }
+        const std::string key = "Camera." + id + ".ambient_subtraction";
+        reject_deferred_ambient_setting(key, get(key), false);
       }
 
       camera_defs.push_back(def);
@@ -488,11 +466,8 @@ std::string Configuration::toString() const {
     if (!cam.enroll_hdr.empty()) {
       ss << "    Enroll HDR: " << cam.enroll_hdr << "\n";
     }
-    if (cam.type == "ir" || cam.ambient_subtraction.has_value()) {
-      bool amb = cam.ambient_subtraction.value_or(ir_ambient_subtraction);
-      ss << "    Ambient Subtraction: " << (amb ? "Enabled" : "Disabled (deferred)") << "\n";
-    }
     if (cam.type == "ir") {
+      ss << "    Ambient Subtraction: Disabled (deferred)\n";
       std::string ir_ver =
           linuxcampam::getIREmitterVersion(ir_emitter_path.string());
       if (!ir_ver.empty()) {

@@ -40,7 +40,6 @@ public:
     std::string enroll_hdr = "";
     std::optional<bool> enroll_averaging = std::nullopt;
     std::optional<int> enroll_average_frames = std::nullopt;
-    std::optional<bool> ambient_subtraction = std::nullopt;
   };
 
   // Data Members
@@ -65,7 +64,6 @@ public:
   int enroll_average_frames = DEFAULT_ENROLL_AVG_FRAMES;
   bool verify_averaging = false;
   int verify_average_frames = DEFAULT_VERIFY_AVG_FRAMES;
-  bool ir_ambient_subtraction = false;
 
   ProximitySensorMode proximity_sensor = ProximitySensorMode::AUTO;
   std::string proximity_sensor_id = "ITE8353";
