@@ -38,11 +38,26 @@ constexpr int SOCKET_PERMS = 0666; // File permissions for the UNIX socket (worl
 constexpr int BACKLOG = 5; // Maximum length of the pending connections queue for the socket
 constexpr int kClientIpcTimeoutMs = 2000;
 constexpr int kWorkerPollIntervalMs = 1000;
+
+std::string joinTailArgs(const std::vector<std::string> &args, size_t start_idx,
+                         std::string_view fallback = "") {
+  if (start_idx >= args.size()) {
+    return std::string(fallback);
+  }
+  std::string joined = args.at(start_idx);
+  for (size_t i = start_idx + 1; i < args.size(); ++i) {
+    joined += ' ';
+    joined += args.at(i);
+  }
+  return joined;
+}
 } // namespace
 
-void signal_handler(int signum) {
-  log_info("Received signal " + std::to_string(signum) + ", stopping...");
-  g_running = false;
+static_assert(std::atomic<bool>::is_always_lock_free,
+              "Signal handler requires lock-free atomic stores");
+
+void signal_handler(int) noexcept {
+  g_running.store(false, std::memory_order_relaxed);
 }
 
 void handle_client(int fd, AuthEngine &engine) {
@@ -122,7 +137,7 @@ void handle_client(int fd, AuthEngine &engine) {
         response = "ERROR Permission Denied";
         break;
       }
-      std::string label = (req.args.size() > 1) ? req.args.at(1) : "default";
+      const std::string label = joinTailArgs(req.args, 1, "default");
       bool success = engine.trainUser(req.args.front(), label, false);
       response = success ? "TRAIN_SUCCESS" : "TRAIN_FAIL";
       break;
@@ -214,7 +229,8 @@ void handle_client(int fd, AuthEngine &engine) {
           response = "ERROR Permission Denied";
           break;
         }
-        bool success = engine.removeEmbedding(req.args.front(), req.args.at(1));
+        const std::string label = joinTailArgs(req.args, 1);
+        bool success = engine.removeEmbedding(req.args.front(), label);
         response = success ? "REMOVED" : "REMOVE_FAIL";
       }
       break;
@@ -432,52 +448,58 @@ int main(int argc, const char *const argv[]) {
 
   if (cfg.proximity_sensor == Configuration::ProximitySensorMode::AUTO || cfg.proximity_sensor == Configuration::ProximitySensorMode::ENABLED) {
     proximity_init_worker = ScopedWorker([&cfg, &hw_manager, &tripwire, &presence_actions]() {
-      std::string hw_id = cfg.proximity_sensor_id;
-      std::string i2c_addr;
-      std::error_code ec;
+      try {
+        std::string hw_id = cfg.proximity_sensor_id;
+        std::string i2c_addr;
+        std::error_code ec;
 
-      std::string expected_path = "/sys/bus/acpi/devices/" + hw_id + ":00/physical_node";
-      if (fs::exists(expected_path, ec)) {
-        auto target = fs::read_symlink(expected_path, ec);
-        if (!ec) {
-          i2c_addr = target.filename().string();
+        std::string expected_path = "/sys/bus/acpi/devices/" + hw_id + ":00/physical_node";
+        if (fs::exists(expected_path, ec)) {
+          auto target = fs::read_symlink(expected_path, ec);
+          if (!ec) {
+            i2c_addr = target.filename().string();
+          }
         }
-      }
 
-      if (i2c_addr.empty()) {
-        for (const auto& entry : fs::directory_iterator("/sys/bus/acpi/devices/", ec)) {
-          if (entry.path().filename().string().find(hw_id) != std::string::npos) {
-            if (auto phys = entry.path() / "physical_node"; fs::exists(phys, ec)) {
-              auto target = fs::read_symlink(phys, ec);
-              if (!ec) {
-                i2c_addr = target.filename().string();
-                break;
+        if (i2c_addr.empty()) {
+          for (const auto& entry : fs::directory_iterator("/sys/bus/acpi/devices/", ec)) {
+            if (entry.path().filename().string().find(hw_id) != std::string::npos) {
+              if (auto phys = entry.path() / "physical_node"; fs::exists(phys, ec)) {
+                auto target = fs::read_symlink(phys, ec);
+                if (!ec) {
+                  i2c_addr = target.filename().string();
+                  break;
+                }
               }
             }
           }
         }
-      }
 
-      if (!i2c_addr.empty()) {
-        hw_manager.emplace(i2c_addr);
-        if (hw_manager->seize_sensor()) {
-          if (std::optional<std::string> hidraw_node = hw_manager->get_hidraw_node(); hidraw_node) {
-            if (!tripwire.start(*hidraw_node, HardwareId(hw_id), [&presence_actions](bool present, int confidence) {
-              g_proximity_present.store(present);
-              presence_actions.observe(present, confidence);
-            })) {
-              log_warn("Failed to start PresenceTripwire.");
-            } else {
-              log_info("Proximity sensor started successfully on " + *hidraw_node);
+        if (!i2c_addr.empty()) {
+          hw_manager.emplace(i2c_addr);
+          if (hw_manager->seize_sensor()) {
+            if (std::optional<std::string> hidraw_node = hw_manager->get_hidraw_node(); hidraw_node) {
+              if (!tripwire.start(*hidraw_node, HardwareId(hw_id), [&presence_actions](bool present, int confidence) {
+                g_proximity_present.store(present);
+                presence_actions.observe(present, confidence);
+              })) {
+                log_warn("Failed to start PresenceTripwire.");
+              } else {
+                log_info("Proximity sensor started successfully on " + *hidraw_node);
+              }
+            } else if (cfg.proximity_sensor == Configuration::ProximitySensorMode::ENABLED) {
+              log_warn("Proximity sensor set to enabled, but hidraw node could not be resolved.");
             }
-          } else if (cfg.proximity_sensor == Configuration::ProximitySensorMode::ENABLED) {
-            log_warn("Proximity sensor set to enabled, but hidraw node could not be resolved.");
+          } else {
+            log_warn("Failed to seize hardware sensor.");
           }
-        } else {
-          log_warn("Failed to seize hardware sensor.");
+        } else if (cfg.proximity_sensor == Configuration::ProximitySensorMode::ENABLED) {
+          log_warn("Proximity sensor set to enabled, but hardware node was not found.");
         }
-      } else if (cfg.proximity_sensor == Configuration::ProximitySensorMode::ENABLED) {
-        log_warn("Proximity sensor set to enabled, but hardware node was not found.");
+      } catch (const std::exception &e) {
+        log_warn("Proximity sensor initialization failed: " + std::string(e.what()));
+      } catch (...) {
+        log_warn("Proximity sensor initialization failed with unknown error.");
       }
     });
   }
