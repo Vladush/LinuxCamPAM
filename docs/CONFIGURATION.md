@@ -46,8 +46,8 @@ min_brightness = 40 ; Only participate if scene brightness > 40
 - **path**: Device path (e.g., `/dev/video0`, or persistent udev symlinks like `/dev/v4l/by-path/pci-...-video-index0` or `/dev/v4l/by-id/...`). Persistent `/dev/v4l/by-*` paths are recommended across reboots and suspend cycles because `/dev/video*` indices can change dynamically. LinuxCamPAM securely canonicalizes these symlinks to their underlying `/dev/video*` character devices.
 - **type**: Camera type tag (`ir`, `rgb`, or custom). Used for matching user profile data (`embedding_<type>`).
 - **min_brightness**: Minimum average pixel intensity (0-255). If a camera's image is darker than this, it is skipped (unless `mandatory=true`).
-- **mandatory**: `true` or `false` (default: `false`). Only used in **Adaptive** policy.
-  - If `true`, this camera matches are **required**. Failure to capture or match (or being too dark) will cause authentication failure.
+- **mandatory**: `true` or `false` (default: `true` for `type = ir`, `false` otherwise). Only used in **Adaptive** policy.
+  - If `true`, this camera's match is **required**. Failure to capture or match (or being too dark) will cause authentication failure. Under **Adaptive** policy, IR cameras (`type = ir`) are always required and setting `mandatory = false` is rejected at config load.
   - If `false`, this camera is conditional. It contributes if valid, but its failure (or darkness) does not fail auth immediately (unless no cameras participate).
 
 #### 3. Authentication Policy
@@ -96,10 +96,16 @@ ir_ambient_subtraction = off  ; on | off. Deferred in this release (must be off/
 
 - **enroll_hdr**: Multi-exposure capture for difficult lighting (backlit scenes). Acceptable values: `auto`, `on`, `off`. Applies to both initial enrollment (`add`) and subsequent training (`train`). Can be overridden per-camera via `[Camera.<name>].enroll_hdr`.
 - **enroll_averaging**: Frame averaging to reduce sensor noise (especially on IR cameras). Applies to both enrollment and training. Can be overridden per-camera via `[Camera.<name>].enroll_averaging`.
-- **enroll_average_frames**: Number of frames to average during enrollment and training (bounded 1 to 15). Can be overridden per-camera via `[Camera.<name>].enroll_average_frames`.
+- **enroll_average_frames**: Number of frames to average during enrollment and training (bounded 1 to 15; `0` is rejected). Can be overridden per-camera via `[Camera.<name>].enroll_average_frames` (omit the per-camera key to inherit the global `[Capture]` value).
 - **ir_ambient_subtraction**: Deferred in this release (must be `off` or omitted). Requests to enable it are rejected fail-closed. Overrides per camera via `ambient_subtraction` are similarly deferred.
 
 > **Capture Precedence:** Per-camera settings in `[Camera.<name>]` take precedence over global `[Capture]` defaults. Verification/authentication uses separate speed-focused settings (`verify_averaging`, `verify_average_frames`) and defaults to fast single-frame capture.
+>
+> **IR Burst Completeness & Overexposure Filtering:** IR captures read a candidate burst, reject ambiguous or overexposed frames, and require complete frame bursts (retrying once on a transient failure). Enabling `verify_averaging` trades extra capture latency for noise reduction and can fail if too many frames in the burst are dropped or blown out.
+
+#### Embedding Labels
+
+New and renamed embedding labels (`setLabel`, `train --new`, or creating a new label during `train`) must be 1 to 32 characters using `[a-zA-Z0-9_.-]`, without a leading `.` or `..`. Existing legacy labels (such as labels containing spaces) remain valid for `remove` and in-place `train` refinement.
 
 #### 5. Proximity Sensor (Optional)
 

@@ -18,8 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - On upgrade, systems with the stock Kubuntu KDE PAM stack and no explicit `confirmation_exempt_services` switch to `single_enter`. Set `kde_lockscreen = legacy` to keep the previous behavior.
-- Frame averaging counts are strictly validated between 1 and 15 frames.
+- **Breaking (`enroll_average_frames`)**: Frame averaging counts are strictly validated between 1 and 15 frames; per-camera `enroll_average_frames = 0` (previously inheriting the global value) is now rejected. Omit the per-camera key to inherit `[Capture].enroll_average_frames`.
 - Ambient IR Subtraction: Feature is deferred in this release; requests to enable it are rejected fail-closed with an actionable error.
+- **Breaking (`adaptive` IR policy)**: IR cameras (`type = ir`) now default to `mandatory = true`, and setting `mandatory = false` on an IR camera under `policy = adaptive` is rejected at config load. Use `policy = lenient` if an IR camera should be optional.
+- **Label Validation**: New or renamed embedding labels must be 1-32 characters from `[a-zA-Z0-9_.-]` without a leading `.` or `..`; existing legacy labels remain supported for refinement and removal.
+- **IR Pipeline Hardening**: IR bursts filter out overexposed frames and retry once on transient read failures, HDR enrollment restores exposure settings via an exception-safe scope guard, V4L2 sessions open by canonical device path, and `getIREmitterVersion()` uses a deadline-bounded, process-group-reaped `posix_spawn` helper.
 - Re-enrollment note: If IR profiles were enrolled with frame averaging in bright ambient rooms, add a fresh profile (`sudo linuxcampam add <username>`). Use the label prompt to replace or supplement existing profiles. Note that ordinary training (`sudo linuxcampam train <username>`) blends new captures into existing embeddings rather than replacing them.
 
 ### Docs
