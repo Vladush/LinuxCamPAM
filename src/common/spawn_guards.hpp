@@ -29,6 +29,10 @@ public:
   SpawnFileActionsGuard &operator=(SpawnFileActionsGuard &&) = delete;
 
   [[nodiscard]] bool init() {
+    if (active_) {
+      posix_spawn_file_actions_destroy(&actions_);
+      active_ = false;
+    }
     if (posix_spawn_file_actions_init(&actions_) != 0) {
       return false;
     }
@@ -36,7 +40,9 @@ public:
     return true;
   }
 
-  [[nodiscard]] posix_spawn_file_actions_t *get() noexcept { return &actions_; }
+  [[nodiscard]] posix_spawn_file_actions_t *get() noexcept {
+    return active_ ? &actions_ : nullptr;
+  }
 
 private:
   posix_spawn_file_actions_t actions_{};
@@ -57,6 +63,10 @@ public:
   SpawnAttrGuard &operator=(SpawnAttrGuard &&) = delete;
 
   [[nodiscard]] bool init() {
+    if (active_) {
+      posix_spawnattr_destroy(&attr_);
+      active_ = false;
+    }
     if (posix_spawnattr_init(&attr_) != 0) {
       return false;
     }
@@ -64,7 +74,9 @@ public:
     return true;
   }
 
-  [[nodiscard]] posix_spawnattr_t *get() noexcept { return &attr_; }
+  [[nodiscard]] posix_spawnattr_t *get() noexcept {
+    return active_ ? &attr_ : nullptr;
+  }
 
 private:
   posix_spawnattr_t attr_{};
@@ -88,6 +100,9 @@ private:
 
 [[nodiscard]] inline int
 addCloseInheritedFdsFallback(posix_spawn_file_actions_t *actions, int min_fd) {
+  if (actions == nullptr || min_fd < 0) {
+    return EINVAL;
+  }
   struct DirCloser {
     void operator()(DIR *dir) const noexcept {
       if (dir != nullptr) {
@@ -100,6 +115,7 @@ addCloseInheritedFdsFallback(posix_spawn_file_actions_t *actions, int min_fd) {
   if (proc_fds) {
     const int self_dir_fd = dirfd(proc_fds.get());
     while (const dirent *entry = readdir(proc_fds.get())) {
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-array-to-pointer-decay)
       const std::string_view name(entry->d_name);
       if (name.empty() ||
           !std::all_of(name.begin(), name.end(), [](char c) {
@@ -146,6 +162,9 @@ addCloseInheritedFdsFallback(posix_spawn_file_actions_t *actions, int min_fd) {
 
 [[nodiscard]] inline int addCloseFrom(posix_spawn_file_actions_t *actions,
                                       int min_fd) {
+  if (actions == nullptr || min_fd < 0) {
+    return EINVAL;
+  }
 #if defined(__GLIBC__) && \
     (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
   return posix_spawn_file_actions_addclosefrom_np(actions, min_fd);
