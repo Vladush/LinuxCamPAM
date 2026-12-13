@@ -1050,7 +1050,7 @@ TEST_F(AuthEngineTest, MalformedDetectorOutputFailsClosedWithoutException) {
                 cv::Scalar::all(kPixelVal));
 
   const std::array<CustomDetector::DetectFn, 3> malformed_detectors = {{
-      [kFewCols](cv::OutputArray faces) {
+      [](cv::OutputArray faces) {
         cv::Mat m = cv::Mat::ones(1, kFewCols, CV_32F);
         m.copyTo(faces);
         return 1;
@@ -1097,7 +1097,7 @@ TEST_F(AuthEngineTest, MalformedRecognizerEmbeddingFailsClosed) {
 
   const std::array<CustomRecognizer::FeatureFn, 4> bad_features = {{
       [](cv::OutputArray f) { f.release(); },
-      [kWrongDim](cv::OutputArray f) {
+      [](cv::OutputArray f) {
         cv::Mat m(1, kWrongDim, CV_32F, cv::Scalar(0.1f));
         m.copyTo(f);
       },
