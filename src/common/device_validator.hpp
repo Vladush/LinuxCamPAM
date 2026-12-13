@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -10,8 +11,6 @@
 #include <sys/stat.h>
 
 namespace linuxcampam {
-
-namespace fs = std::filesystem;
 
 inline constexpr size_t kMaxCameraPathLength = 256;
 
@@ -42,12 +41,14 @@ struct DevicePathOps {
     return std::nullopt;
   }
   constexpr std::string_view prefix = "/dev/video";
-  std::string suffix(video_path.substr(prefix.size()));
-  try {
-    return std::stoi(suffix);
-  } catch (...) {
+  const auto suffix = video_path.substr(prefix.size());
+  int id = 0;
+  const auto [ptr, ec] =
+      std::from_chars(suffix.data(), suffix.data() + suffix.size(), id);
+  if (ec != std::errc{} || ptr != suffix.data() + suffix.size()) {
     return std::nullopt;
   }
+  return id;
 }
 
 // Validates camera device paths without requiring hardware presence.
@@ -72,12 +73,13 @@ struct DevicePathOps {
   constexpr std::string_view by_path_prefix = "/dev/v4l/by-path/";
 
   auto is_valid_udev_leaf = [](std::string_view leaf) {
-    if (leaf.empty()) {
+    if (leaf.empty() || leaf == "." || leaf == "..") {
       return false;
     }
     return std::all_of(leaf.begin(), leaf.end(), [](char c) {
-      unsigned char uc = static_cast<unsigned char>(c);
-      return (std::isalnum(uc) != 0) || c == '.' || c == '_' || c == ':' || c == '-';
+      const auto uc = static_cast<unsigned char>(c);
+      return std::isalnum(uc) != 0 || c == '.' || c == '_' || c == ':' ||
+             c == '-';
     });
   };
 
@@ -105,13 +107,13 @@ struct DevicePathOps {
     canon_opt = ops->canonicalize(raw_path);
   } else {
     std::error_code ec;
-    fs::path p(raw_path);
-    const auto status = fs::status(p, ec);
+    std::filesystem::path p(raw_path);
+    const auto status = std::filesystem::status(p, ec);
     if (ec && ec != std::errc::no_such_file_or_directory) {
       return std::nullopt;
     }
-    if (!ec && fs::exists(status)) {
-      fs::path canonical = fs::canonical(p, ec);
+    if (!ec && std::filesystem::exists(status)) {
+      std::filesystem::path canonical = std::filesystem::canonical(p, ec);
       if (ec) {
         return std::nullopt;
       }
