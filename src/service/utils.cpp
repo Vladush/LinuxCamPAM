@@ -472,10 +472,11 @@ int execute_command_spawn(const std::string &command_line, int timeout_ms) {
 
   std::vector<char *> argv;
   argv.reserve(args.size() + 1);
-  std::transform(args.begin(), args.end(), std::back_inserter(argv),
-                 [](const std::string &arg) {
-                   return const_cast<char *>(arg.data());
-                 });
+  // cppcheck-suppress constVariableReference
+  for (auto &arg : args) {
+    // cppcheck-suppress useStlAlgorithm
+    argv.push_back(arg.data());
+  }
   argv.push_back(nullptr);
 
   pid_t pid = -1;
