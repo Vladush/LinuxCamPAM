@@ -509,3 +509,38 @@ jobs:
 
       - name: Install and verify package with only its runtime dependencies
         run: bash arch/smoke-test.sh arch-packages/*.pkg.tar.zst
+
+  publish-release:
+    name: Publish Release
+    needs:
+      - build-gcc
+      - build-aarch64
+      - build-i386
+      - build-riscv64
+      - build-arch-linux
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: linuxcampam-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            release-assets/*
+          draft: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true
