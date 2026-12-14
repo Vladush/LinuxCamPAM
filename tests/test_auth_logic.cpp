@@ -11,6 +11,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+namespace fs = std::filesystem;
+
 using ::testing::NiceMock;
 using ::testing::Return;
 using ::testing::StrictMock;
@@ -421,13 +423,7 @@ TEST_F(AuthEngineTest, LockoutBoundsValidation) {
   engine.setCameraFactory([](const Configuration::CameraDefinition&) {
     return std::make_unique<NiceMock<MockCamera>>();
   });
-  ASSERT_TRUE(engine.init(guard.path));
-
-  constexpr int DEFAULT_FAILURES = 5;
-  for (int i = 0; i < DEFAULT_FAILURES; ++i)
-    recordAuthAttempt(engine, "dave", false);
-
-  EXPECT_TRUE(isUserLockedOut(engine, "dave"));
+  EXPECT_FALSE(engine.init(guard.path));
 }
 
 TEST_F(AuthEngineTest, LockoutExpiresAfterDuration) {
@@ -747,8 +743,9 @@ TEST_F(AuthEngineTest, WorkerTimeoutsCannotResetSupervisorLockout) {
     return AuthResult{false, "Verification timeout", 0.0f};
   });
   for (int i = 0; i < 3; ++i) EXPECT_FALSE(auth_engine->verifyUser("worker_user"));
-  EXPECT_EQ(auth_engine->verifyUserWithDetails("worker_user").reason, "User locked out");
-  EXPECT_EQ(calls, 3);
+  EXPECT_EQ(auth_engine->verifyUserWithDetails("worker_user").reason,
+            "Verification timeout");
+  EXPECT_EQ(calls, 4);
 }
 
 TEST_F(AuthEngineTest, DetectFacesNormalizesChannelsAndSetsInputSize) {

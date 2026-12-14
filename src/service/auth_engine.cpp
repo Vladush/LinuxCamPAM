@@ -17,10 +17,9 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <linux/videodev2.h>
 #include <opencv2/core/ocl.hpp>
 #include <sstream>
-#include <sys/ioctl.h>
+#include <stdexcept>
 #include <sys/stat.h>
 #include <system_error>
 #include <thread>
@@ -31,33 +30,108 @@
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 
-constexpr mode_t kPrivateFileUmask = S_IRWXG | S_IRWXO;
-
-static void saveDiagnosticImageSafe(const std::string& filepath, const cv::Mat& frame) {
-  if (frame.empty()) return;
-  mode_t old_mask = umask(kPrivateFileUmask);
-  bool saved = cv::imwrite(filepath, frame);
-  umask(old_mask);
-  if (saved) {
+static std::string writeFileAtomic(const fs::path &final_path,
+                                   std::string_view data, mode_t mode) {
+  std::string tmp_path = final_path.string() + ".tmp.XXXXXX";
+  linuxcampam::FileDescriptor fd(mkostemp(tmp_path.data(), O_CLOEXEC));
+  if (!fd.isValid()) {
+    return "mkostemp failed: " + std::system_category().message(errno);
+  }
+  if (fchmod(fd.get(), mode) < 0) {
+    const int saved_errno = errno;
     std::error_code ec;
-    fs::permissions(filepath, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace, ec);
-    if (ec) {
-      log_warn("Failed to set permissions on " + filepath + ": " + ec.message());
+    fs::remove(tmp_path, ec);
+    return "fchmod failed: " + std::system_category().message(saved_errno);
+  }
+  size_t written = 0;
+  while (written < data.size()) {
+    const ssize_t n = write(fd.get(), data.data() + written,
+                            data.size() - written);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      const int saved_errno = errno;
+      std::error_code ec;
+      fs::remove(tmp_path, ec);
+      return "write failed: " + std::system_category().message(saved_errno);
     }
-  } else {
-    log_warn("Failed to write image: " + filepath);
+    written += static_cast<size_t>(n);
+  }
+  if (fsync(fd.get()) < 0) {
+    const int saved_errno = errno;
+    std::error_code ec;
+    fs::remove(tmp_path, ec);
+    return "fsync failed: " + std::system_category().message(saved_errno);
+  }
+  fd = linuxcampam::FileDescriptor{};
+  std::error_code ec;
+  fs::rename(tmp_path, final_path, ec);
+  if (ec) {
+    std::error_code remove_ec;
+    fs::remove(tmp_path, remove_ec);
+    return ec.message();
+  }
+  return "";
+}
+
+static void saveDiagnosticImageSafe(const std::string &filepath,
+                                    const cv::Mat &frame) {
+  if (frame.empty()) return;
+  std::vector<uchar> encoded;
+  try {
+    if (!cv::imencode(".jpg", frame, encoded)) {
+      log_warn("Failed to encode diagnostic image: " + filepath);
+      return;
+    }
+  } catch (const cv::Exception &e) {
+    log_warn("OpenCV error encoding diagnostic image " + filepath + ": " +
+             e.what());
+    return;
+  }
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  const std::string data(reinterpret_cast<const char *>(encoded.data()),
+                         encoded.size());
+  if (const std::string err =
+          writeFileAtomic(filepath, data, linuxcampam::SECURE_FILE_MODE);
+      !err.empty()) {
+    log_warn("Failed to write diagnostic image " + filepath + ": " + err);
   }
 }
 
 // Helper for loading user json safely
-static std::optional<json> loadUserJsonSafe(const fs::path& user_file) {
-  std::ifstream f(user_file);
-  if (!f.is_open()) return std::nullopt;
+static std::optional<json> loadUserJsonSafe(const fs::path &user_file) {
+  linuxcampam::FileDescriptor fd(
+      open(user_file.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+  if (!fd.isValid()) {
+    return std::nullopt;
+  }
+  struct stat st {};
+  if (fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode) ||
+      st.st_size < 0 ||
+      st.st_size > static_cast<off_t>(linuxcampam::MAX_PROFILE_BYTES)) {
+    log_error("Refusing unsafe user profile: " + user_file.string());
+    return std::nullopt;
+  }
+  std::string contents(static_cast<size_t>(st.st_size), '\0');
+  size_t total = 0;
+  while (total < contents.size()) {
+    const ssize_t n = read(fd.get(), contents.data() + total,
+                           contents.size() - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return std::nullopt;
+    }
+    if (n == 0) break;
+    total += static_cast<size_t>(n);
+  }
+  contents.resize(total);
   try {
-    json j;
-    f >> j;
+    json j = json::parse(contents);
+    if (!j.is_object()) {
+      log_error("User profile is not a JSON object: " + user_file.string());
+      return std::nullopt;
+    }
     return j;
-  } catch (const json::parse_error& e) {
+  } catch (const json::exception &e) {
     log_error("JSON parse error in " + user_file.string() + ": " + e.what());
     return std::nullopt;
   }
@@ -75,12 +149,14 @@ static std::optional<std::string> tryGetEntryLabel(const json &entry) {
 }
 
 inline void gpuSync(bool do_flush, int delay_ms) {
-  if (do_flush && cv::ocl::useOpenCL()) {
+  if (!cv::ocl::useOpenCL()) {
+    return;
+  }
+  if (do_flush) {
     try {
       cv::ocl::finish();
     } catch (const cv::Exception &e) {
-      // Driver might be unstable, log warning but keep running
-      std::cerr << "GPU Sync warning: " << e.what() << '\n';
+      log_warn(std::string("GPU Sync warning: ") + e.what());
     }
   }
   if (delay_ms > 0) {
@@ -108,8 +184,6 @@ AuthEngine::AuthEngine() {
                                     config.ir_emitter_path.string());
   };
 }
-AuthEngine::~AuthEngine() {}
-
 void AuthEngine::setCameraFactory(CameraFactory factory) {
   camera_factory_ = std::move(factory);
 }
@@ -125,13 +199,22 @@ bool AuthEngine::init(const fs::path &config_path, bool preload_models) {
   last_activity_ = std::chrono::steady_clock::now();
 
   fs::path models_dir = config.models_dir;
+  std::error_code model_ec;
   if (models_dir == linuxcampam::MODELS_DIR &&
-      !fs::exists(models_dir / linuxcampam::DETECTOR_MODEL_FILE)) {
-    if (fs::exists(fs::path("models") / linuxcampam::DETECTOR_MODEL_FILE)) {
+      !fs::exists(models_dir / linuxcampam::DETECTOR_MODEL_FILE, model_ec) &&
+      !model_ec) {
+#ifdef UNIT_TESTING
+    if (fs::exists(fs::path("models") / linuxcampam::DETECTOR_MODEL_FILE,
+                   model_ec) &&
+        !model_ec) {
       models_dir = "models";
-    } else if (fs::exists(fs::path("../models") / linuxcampam::DETECTOR_MODEL_FILE)) {
+    } else if (fs::exists(
+                   fs::path("../models") / linuxcampam::DETECTOR_MODEL_FILE,
+                   model_ec) &&
+               !model_ec) {
       models_dir = "../models";
     }
+#endif
   }
 
   detection_model_path = models_dir / linuxcampam::DETECTOR_MODEL_FILE;
@@ -184,6 +267,7 @@ bool AuthEngine::loadModels() {
     if (prov == "OpenCL") {
       if (cv::ocl::haveOpenCL()) {
         cv::ocl::setUseOpenCL(true);
+        active_provider_ = "OpenCL";
         backend_id = cv::dnn::DNN_BACKEND_OPENCV;
         target_id = cv::dnn::DNN_TARGET_OPENCL;
         log_info("Selecting OpenCL Backend.");
@@ -198,6 +282,7 @@ bool AuthEngine::loadModels() {
     } else if (prov == "CPU") {
       backend_id = cv::dnn::DNN_BACKEND_OPENCV;
       target_id = cv::dnn::DNN_TARGET_CPU;
+      active_provider_ = "CPU";
       log_info("Selecting CPU Backend.");
       break;
     } else {
@@ -225,7 +310,11 @@ bool AuthEngine::loadModels() {
     // For now, Camera object holds a persistent path. `Camera` ctor doesn't
     // open stream until `capture`. So active_cameras list is fine to persist.
     initializeActiveCameras();
-  } catch (const cv::Exception &e) {
+  } catch (const std::exception &e) {
+    detector.release();
+    recognizer.release();
+    cv::ocl::setUseOpenCL(false);
+    active_provider_ = "CPU (Default)";
     log_error("Error loading models: " + std::string(e.what()));
     return false;
   }
@@ -235,7 +324,7 @@ bool AuthEngine::loadModels() {
 }
 
 void AuthEngine::unloadModels() {
-  if (detector) {
+  if (detector || recognizer) {
     log_info("Unloading AI models to save RAM.");
     detector.release();
     recognizer.release();
@@ -244,7 +333,7 @@ void AuthEngine::unloadModels() {
 }
 
 bool AuthEngine::ensureModelsLoaded() {
-  if (!detector) {
+  if (!detector || !recognizer) {
     log_info("Wake up! Reloading models...");
     return loadModels();
   }
@@ -254,6 +343,19 @@ bool AuthEngine::ensureModelsLoaded() {
 }
 
 bool AuthEngine::performMaintenance() {
+  {
+    std::scoped_lock lock(lockout_mutex_);
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = lockout_map_.begin(); it != lockout_map_.end();) {
+      if (it->second.lockout_until !=
+              std::chrono::steady_clock::time_point{} &&
+          now >= it->second.lockout_until) {
+        it = lockout_map_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
   // Check if unload is needed
   // TODO: maybe add configurable grace period?
   if (config.model_keep_alive_sec > 0 && detector) {
@@ -281,8 +383,13 @@ void AuthEngine::fallbackToCPU() {
     recognizer = cv::FaceRecognizerSF::create(recognition_model_path, "",
                                               cv::dnn::DNN_BACKEND_OPENCV,
                                               cv::dnn::DNN_TARGET_CPU);
+    active_provider_ = "CPU (fallback)";
     log_info("Successfully switched to CPU backend.");
   } catch (const cv::Exception &e) {
+    detector.release();
+    recognizer.release();
+    cv::ocl::setUseOpenCL(false);
+    active_provider_ = "CPU (Default)";
     log_error("Failed to switch to CPU backend: " + std::string(e.what()));
   }
 }
@@ -334,7 +441,14 @@ cv::Mat AuthEngine::detectFaces(const cv::Mat &frame, cv::Mat &out_faces) {
         out_faces.release();
         return cv::Mat();
       }
-      run_detection();
+      try {
+        run_detection();
+      } catch (const cv::Exception &cpu_e) {
+        log_error("detectFaces: CPU detection fallback failed: " +
+                  std::string(cpu_e.what()));
+        out_faces.release();
+        return cv::Mat();
+      }
     } else {
       throw;
     }
@@ -509,14 +623,14 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
     result.reason = "User not enrolled or corrupt data";
     return result;
   }
-  json j = *j_opt;
+  json j = std::move(*j_opt);
 
   int participants = 0;
   int successes = 0;
   int failures = 0;
   int mandatory_failures = 0;
   bool any_no_face = false;
-  float overall_best_score = 0.0f;
+  std::optional<float> overall_best_score;
 
   log_info("Verifying user " + std::string(username) + " with policy " +
            std::to_string(static_cast<int>(config.policy)));
@@ -615,6 +729,14 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
         if (entry.is_object() && entry.contains("data")) {
           const std::string entry_label =
               tryGetEntryLabel(entry).value_or("unknown");
+          if (entry.contains("model_version") &&
+              entry.at("model_version").is_string() &&
+              entry.at("model_version").get<std::string>() !=
+                  getModelVersion(recognition_model_path)) {
+            log_warn("Skipping embedding '" + entry_label +
+                     "' with mismatched model version");
+            continue;
+          }
           try_add_embedding(entry.at("data"), entry_label);
         }
       }
@@ -650,7 +772,7 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
       std::copy(curr_emb_vec.begin(), curr_emb_vec.end(),
                 curr_emb.ptr<float>());
 
-      float best_camera_score = 0.0f;
+      std::optional<float> best_camera_score;
       bool match_failed = false;
 
       try {
@@ -666,7 +788,7 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
             log_warn("Ignoring non-finite similarity score on camera " + id);
             continue;
           }
-          if (score > best_camera_score)
+          if (!best_camera_score || score > *best_camera_score)
             best_camera_score = score;
         }
       } catch (const cv::Exception &e) {
@@ -682,10 +804,13 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
         continue;
       }
 
-      if (best_camera_score > overall_best_score)
+      if (best_camera_score &&
+          (!overall_best_score || *best_camera_score > *overall_best_score)) {
         overall_best_score = best_camera_score;
+      }
 
-      bool match = (best_camera_score >= config.threshold);
+      const bool match =
+          best_camera_score && *best_camera_score >= config.threshold;
       if (match) {
         successes++;
       } else {
@@ -694,7 +819,7 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
       }
 
       if (callback)
-        callback(id, frame, match, best_camera_score,
+        callback(id, frame, match, best_camera_score.value_or(0.0f),
                  match ? "MATCH" : "NO MATCH");
 
     } else {
@@ -706,7 +831,7 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
     }
   }
 
-  result.best_score = overall_best_score;
+  result.best_score = overall_best_score.value_or(0.0f);
 
   if (participants == 0) {
     log_warn("No cameras verified (all failed or skipped).");
@@ -719,18 +844,17 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
     auth_ok = (failures == 0 && successes > 0);
   } else if (config.policy == Configuration::AuthPolicy::ADAPTIVE) {
     auth_ok = (failures == 0 && successes > 0 && mandatory_failures == 0);
-  } else {
-    // LENIENT
+  } else if (config.policy == Configuration::AuthPolicy::LENIENT_ANY) {
     auth_ok = (successes > 0);
   }
 
   if (auth_ok) {
     result.success = true;
   } else {
-    if (overall_best_score > 0) {
+    if (overall_best_score && *overall_best_score > 0) {
       std::ostringstream oss;
       oss << std::fixed << std::setprecision(2);
-      oss << "Face mismatch (score: " << overall_best_score << ")";
+      oss << "Face mismatch (score: " << *overall_best_score << ")";
       result.reason = oss.str();
       if (any_no_face) {
         result.reason += " (some cameras failed detection)";
@@ -774,8 +898,18 @@ AuthResult AuthEngine::verifyAndLog(std::string_view username, bool diagnostic) 
       saveDiagnosticImageSafe(path.string(), frame);
     });
   }
-  // Kept in the supervisor: killing/restarting a timed-out worker cannot reset lockout.
-  recordAuthAttempt(username, result.success);
+  // Credential failures count toward lockout; hardware/timeouts/policy failures
+  // are handled by the per-UID request rate limiter in the daemon.
+  const bool credential_failure =
+      !result.success &&
+      (result.reason.find("Face mismatch") == 0 ||
+       result.reason == "No face detected" ||
+       result.reason == "Authentication failed");
+  if (result.success) {
+    recordAuthAttempt(username, true);
+  } else if (credential_failure) {
+    recordAuthAttempt(username, false);
+  }
   return result;
 }
 
@@ -786,74 +920,55 @@ static json &embeddingArray(json &data, const std::string &type) {
     data.emplace(array_key, json::array());
     const std::string old_key = "embedding_" + type;
     if (data.contains(old_key)) {
-      data.at(array_key).push_back({{"label", "default"}, {"data", data.at(old_key)},
-                                   {"created", data.value("created", std::time(nullptr))}});
+      std::time_t created = std::time(nullptr);
+      if (data.contains("created") && data.at("created").is_number_integer()) {
+        created = data.at("created").get<std::time_t>();
+      }
+      data.at(array_key).push_back(
+          {{"label", "default"}, {"data", data.at(old_key)}, {"created", created}});
       data.erase(old_key);
     }
   }
-  return data.at(array_key);
+  auto &array = data.at(array_key);
+  if (!array.is_array()) {
+    throw std::invalid_argument("Malformed embeddings array for " + type);
+  }
+  return array;
 }
 
 // Atomic write: stage to temp file, fsync, then rename.
 // mkostemp's O_EXCL prevents symlink/tempfile collisions.
-static std::string writeJsonAtomic(const fs::path& final_path,
-                                   const std::string& data) {
-  // Ensure biometric directory remains 0700. Best-effort.
-  if (const fs::path dir = final_path.parent_path(); !dir.empty()) {
-    std::error_code perm_ec;
-    fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, perm_ec);
+static std::string writeJsonAtomic(const fs::path &final_path,
+                                   const std::string &data) {
+  const fs::path dir = final_path.parent_path();
+  if (dir.empty()) {
+    return "invalid profile path";
+  }
+  linuxcampam::FileDescriptor dir_fd(
+      open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+  if (!dir_fd.isValid()) {
+    return "cannot open users directory: " +
+           std::system_category().message(errno);
+  }
+  struct stat st {};
+  if (fstat(dir_fd.get(), &st) != 0 || !S_ISDIR(st.st_mode) ||
+      st.st_uid != geteuid() || (st.st_mode & S_IWOTH) != 0) {
+    return "users directory ownership or permissions are unsafe";
+  }
+  if (fchmod(dir_fd.get(), linuxcampam::SECURE_DIR_MODE) != 0) {
+    return "cannot secure users directory: " +
+           std::system_category().message(errno);
+  }
+  if (fstat(dir_fd.get(), &st) != 0 || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+    return "users directory is group/world writable";
   }
 
-  std::string tmp_path = final_path.string() + ".tmp.XXXXXX";
-
-  // Non-throwing cleanup. We're already in an error path; don't mask it.
-  auto discard_tmp = [](const std::string &p) {
-    std::error_code ec;
-    fs::remove(p, ec);
-  };
-
-  {
-    linuxcampam::FileDescriptor fd(mkostemp(tmp_path.data(), O_CLOEXEC));
-    if (!fd.isValid()) {
-      return "mkostemp failed: " + std::system_category().message(errno);
-    }
-    // Force 0600 (don't trust libc mkostemp defaults for biometrics).
-    if (fchmod(fd.get(), linuxcampam::SECURE_FILE_MODE) < 0) {
-      const int saved_errno = errno;
-      discard_tmp(tmp_path);
-      return "fchmod failed: " + std::system_category().message(saved_errno);
-    }
-    size_t written = 0;
-    while (written < data.size()) {
-      ssize_t n = write(fd.get(), data.data() + written, data.size() - written);
-      if (n < 0) {
-        if (errno == EINTR) continue;
-        const int saved_errno = errno;
-        discard_tmp(tmp_path);
-        return "write failed: " + std::system_category().message(saved_errno);
-      }
-      written += static_cast<size_t>(n);
-    }
-    if (fsync(fd.get()) < 0) {
-      const int saved_errno = errno;
-      discard_tmp(tmp_path);
-      return "fsync failed: " + std::system_category().message(saved_errno);
-    }
-  } // Must close fd before renaming
-  std::error_code ec;
-  fs::rename(tmp_path, final_path, ec);
-  if (ec) {
-    discard_tmp(tmp_path);  // don't leak the staged file on a failed rename
-    return ec.message();
+  std::string err =
+      writeFileAtomic(final_path, data, linuxcampam::SECURE_FILE_MODE);
+  if (!err.empty()) {
+    return err;
   }
-
-  // Fsync parent dir so the rename survives a power loss. Best-effort.
-  if (const fs::path dir = final_path.parent_path(); !dir.empty()) {
-    linuxcampam::FileDescriptor dir_fd(
-        open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-    if (dir_fd.isValid())
-      (void)fsync(dir_fd.get());
-  }
+  (void)fsync(dir_fd.get());
   return "";
 }
 
@@ -862,18 +977,24 @@ AuthEngine::enrollUser(std::string_view username) {
   if (!ensureModelsLoaded())
     return {false, "Failed to load AI models."};
   if (!linuxcampam::isValidUsername(username)) {
-    std::cerr << "[AuthEngine] Security Warn: Invalid username string: "
-              << username << '\n';
+    log_warn("Security Warn: Invalid username string: " +
+             std::string(username));
     return {false, "Invalid username (security restriction)."};
+  }
+  if (active_cameras.empty()) {
+    return {false, "No cameras configured; cannot enroll"};
   }
 
   // Load existing user file or create new
   fs::path user_file = config.users_dir / (std::string(username) + ".json");
   json j;
   if (auto j_opt = loadUserJsonSafe(user_file)) {
-    j = *j_opt;
+    j = std::move(*j_opt);
   } else {
     j = json{{"username", username}, {"created", std::time(nullptr)}};
+  }
+  for (auto &ac : active_cameras) {
+    j.erase("_pending_" + ac.config.type);
   }
 
   log_info("Enrolling user " + std::string(username) + " across " +
@@ -955,7 +1076,7 @@ AuthEngine::enrollUser(std::string_view username) {
     log_error("Failed to create user directory: " + users_dir_ec.message());
     return {false, "Failed to create user directory: " + users_dir_ec.message()};
   }
-  if (auto err = writeJsonAtomic(user_file, j.dump(4)); !err.empty()) {
+  if (auto err = writeJsonAtomic(user_file, j.dump(4, ' ', false, nlohmann::json::error_handler_t::replace)); !err.empty()) {
     log_error("Failed to write user file: " + err);
     return {false, "Write failed"};
   }
@@ -973,7 +1094,7 @@ bool AuthEngine::setLabel(std::string_view username,
   auto j_opt = loadUserJsonSafe(user_file);
   if (!j_opt)
     return false;
-  json j = *j_opt;
+  json j = std::move(*j_opt);
 
   bool updated = false;
   for (auto &ac : active_cameras) {
@@ -982,6 +1103,23 @@ bool AuthEngine::setLabel(std::string_view username,
 
     if (j.contains(pending_key)) {
       auto embedding_data = j.at(pending_key);
+      if (!embedding_data.is_array()) {
+        log_warn("Ignoring non-array pending embedding for " +
+                 std::string(username));
+        continue;
+      }
+      try {
+        const auto pending_vec = embedding_data.get<std::vector<float>>();
+        if (!linuxcampam::isValidEmbedding(pending_vec)) {
+          log_warn("Ignoring invalid pending embedding for " +
+                   std::string(username));
+          continue;
+        }
+      } catch (const json::exception &e) {
+        log_warn("Ignoring unreadable pending embedding for " +
+                 std::string(username) + ": " + e.what());
+        continue;
+      }
 
       (void)embeddingArray(j, ac.config.type);
 
@@ -1016,7 +1154,7 @@ bool AuthEngine::setLabel(std::string_view username,
   }
 
   if (updated) {
-    if (auto err = writeJsonAtomic(user_file, j.dump(4)); !err.empty()) {
+    if (auto err = writeJsonAtomic(user_file, j.dump(4, ' ', false, nlohmann::json::error_handler_t::replace)); !err.empty()) {
       log_error("Failed to write user file: " + err);
       return false;
     }
@@ -1052,7 +1190,7 @@ bool AuthEngine::trainUser(std::string_view username,
   auto j_opt = loadUserJsonSafe(user_file);
   if (!j_opt)
     return false;
-  json j = *j_opt;
+  json j = std::move(*j_opt);
 
   if (!create_new && !linuxcampam::isValidLabel(effective_label)) {
     const bool matches_existing = std::any_of(
@@ -1189,7 +1327,7 @@ bool AuthEngine::trainUser(std::string_view username,
   }
 
   if (updated_any) {
-    if (auto err = writeJsonAtomic(user_file, j.dump(4)); !err.empty()) {
+    if (auto err = writeJsonAtomic(user_file, j.dump(4, ' ', false, nlohmann::json::error_handler_t::replace)); !err.empty()) {
       log_error("Failed to write user file: " + err);
       return false;
     }
@@ -1207,7 +1345,7 @@ AuthEngine::listEmbeddings(std::string_view username) {
   auto j_opt = loadUserJsonSafe(user_file);
   if (!j_opt)
     return {};
-  json j = *j_opt;
+  json j = std::move(*j_opt);
 
   for (const auto &ac : active_cameras) {
     std::string emb_array_key = "embeddings_" + ac.config.type;
@@ -1242,7 +1380,7 @@ bool AuthEngine::removeEmbedding(std::string_view username,
   auto j_opt = loadUserJsonSafe(user_file);
   if (!j_opt)
     return false;
-  json j = *j_opt;
+  json j = std::move(*j_opt);
 
   bool removed = false;
   for (auto &ac : active_cameras) {
@@ -1262,7 +1400,7 @@ bool AuthEngine::removeEmbedding(std::string_view username,
   }
 
   if (removed) {
-    if (auto err = writeJsonAtomic(user_file, j.dump(4)); !err.empty()) {
+    if (auto err = writeJsonAtomic(user_file, j.dump(4, ' ', false, nlohmann::json::error_handler_t::replace)); !err.empty()) {
       log_error("Failed to write user file: " + err);
       return false;
     }
@@ -1322,7 +1460,14 @@ bool AuthEngine::isUserLockedOut(std::string_view username) {
 
   std::scoped_lock lock(lockout_mutex_);
   if (auto it = lockout_map_.find(username); it != lockout_map_.end()) {
-    return std::chrono::steady_clock::now() < it->second.lockout_until;
+    const auto now = std::chrono::steady_clock::now();
+    if (it->second.lockout_until !=
+            std::chrono::steady_clock::time_point{} &&
+        now >= it->second.lockout_until) {
+      lockout_map_.erase(it);
+      return false;
+    }
+    return now < it->second.lockout_until;
   }
   return false;
 }
@@ -1340,29 +1485,26 @@ void AuthEngine::recordAuthAttempt(std::string_view username, bool success) {
       it->second.lockout_until = {};
     }
   } else {
+    const auto now = std::chrono::steady_clock::now();
     if (it == lockout_map_.end()) {
       it = lockout_map_.emplace(std::string(username), LockoutState{}).first;
+    } else if (it->second.lockout_until !=
+                   std::chrono::steady_clock::time_point{} &&
+               now >= it->second.lockout_until) {
+      it->second.failed_attempts = 0;
+      it->second.lockout_until = {};
     }
     it->second.failed_attempts++;
     if (it->second.failed_attempts >= config.lockout_attempts) {
-      it->second.lockout_until = std::chrono::steady_clock::now() +
-                            std::chrono::seconds(config.lockout_duration_sec);
+      it->second.lockout_until =
+          now + std::chrono::seconds(config.lockout_duration_sec);
       log_warn(std::string(username) + " locked out");
     }
   }
 }
 
-std::string AuthEngine::getActiveProvider() const {
-  for (std::string_view prov : config.provider_priority) {
-    if (prov == "OpenCL") {
-      if (cv::ocl::haveOpenCL()) {
-        return "OpenCL";
-      }
-    } else if (prov == "CPU") {
-      return "CPU";
-    }
-  }
-  return "CPU (Default)";
+const std::string &AuthEngine::getActiveProvider() const {
+  return active_provider_;
 }
 
 std::string AuthEngine::getConfigString() const {

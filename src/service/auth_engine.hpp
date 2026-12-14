@@ -15,18 +15,6 @@
 #include <utility>
 #include <vector>
 
-namespace fs = std::filesystem;
-
-// Constants moved to AuthEngine class to avoid anonymous namespace in header
-
-// Helper: Cosine similarity between two feature vectors.
-// NOTE: With extreme values (>1e30), overflow to inf/inf produces NaN.
-// This is acceptable since real embeddings are normalized to [-1, 1] range.
-// If hardening is needed, use double precision or pre-normalize inputs.
-inline float cosine_similarity(const cv::Mat &a, const cv::Mat &b) {
-  return static_cast<float>(a.dot(b) / (cv::norm(a) * cv::norm(b)));
-}
-
 // Detailed auth result for diagnostics
 struct AuthResult {
   bool success = false;
@@ -38,7 +26,7 @@ struct AuthResult {
 class AuthEngine {
 public:
   AuthEngine();
-  ~AuthEngine();
+  ~AuthEngine() = default;
 
   // Rule of 5: Resource management (OpenCV pointers, mutexes) requires explicit
   // handling
@@ -47,7 +35,7 @@ public:
   AuthEngine(AuthEngine &&) = delete;
   AuthEngine &operator=(AuthEngine &&) = delete;
 
-  [[nodiscard]] bool init(const fs::path &config_path, bool preload_models = true);
+  [[nodiscard]] bool init(const std::filesystem::path &config_path, bool preload_models = true);
 
   using VerificationRunner = std::function<AuthResult(std::string_view, bool)>;
   void setVerificationRunner(VerificationRunner runner) { verification_runner_ = std::move(runner); }
@@ -79,7 +67,7 @@ public:
   // Config visibility
   [[nodiscard]] std::string getConfigString() const;
   [[nodiscard]] const Configuration &getConfig() const { return config; }
-  [[nodiscard]] std::string getActiveProvider() const;
+  [[nodiscard]] const std::string &getActiveProvider() const;
 
   // Face detection with dynamic resolution, channel normalization, and OpenCL fallback
   [[nodiscard]] cv::Mat detectFaces(const cv::Mat &frame, cv::Mat &out_faces);
@@ -108,8 +96,8 @@ private:
   cv::Ptr<cv::FaceDetectorYN> detector;
   cv::Ptr<cv::FaceRecognizerSF> recognizer;
 
-  fs::path detection_model_path;
-  fs::path recognition_model_path;
+  std::filesystem::path detection_model_path;
+  std::filesystem::path recognition_model_path;
 
   // Helper struct to hold a running camera and its config
   struct ActiveCamera {
@@ -140,11 +128,6 @@ private:
   verifyUserCore(std::string_view username,
                  const PerCameraCallback &callback = nullptr);
 
-  // Helper to match a face in a frame against a stored embedding
-  // Returns score (0.0 - 1.0)
-  [[nodiscard]] float matchFace(const cv::Mat &frame, const cv::Mat &stored_emb,
-                                cv::Mat &out_face);
-
   // Helper to calculate brightness
   [[nodiscard]] static double calculateBrightness(const cv::Mat &frame);
   void fallbackToCPU();
@@ -155,6 +138,7 @@ private:
   void unloadModels();
 
   std::chrono::steady_clock::time_point last_activity_;
+  std::string active_provider_ = "CPU (Default)";
 
   // Lockout state
   struct LockoutState {
