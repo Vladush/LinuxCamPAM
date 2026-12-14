@@ -11,20 +11,19 @@ DEFAULT_VERSION="6.1.2"
 TARGET_VERSION="${1:-$DEFAULT_VERSION}"
 UPSTREAM_URL="https://github.com/EmixamPP/linux-enable-ir-emitter.git"
 
+# All build state lives in a private, root-owned directory. Fixed /tmp paths
+# would let another local user plant files or binaries that root then runs.
+WORK_DIR=$(mktemp -d)
+chmod 0700 "$WORK_DIR"
+trap 'rm -rf -- "$WORK_DIR"' EXIT
+
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y git pkg-config libssl-dev libclang-dev libv4l-dev \
     libopencv-dev meson ninja-build libgtk-3-dev libyaml-cpp-dev \
     libargparse-dev cargo
 
-WORKDIR="$(mktemp -d /tmp/linuxcampam-ir.XXXXXX)"
-chmod 0700 "$WORKDIR"
-cleanup() {
-    rm -rf "$WORKDIR"
-}
-trap cleanup EXIT
-
-cd "$WORKDIR"
+cd "$WORK_DIR"
 git clone --depth 1 --branch "$TARGET_VERSION" "$UPSTREAM_URL" src
 cd src
 
