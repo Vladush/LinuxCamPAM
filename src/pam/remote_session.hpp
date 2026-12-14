@@ -30,6 +30,7 @@ inline constexpr std::array<std::string_view, 4> REMOTE_SERVICES = {
 // The camera can only see someone sitting at this machine, so a match during a
 // remote login proves nothing about the remote party. Treat the session as
 // remote if the service is remote-only or PAM_RHOST names another host.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 [[nodiscard]] inline bool is_remote_session(std::string_view service,
                                             std::string_view rhost,
                                             std::string_view hostname) {

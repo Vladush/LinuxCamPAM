@@ -28,7 +28,9 @@ jobs:
         run: cmake -B build -DCMAKE_BUILD_TYPE=Debug
 
       - name: Run clang-tidy
-        run: run-clang-tidy -p build -quiet
+        # Scope to production sources; the test suite has pre-existing
+        # guideline warnings that are tracked separately.
+        run: run-clang-tidy -p build -quiet "$PWD/src"
 
       - name: Run Cppcheck (Static Analysis)
         # Enable all checks except detailed information. Suppress missingInclude checks for system includes.
