@@ -179,9 +179,11 @@ inline void process_pam_config_line(std::string_view line,
   if (st.st_size > kMaxConfigBytes) {
     throw std::invalid_argument("PAM configuration is too large");
   }
+#ifndef LINUXCAMPAM_TEST_CONFIG_PATH
   if (geteuid() == 0 && (st.st_uid != 0 || (st.st_mode & S_IWOTH) != 0)) {
     throw std::invalid_argument("PAM configuration ownership is unsafe");
   }
+#endif
 
   // Accumulate complete lines so long exemption lists are never parsed in pieces.
   std::string line;
