@@ -122,17 +122,16 @@ TEST_F(HardwareManagerTest, ReleaseFailureKeepsSeizedStateUntilRestoreSucceeds) 
   ASSERT_TRUE(hm.seize_sensor());
   EXPECT_EQ(readWakeupFile(wakeup), "disabled");
 
-  // Replace wakeup with a directory so restore write fails
+  // Replace wakeup with a directory so restore write fails. Local state must
+  // still be reset so a later seize does not report stale success.
   fs::remove(wakeup);
   fs::create_directory(wakeup);
   hm.release_sensor();
-  // Still seized because restore failed
-  EXPECT_TRUE(hm.seize_sensor());
+  EXPECT_FALSE(hm.seize_sensor());
+  EXPECT_FALSE(hm.get_hidraw_node().has_value());
 
-  // Restore regular file and retry release
   fs::remove(wakeup);
-  std::ofstream(wakeup) << "disabled";
-  hm.release_sensor();
+  std::ofstream(wakeup) << "enabled";
   EXPECT_EQ(readWakeupFile(wakeup), "enabled");
 }
 

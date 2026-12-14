@@ -1,9 +1,27 @@
 #include "HardwareManager.hpp"
+#include "service/logger.hpp"
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <string_view>
 #include <system_error>
 #include <thread>
+
+namespace {
+[[nodiscard]] bool is_valid_i2c_address(std::string_view addr) {
+  constexpr size_t kMaxI2cAddrLen = 64;
+  if (addr.empty() || addr.size() > kMaxI2cAddrLen || addr.front() == '.' ||
+      addr.find("..") != std::string_view::npos) {
+    return false;
+  }
+  return std::all_of(addr.begin(), addr.end(), [](char c) {
+    const auto uc = static_cast<unsigned char>(c);
+    return std::isalnum(uc) != 0 || c == '_' || c == '-' || c == ':' ||
+           c == '.';
+  });
+}
+} // namespace
 
 bool HardwareManager::write_sysfs(const std::string& path, std::string_view value) {
     if (std::ofstream file{path}) {
@@ -53,8 +71,12 @@ void HardwareManager::resolve_current_driver() {
     }
 }
 
-HardwareManager::HardwareManager(std::string addr, std::filesystem::path sys_i2c_path, std::filesystem::path sys_hid_path, std::filesystem::path dev_path) 
-    : i2c_address(std::move(addr)), sys_i2c_path_(std::move(sys_i2c_path)), sys_hid_path_(std::move(sys_hid_path)), dev_path_(std::move(dev_path)) {}
+HardwareManager::HardwareManager(std::string addr, std::filesystem::path sys_i2c_path, std::filesystem::path sys_hid_path, std::filesystem::path dev_path)
+    : i2c_address(std::move(addr)), sys_i2c_path_(std::move(sys_i2c_path)), sys_hid_path_(std::move(sys_hid_path)), dev_path_(std::move(dev_path)) {
+    if (!is_valid_i2c_address(i2c_address)) {
+        throw std::invalid_argument("Invalid I2C address");
+    }
+}
 
 HardwareManager::~HardwareManager() noexcept {
     try {
@@ -92,12 +114,15 @@ bool HardwareManager::seize_sensor() {
 void HardwareManager::release_sensor() {
     if (!seized_) return;
     const auto wakeup = sys_i2c_path_ / i2c_address / "power" / "wakeup";
-    if (original_wakeup_ && write_sysfs(wakeup.string(), *original_wakeup_)) {
-        seized_ = false;
-        original_wakeup_.reset();
-        hid_id.clear();
-        previous_hid_driver.clear();
+    const bool restored =
+        original_wakeup_ && write_sysfs(wakeup.string(), *original_wakeup_);
+    if (!restored) {
+        log_warn("Failed to restore sensor wakeup state; resetting local state");
     }
+    seized_ = false;
+    original_wakeup_.reset();
+    hid_id.clear();
+    previous_hid_driver.clear();
 }
 
 std::optional<std::string> HardwareManager::get_hidraw_node() const {

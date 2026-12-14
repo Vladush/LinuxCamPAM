@@ -17,16 +17,20 @@ PresenceTripwire::~PresenceTripwire() noexcept {
 bool PresenceTripwire::start(const std::string& hidraw_node,
                               const HardwareId& hardware_id,
                               const PresenceCallback& cb) noexcept {
-    if (running_) return false;
+    if (running_ || worker_.joinable() || handle_) return false;
 
     try {
         parser_ = factory_.create(hardware_id.str());
+        callback_ = cb;
     } catch (...) {
+        parser_.reset();
+        callback_ = nullptr;
         return false;
     }
-    if (!parser_) return false;
-
-    callback_ = cb;
+    if (!parser_) {
+        callback_ = nullptr;
+        return false;
+    }
 
     if (hid_ops_.init() != 0) return false;
 
@@ -75,7 +79,13 @@ void PresenceTripwire::poll_loop() noexcept {
             if (auto state = parser_->parse_payload(buffer.data(),
                                                     static_cast<size_t>(bytes))) {
                 if (callback_) {
-                    callback_(state->human_present, state->confidence_cm);
+                    try {
+                        callback_(state->human_present, state->confidence_cm);
+                    } catch (...) {
+                        log_error("Presence callback threw; stopping tripwire.");
+                        running_ = false;
+                        break;
+                    }
                 }
             } else {
                 log_debug("HID payload failed to parse.");
@@ -83,7 +93,13 @@ void PresenceTripwire::poll_loop() noexcept {
         } else if (bytes < 0) {
             log_error("HID read failed, terminating polling thread.");
             // Revoke a previously reported presence on disconnect/read failure.
-            if (callback_) callback_(false, 0);
+            if (callback_) {
+                try {
+                    callback_(false, 0);
+                } catch (...) {
+                    log_error("Presence callback threw during disconnect.");
+                }
+            }
             running_ = false;
             break;
         }

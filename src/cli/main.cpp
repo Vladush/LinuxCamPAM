@@ -3,11 +3,13 @@
 #include "../common/ipc_protocol.hpp"
 #include "kde_lockscreen.hpp"
 #include "pam_config.hpp"
+#include "../service/utils.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <ctime>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
@@ -136,15 +138,29 @@ int run_check_kde(bool brief) {
 
 
 std::string get_current_user() {
-  const char *sudo_user = std::getenv("SUDO_USER");
-  if (sudo_user && strlen(sudo_user) > 0) {
-    return sudo_user;
+  if (getuid() == 0) {
+    const char *sudo_user = std::getenv("SUDO_USER");
+    if (sudo_user != nullptr && sudo_user[0] != '\0') {
+      return sudo_user;
+    }
   }
   const char *user = std::getenv("USER");
-  if (user && strlen(user) > 0) {
+  if (user != nullptr && user[0] != '\0') {
     return user;
   }
   return "";
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+bool response_has_label(const std::string &response, const std::string &label) {
+  std::istringstream stream(response);
+  std::string token;
+  while (stream >> token) {
+    if (token == label) {
+      return true;
+    }
+  }
+  return false;
 }
 
 constexpr int kDefaultCmdTimeoutMs = 5000;
@@ -221,6 +237,10 @@ int main(int argc, char *argv[]) {
       return 1;
     }
     std::string user = argv[2];
+    if (!linuxcampam::isValidUsername(user)) {
+      std::cerr << "Error: Invalid username." << '\n';
+      return 1;
+    }
 
     // First enroll the user
     std::string resp = send_cmd("ADD_USER " + user, kLongCmdTimeoutMs);
@@ -239,7 +259,7 @@ int main(int argc, char *argv[]) {
       }
 
       // Check if label exists and confirm overwrite
-      if (existing.find(label) != std::string::npos) {
+      if (response_has_label(existing, label)) {
         std::cout << "Label '" << label
                   << "' already exists. Overwrite? [y/N]: ";
         std::string confirm;
@@ -285,6 +305,10 @@ int main(int argc, char *argv[]) {
     }
 
     if (!may_access_user(user)) return 1;
+    if (!linuxcampam::isValidUsername(user)) {
+      std::cerr << "Error: Invalid username." << '\n';
+      return 1;
+    }
 
     if (is_new) {
       // Prompt for new label
@@ -326,6 +350,10 @@ int main(int argc, char *argv[]) {
     }
     std::string user = argv[2];
     if (!may_access_user(user)) return 1;
+    if (!linuxcampam::isValidUsername(user)) {
+      std::cerr << "Error: Invalid username." << '\n';
+      return 1;
+    }
     print_response(send_cmd("LIST_EMBEDDINGS " + user));
 
   } else if (op == "remove") {
@@ -336,6 +364,10 @@ int main(int argc, char *argv[]) {
     }
     std::string user = argv[2];
     if (!may_access_user(user)) return 1;
+    if (!linuxcampam::isValidUsername(user)) {
+      std::cerr << "Error: Invalid username." << '\n';
+      return 1;
+    }
     std::string label;
     for (int i = 3; i < argc; i++) {
       if (std::string(argv[i]) == "--label" && i + 1 < argc) {

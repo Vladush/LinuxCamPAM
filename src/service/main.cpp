@@ -11,10 +11,15 @@
 #include "PresenceTripwire.hpp"
 #include "VirtualKeyboard.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <chrono>
 #include <csignal>
 #include <filesystem>
 #include <fcntl.h>
+#include <mutex>
+#include <poll.h>
 #include <sys/prctl.h>
 #include <optional>
 #include <string>
@@ -23,7 +28,9 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <unordered_map>
 #include <unistd.h>
+#include <vector>
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
@@ -35,9 +42,41 @@ std::atomic<bool> g_running(true);
 std::atomic<bool> g_proximity_present(true); // Default to true so auth works if sensor is disabled
 
 constexpr int SOCKET_PERMS = 0666; // File permissions for the UNIX socket (world-readable/writable)
-constexpr int BACKLOG = 5; // Maximum length of the pending connections queue for the socket
-constexpr int kClientIpcTimeoutMs = 2000;
+constexpr int BACKLOG = 32;
+constexpr int kClientReadTimeoutMs = 100;
+constexpr int kClientWriteTimeoutMs = 2000;
+constexpr int kWorkerIpcTimeoutMs = 2000;
 constexpr int kWorkerPollIntervalMs = 1000;
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::string g_ir_emitter_version;
+
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::mutex g_rate_mutex;
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+std::unordered_map<uid_t, std::chrono::steady_clock::time_point> g_last_request;
+constexpr auto kMinRequestGap = std::chrono::milliseconds(250);
+
+bool allowRequest(uid_t uid) {
+  if (uid == 0) return true;
+  std::scoped_lock lock(g_rate_mutex);
+  const auto now = std::chrono::steady_clock::now();
+  auto &last = g_last_request[uid];
+  if (last.time_since_epoch().count() != 0 && now - last < kMinRequestGap) {
+    return false;
+  }
+  last = now;
+  return true;
+}
+
+std::string sanitizeForLog(std::string_view input) {
+  std::string sanitized;
+  sanitized.reserve(input.size());
+  for (char c : input) {
+    const auto uc = static_cast<unsigned char>(c);
+    sanitized += (std::iscntrl(uc) != 0) ? '?' : c;
+  }
+  return sanitized;
+}
 
 std::string joinTailArgs(const std::vector<std::string> &args, size_t start_idx,
                          std::string_view fallback = "") {
@@ -63,11 +102,12 @@ void signal_handler(int) noexcept {
 void handle_client(int fd, AuthEngine &engine) {
   linuxcampam::FileDescriptor client_fd(fd);
   std::string request;
-  if (!linuxcampam::protocol::recv_message(client_fd.get(), request, kClientIpcTimeoutMs)) {
+  if (!linuxcampam::protocol::recv_message(client_fd.get(), request,
+                                           kClientReadTimeoutMs)) {
     return;
   }
 
-  log_debug("Received Request: " + request);
+  log_debug("Received Request: " + sanitizeForLog(request));
 
   struct ucred cred{};
   socklen_t len = sizeof(struct ucred);
@@ -95,6 +135,12 @@ void handle_client(int fd, AuthEngine &engine) {
       if (!target_uid) return false; // invalid user
       return cred.uid == *target_uid;
     };
+
+    if (req.cmd != Command::GET_VERSION &&
+        req.cmd != Command::GET_LOG_LEVEL && !allowRequest(cred.uid)) {
+      response = "ERROR Rate limited";
+      req.cmd = Command::UNKNOWN;
+    }
 
     // Command Dispatch
     switch (req.cmd) {
@@ -143,10 +189,10 @@ void handle_client(int fd, AuthEngine &engine) {
       break;
     }
     case Command::GET_VERSION: {
-      std::string ir_status = linuxcampam::getIREmitterVersion(
-          engine.getConfig().ir_emitter_path.string());
       std::string ir_append =
-          ir_status.empty() ? "" : " (IR Emitter: " + ir_status + ")";
+          g_ir_emitter_version.empty()
+              ? ""
+              : " (IR Emitter: " + g_ir_emitter_version + ")";
 #ifdef LINUXCAMPAM_VERSION
       response = std::string(LINUXCAMPAM_VERSION) + ir_append;
 #else
@@ -167,9 +213,11 @@ void handle_client(int fd, AuthEngine &engine) {
         std::string auth_status =
             result.success ? "AUTH_SUCCESS" : ("AUTH_FAIL: " + result.reason);
         response = hw_status + " | " + auth_status;
-      } else {
+      } else if (cred.uid == 0) {
         bool hw_success = engine.testCameraAndAuth();
         response = hw_success ? "HW_OK" : "HW_FAIL";
+      } else {
+        response = "ERROR Permission Denied";
       }
       break;
     }
@@ -181,7 +229,8 @@ void handle_client(int fd, AuthEngine &engine) {
           response = "ERROR Permission Denied";
           break;
         }
-        bool success = engine.setLabel(req.args.front(), req.args.at(1));
+        const std::string label = joinTailArgs(req.args, 1);
+        bool success = engine.setLabel(req.args.front(), label);
         response = success ? "LABEL_SET" : "LABEL_FAIL";
       }
       break;
@@ -194,7 +243,7 @@ void handle_client(int fd, AuthEngine &engine) {
           response = "ERROR Permission Denied";
           break;
         }
-        std::string label = (req.args.size() > 1) ? req.args.at(1) : "default";
+        const std::string label = joinTailArgs(req.args, 1, "default");
         bool success = engine.trainUser(req.args.front(), label, true);
         response = success ? "TRAIN_SUCCESS" : "TRAIN_FAIL";
       }
@@ -236,6 +285,10 @@ void handle_client(int fd, AuthEngine &engine) {
       break;
     }
     case Command::GET_CONFIG: {
+      if (cred.uid != 0) {
+        response = "ERROR Permission Denied";
+        break;
+      }
       response = engine.getConfigString();
       break;
     }
@@ -285,7 +338,8 @@ void handle_client(int fd, AuthEngine &engine) {
     response = "ERROR Unknown Exception";
   }
 
-  linuxcampam::protocol::send_message(client_fd.get(), response, kClientIpcTimeoutMs);
+  linuxcampam::protocol::send_message(client_fd.get(), response,
+                                      kClientWriteTimeoutMs);
 }
 
 static void configure_logging(const Configuration &config) {
@@ -323,18 +377,23 @@ static int verification_worker(const char *config_path, std::string_view supervi
     if (ready < 0) return 1;
     if (ready == 0) { (void)engine.performMaintenance(); continue; }
     std::string request;
-    if (!linuxcampam::protocol::recv_message(DeadlineWorker::CHANNEL_FD, request, kClientIpcTimeoutMs)) return 0;
+    if (!linuxcampam::protocol::recv_message(DeadlineWorker::CHANNEL_FD, request, kWorkerIpcTimeoutMs)) return 0;
     try {
       auto data = json::parse(request);
       const auto user = data.at("user").get<std::string>();
       const bool diagnostic = data.at("diagnostic").get<bool>();
-      Logger::setLevel(static_cast<LogLevel>(data.at("log_level").get<int>()));
+      const int raw_level = data.at("log_level").get<int>();
+      if (raw_level < static_cast<int>(LogLevel::DEBUG) ||
+          raw_level > static_cast<int>(LogLevel::ERROR)) {
+        return 1;
+      }
+      Logger::setLevel(static_cast<LogLevel>(raw_level));
       AuthResult result;
       // The supervisor also tracks failures, so a restart cannot reset lockout.
       if (diagnostic) result = engine.verifyUserWithDetails(user);
       else { result.success = engine.verifyUser(user); }
       json response = {{"success", result.success}, {"reason", result.reason}, {"score", result.best_score}};
-      if (!linuxcampam::protocol::send_message(DeadlineWorker::CHANNEL_FD, response.dump(), kClientIpcTimeoutMs)) return 0;
+      if (!linuxcampam::protocol::send_message(DeadlineWorker::CHANNEL_FD, response.dump(), kWorkerIpcTimeoutMs)) return 0;
     } catch (const std::exception &error) {
       log_error(std::string("Verification worker failed: ") + error.what());
       return 1;
@@ -358,26 +417,32 @@ int main(int argc, const char *const argv[]) {
   }
 
   // Ensure run directory exists.
-  std::string socket_path = linuxcampam::SOCKET_PATH;
-  // Execution environments without root privileges might require a local temporary directory.
-  // System service usage with elevated privileges is assumed.
-  // Directory for socket is created if needed.
+  const std::string socket_path = linuxcampam::SOCKET_PATH;
   fs::path p(socket_path);
+  std::error_code ec;
   if (p.has_parent_path()) {
-    std::error_code ec;
     fs::create_directories(p.parent_path(), ec);
     if (ec) {
-      // Abort early. Uncaught exceptions here trigger std::terminate.
       log_error("Failed to create socket directory '" +
                 p.parent_path().string() + "': " + ec.message());
       return 1;
     }
+    const auto dir_status = fs::status(p.parent_path(), ec);
+    if (ec || !fs::is_directory(dir_status)) {
+      log_error("Socket directory is not usable: " + ec.message());
+      return 1;
+    }
+    if (geteuid() == 0 &&
+        (dir_status.permissions() & fs::perms::others_write) !=
+            fs::perms::none) {
+      log_error("Socket directory must not be world-writable");
+      return 1;
+    }
   }
 
-  // Config path
+  // Config path. Do not fall back to a CWD-relative file when running as root.
   std::string config_path = linuxcampam::CONFIG_PATH;
-  // Fallback to local config for dev
-  if (!fs::exists(config_path)) {
+  if (!fs::exists(config_path, ec) && !ec && geteuid() != 0) {
     config_path = "config.ini";
   }
 
@@ -385,22 +450,33 @@ int main(int argc, const char *const argv[]) {
   log_info("Loading Config: " + config_path);
 
   // OpenCL cache is wiped to prevent system hangs caused by stale kernels following Mesa updates.
-  std::filesystem::path home = "/root";
+  fs::path home = "/root";
   if (auto user_home = linuxcampam::getHomeDir(getuid())) {
     home = *user_home;
   }
-  fs::path opencv_cache = home / ".cache" / "opencv";
-  if (fs::exists(opencv_cache)) {
-    try {
-      fs::remove_all(opencv_cache);
+  const fs::path opencv_cache = home / ".cache" / "opencv";
+  if (fs::exists(opencv_cache, ec) && !ec) {
+    fs::remove_all(opencv_cache, ec);
+    if (ec) {
+      log_debug("OpenCL cache cleanup failed: " + ec.message());
+    } else {
       log_debug("Cleared OpenCL cache");
-    } catch (const std::exception &e) {
-      log_debug("OpenCL cache cleanup failed: " + std::string(e.what()));
     }
   }
 
-  DeadlineWorker verification({fs::read_symlink("/proc/self/exe").string(),
-                               "--verification-worker", fs::absolute(config_path).string(), std::to_string(getpid())});
+  const fs::path self_exe = fs::read_symlink("/proc/self/exe", ec);
+  if (ec || self_exe.empty()) {
+    log_error("Failed to resolve /proc/self/exe: " + ec.message());
+    return 1;
+  }
+  const fs::path absolute_config = fs::absolute(config_path, ec);
+  if (ec) {
+    log_error("Failed to resolve config path: " + ec.message());
+    return 1;
+  }
+  DeadlineWorker verification(
+      {self_exe.string(), "--verification-worker", absolute_config.string(),
+       std::to_string(getpid())});
   AuthEngine engine;
   // Initialize Engine
   if (!engine.init(config_path, false)) {
@@ -409,12 +485,16 @@ int main(int argc, const char *const argv[]) {
   }
 
   // Apply log settings from config
-  const auto& cfg = engine.getConfig();
-  int active_client = -1;
+  const auto &cfg = engine.getConfig();
+  g_ir_emitter_version =
+      linuxcampam::getIREmitterVersion(cfg.ir_emitter_path.string());
+  std::atomic<int> active_client{-1};
   engine.setVerificationRunner([&](std::string_view user, bool diagnostic) -> AuthResult {
     json request = {{"user", user}, {"diagnostic", diagnostic},
                     {"log_level", static_cast<int>(Logger::getLevel())}};
-    auto response = verification.request(request.dump(), std::chrono::milliseconds(cfg.timeout_ms), active_client);
+    auto response = verification.request(request.dump(),
+                                         std::chrono::milliseconds(cfg.timeout_ms),
+                                         active_client.load());
     if (!response) return {false, "Verification timeout or worker failure", 0.0f};
     auto result = json::parse(*response);
     // Recheck enforcement: a sensor failure during capture must revoke success too.
@@ -514,9 +594,14 @@ int main(int argc, const char *const argv[]) {
   }
 
   address.sun_family = AF_UNIX;
+  if (socket_path.size() >= sizeof(address.sun_path)) {
+    log_error("Socket path is too long");
+    return 1;
+  }
   // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-array-to-pointer-decay)
-  (void)std::snprintf(address.sun_path, sizeof(address.sun_path), "%s",
-                      socket_path.c_str());
+  std::memcpy(address.sun_path, socket_path.data(), socket_path.size());
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+  address.sun_path[socket_path.size()] = '\0';
 
   (void)unlink(socket_path.c_str()); // Remove old socket
   // NOLINTBEGIN(cppcoreguidelines-pro-type-reinterpret-cast)
@@ -527,10 +612,10 @@ int main(int argc, const char *const argv[]) {
     return 1;
   }
 
-  // Syslog was enabled earlier
-
-  // World-readable socket allows console users to trigger authentication
-  chmod(socket_path.c_str(), SOCKET_PERMS);
+  if (chmod(socket_path.c_str(), SOCKET_PERMS) != 0) {
+    log_error("Failed to chmod socket: " + std::string(std::strerror(errno)));
+    return 1;
+  }
 
   if (listen(server_fd.get(), BACKLOG) < 0) {
     perror("listen");
@@ -540,36 +625,32 @@ int main(int argc, const char *const argv[]) {
   log_info("Listening on " + socket_path);
 
   while (g_running) {
-    fd_set readfds;
-    FD_ZERO(&readfds);
-    FD_SET(server_fd.get(), &readfds);
+    pollfd server_poll{server_fd.get(), POLLIN, 0};
+    const int activity = poll(&server_poll, 1, 1000);
+    if (activity < 0) {
+      if (errno == EINTR) continue;
+      log_error("poll failed: " + std::string(std::strerror(errno)));
+      break;
+    }
 
-    // Timeout for select to allow checking g_running
-    struct timeval timeout = {};
-    timeout.tv_sec = 1;
-    timeout.tv_usec = 0;
-
-    int activity = select(server_fd.get() + 1, &readfds, NULL, NULL, &timeout);
-
-    if (g_running && activity > 0 && FD_ISSET(server_fd.get(), &readfds)) {
-      int new_socket = 0;
-      int addrlen = sizeof(address);
+    if (g_running && activity > 0 && (server_poll.revents & POLLIN) != 0) {
+      int new_socket = -1;
+      socklen_t addrlen = sizeof(address);
       // NOLINTBEGIN(cppcoreguidelines-pro-type-reinterpret-cast)
       new_socket =
           accept4(server_fd.get(), reinterpret_cast<struct sockaddr *>(&address),
-                  reinterpret_cast<socklen_t *>(&addrlen), SOCK_CLOEXEC);
+                  &addrlen, SOCK_CLOEXEC);
       // NOLINTEND(cppcoreguidelines-pro-type-reinterpret-cast)
       if (new_socket >= 0) {
         // Blocking execution is utilized; the camera enforces single-access exclusively.
-        active_client = new_socket;
+        active_client.store(new_socket);
         handle_client(new_socket, engine);
-        active_client = -1;
+        active_client.store(-1);
       }
     }
 
     // Always evaluate maintenance and walk-away lock timeout regardless of socket activity
     (void)engine.performMaintenance();
-
   }
 
   proximity_init_worker.join();
