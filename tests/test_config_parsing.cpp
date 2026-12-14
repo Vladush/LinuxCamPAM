@@ -89,7 +89,7 @@ TEST_F(ConfigParsingTest, ProximitySensorSettings) {
   loadConfig(R"(
 [Hardware]
 proximity_sensor=enabled
-proximity_sensor_id=TEST_ID
+proximity_sensor_id=TESTID
 proximity_enforce=true
 
 [Proximity]
@@ -103,7 +103,7 @@ lock_command=custom_lock
   )");
   
   EXPECT_EQ(config.proximity_sensor, Configuration::ProximitySensorMode::ENABLED);
-  EXPECT_EQ(config.proximity_sensor_id, "TEST_ID");
+  EXPECT_EQ(config.proximity_sensor_id, "TESTID");
   EXPECT_TRUE(config.proximity_enforce);
   
   EXPECT_FALSE(config.wake_enabled);
@@ -224,12 +224,9 @@ min_uid=2000
   EXPECT_EQ(config.min_uid, 2000);
 }
 
-TEST_F(ConfigParsingTest, NegativeMinUidFallback) {
-  loadConfig(R"(
-[Security]
-min_uid=-5
-  )");
-  EXPECT_EQ(config.min_uid, DEFAULT_MIN_UID);
+TEST_F(ConfigParsingTest, NegativeMinUidIsRejected) {
+  std::istringstream input("[Security]\nmin_uid=-5\n");
+  EXPECT_FALSE(loadStream(input));
 }
 
 TEST_F(ConfigParsingTest, PerformanceSettings) {
