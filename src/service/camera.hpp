@@ -42,7 +42,7 @@ public:
                   const std::filesystem::path &ir_cmd_path = "",
                   SessionFactory session_factory = nullptr,
                   DeviceResolver device_resolver = nullptr);
-  ~Camera() override;
+  ~Camera() override = default;
 
   // Delete copy/move to enforce unique ownership (Rule of 5)
   Camera(const Camera &) = delete;

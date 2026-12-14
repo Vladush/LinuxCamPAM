@@ -6,6 +6,7 @@
 #include "../common/device_validator.hpp"
 #include "../common/spawn_guards.hpp"
 #include <array>
+#include <cmath>
 #include <fcntl.h>
 #include <filesystem>
 #include <linux/videodev2.h>
@@ -60,7 +61,9 @@ public:
   }
 
   [[nodiscard]] bool detectExposureSupport(std::string_view path) override {
-    FileDescriptor fd_wrapper(::open(std::string(path).c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    FileDescriptor fd_wrapper(::open(std::string(path).c_str(),
+                                     O_RDWR | O_CLOEXEC | O_NONBLOCK |
+                                         O_NOFOLLOW));
     if (!fd_wrapper.isValid())
       return false;
 
@@ -124,7 +127,7 @@ public:
         log_warn("[Camera] Failed to restore auto-exposure on " + device_path_);
         restored = false;
       }
-      if (original_exp_ > 0 &&
+      if (std::isfinite(original_exp_) && original_exp_ != 0.0 &&
           !session_.setProperty(cv::CAP_PROP_EXPOSURE, original_exp_)) {
         log_warn("[Camera] Failed to restore exposure value on " + device_path_);
         restored = false;
@@ -171,6 +174,13 @@ void drainWarmupFrames(ICameraSession &session) {
 void Camera::triggerIrEmitter() {
   log_info("[Camera] Triggering IR emitter");
 
+  const std::string emitter_path = ir_emitter_path_.string();
+  if (!linuxcampam::isSafeExecutablePath(emitter_path)) {
+    log_error("[Camera] IR emitter path is not a safe executable: " +
+              emitter_path);
+    return;
+  }
+
   linuxcampam::spawn::SpawnFileActionsGuard actions;
   linuxcampam::spawn::SpawnAttrGuard attr;
   if (!actions.init() || !attr.init()) {
@@ -206,7 +216,7 @@ void Camera::triggerIrEmitter() {
 
   pid_t pid = -1;
   std::string cmd = "run";
-  std::string path_str = ir_emitter_path_.string();
+  std::string path_str = emitter_path;
   std::array<char *, 3> args = {path_str.data(), cmd.data(), nullptr};
 
   int status = posix_spawn(&pid, path_str.c_str(), actions.get(), attr.get(),
@@ -279,7 +289,7 @@ void Camera::triggerIrEmitter() {
     }
   } else {
     std::ostringstream oss;
-    oss << "[Camera] posix_spawn failed for " << ir_emitter_path_ << ": "
+    oss << "[Camera] posix_spawn failed for " << emitter_path << ": "
         << std::system_category().message(status) << " (" << status << ")";
     log_error(oss.str());
   }
@@ -305,8 +315,6 @@ Camera::Camera(std::string_view device_path, bool is_ir,
     log_error("[Camera] Invalid camera device path: " + raw_device_path_);
   }
 }
-
-Camera::~Camera() {}
 
 std::unique_ptr<ICameraSession> Camera::createSession() const {
   if (session_factory_) {
@@ -448,7 +456,9 @@ cv::Mat Camera::captureEnrollment(std::string_view hdr_mode, bool use_averaging,
     const double original_auto_exp = session->getProperty(cv::CAP_PROP_AUTO_EXPOSURE);
     const double original_exp = session->getProperty(cv::CAP_PROP_EXPOSURE);
 
-    if (!session->setProperty(cv::CAP_PROP_AUTO_EXPOSURE, 1)) {
+    constexpr double kV4l2ExposureManual = 1.0;
+    if (!session->setProperty(cv::CAP_PROP_AUTO_EXPOSURE,
+                              kV4l2ExposureManual)) {
       log_warn("[Camera] Failed to set manual exposure mode on " + device_path);
     } else {
       ExposureRestoreGuard restore_guard(
@@ -531,11 +541,14 @@ cv::Mat Camera::captureEnrollment(std::string_view hdr_mode, bool use_averaging,
 
 cv::Mat Camera::captureSingleOnSession(ICameraSession &session) {
   if (!is_ir_camera) {
-    cv::Mat frame;
-    if (!session.read(frame) || frame.empty()) {
-      return cv::Mat();
+    for (int attempt = 0; attempt < linuxcampam::IR_BURST_RETRY_ATTEMPTS;
+         ++attempt) {
+      cv::Mat frame;
+      if (session.read(frame) && !frame.empty()) {
+        return frame.clone();
+      }
     }
-    return frame.clone();
+    return cv::Mat();
   }
 
   auto reader = [&session](cv::Mat &out) {

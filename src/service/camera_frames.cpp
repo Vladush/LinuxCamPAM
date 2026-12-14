@@ -89,6 +89,10 @@ FrameMetrics evaluateFrame(const cv::Mat &frame, const CapturePolicy &policy) {
         (means.at(0) + means.at(1) + means.at(2)) / kRgbChannelCount;
   }
 
+  if (!std::isfinite(m.mean_brightness)) {
+    return {};
+  }
+
   m.is_lit = (m.mean_brightness >= policy.dark_threshold);
 
   const std::size_t total_pixels =
