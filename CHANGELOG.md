@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **IR Camera Pipeline Fixes**: Adaptive bimodal clustering to separate strobed IR_ON and IR_OFF frames, preventing ambient frame contamination during averaging in supported bursts and failing closed on ambiguous bursts.
 - **Dynamic Device Validation**: Enforced character-device validation at open time; camera construction is now free of hardware device opens and ioctl queries.
 - **Training & Enrollment Parity**: User training now honors configured HDR and frame averaging settings identical to enrollment.
+- **Security Hardening**: Pinned ONNX model revisions and SHA-256 checksums, replaced unsafe installer `/tmp` paths, migrated PAM logging to `pam_syslog()`, bounded subprocess waits, and enforced root-only access to hardware/config IPC commands.
 
 ### Changed
 
@@ -23,7 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking (`adaptive` IR policy)**: IR cameras (`type = ir`) now default to `mandatory = true`, and setting `mandatory = false` on an IR camera under `policy = adaptive` is rejected at config load. Use `policy = lenient` if an IR camera should be optional.
 - **Label Validation**: New or renamed embedding labels must be 1-32 characters from `[a-zA-Z0-9_.-]` without a leading `.` or `..`; existing legacy labels remain supported for refinement and removal.
 - **IR Pipeline Hardening**: IR bursts filter out overexposed frames and retry once on transient read failures, HDR enrollment restores exposure settings via an exception-safe scope guard, V4L2 sessions open by canonical device path, and `getIREmitterVersion()` uses a deadline-bounded, process-group-reaped `posix_spawn` helper.
+- **Breaking (`config`)**: Duplicate INI keys are rejected; malformed PAM security keys fail closed; `Paths.*`, camera IDs/types, log levels, lockout bounds, and `min_uid` are strictly validated.
 - Re-enrollment note: If IR profiles were enrolled with frame averaging in bright ambient rooms, add a fresh profile (`sudo linuxcampam add <username>`). Use the label prompt to replace or supplement existing profiles. Note that ordinary training (`sudo linuxcampam train <username>`) blends new captures into existing embeddings rather than replacing them.
+
+### Fixed
+
+- **Daemon Availability**: Prevented unbounded lock-command waits, fixed model reload poisoning, made diagnostic-image writes atomic, and replaced throwing startup filesystem calls with error-code paths.
+- **Auth Integrity**: Credential lockouts reset after expiry, hardware/timeout failures no longer trip credential lockout, zero-norm embeddings are rejected, and partial enrollment state is validated before promotion.
+- **PAM and IPC**: Exact `AUTH_SUCCESS` matching, `EINTR`/timeout handling, frame-size caps, and async-signal-safe shutdown.
+- **Systemd and CI**: Added a sandboxed generated unit, ASan/UBSan and clang-tidy jobs, and checksummed release assets.
 
 ### Docs
 
