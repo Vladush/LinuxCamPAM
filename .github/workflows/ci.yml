@@ -518,7 +518,7 @@ jobs:
       - build-i386
       - build-riscv64
       - build-arch-linux
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
