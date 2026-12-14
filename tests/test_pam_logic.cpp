@@ -64,18 +64,15 @@ TEST_F(PamConfigTest, WhitespaceHandling) {
   EXPECT_EQ(config.min_uid, 1234);
 }
 
-TEST_F(PamConfigTest, InvalidNumbersIgnored) {
-  auto config = loadConfig("min_uid = abc");
-  EXPECT_EQ(config.min_uid, linuxcampam::DEFAULT_MIN_UID);
+TEST_F(PamConfigTest, InvalidNumbersAreRejected) {
+  EXPECT_THROW(loadConfig("min_uid = abc"), std::invalid_argument);
 }
 
-TEST_F(PamConfigTest, InvalidNumbersFallbackToFirstValid) {
-  // Skip invalid 'abc', use the valid 500
-  auto config = loadConfig(R"(
+TEST_F(PamConfigTest, DuplicateKeysAreRejected) {
+  EXPECT_THROW(loadConfig(R"(
 min_uid = abc
 min_uid = 500
-)");
-  EXPECT_EQ(config.min_uid, 500);
+)"), std::invalid_argument);
 }
 
 TEST_F(PamConfigTest, CommentsIgnored) {
@@ -87,16 +84,14 @@ min_uid = 1000
   EXPECT_EQ(config.min_uid, 1000);
 }
 
-TEST_F(PamConfigTest, NegativeNumbersIgnored) {
-  // Negative values are invalid for UID
-  auto config = loadConfig("min_uid = -5");
-  EXPECT_EQ(config.min_uid, linuxcampam::DEFAULT_MIN_UID);
+TEST_F(PamConfigTest, NegativeNumbersAreRejected) {
+  EXPECT_THROW(loadConfig("min_uid = -5"), std::invalid_argument);
 }
 
 TEST_F(PamConfigTest, ExplicitZeroAllowed) {
   // 0 explicitly disables the check
   auto config = loadConfig("min_uid = 0");
-  EXPECT_EQ(config.min_uid, 0);
+  EXPECT_EQ(config.min_uid, 0U);
 }
 
 #ifndef DISABLE_WELCOME_MESSAGE

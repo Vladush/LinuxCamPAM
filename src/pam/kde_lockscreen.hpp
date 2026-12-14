@@ -1,14 +1,15 @@
 #pragma once
 #include "pam_config.hpp"
 
-#include <array>
+#include <algorithm>
 #include <cerrno>
-#include <cstdio>
+#include <cstdint>
+#include <fcntl.h>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
-#include <algorithm>
-#include <cstdint>
 
 namespace linuxcampam::kde {
 
@@ -118,31 +119,31 @@ next_token(std::string_view s) {
 }
 
 [[nodiscard]] inline Scan scan_file(const char *path) {
-  linuxcampam::FileHandle f(std::fopen(path, "re"));
-  if (!f) {
+  linuxcampam::FileDescriptor fd(
+      open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+  if (!fd.isValid()) {
     return errno == ENOENT ? Scan::Missing : Scan::Unreadable;
   }
-  if (std::fseek(f.get(), 0, SEEK_END) != 0) {
+  struct stat st {};
+  if (fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
     return Scan::Unreadable;
   }
-  long size = std::ftell(f.get());
-  if (size < 0) {
-    return Scan::Unreadable;
-  }
-  if (static_cast<size_t>(size) > MAX_STACK_BYTES) {
-    return Scan::TooLarge;
-  }
-  if (std::fseek(f.get(), 0, SEEK_SET) != 0) {
-    return Scan::Unreadable;
+  if (st.st_size < 0 || static_cast<size_t>(st.st_size) > MAX_STACK_BYTES) {
+    return st.st_size > 0 ? Scan::TooLarge : Scan::Unreadable;
   }
 
-  std::string text;
-  text.resize(static_cast<size_t>(size));
-  size_t n = std::fread(text.data(), 1, text.size(), f.get());
-  if (n != text.size() && std::ferror(f.get())) {
-    return Scan::Unreadable;
+  std::string text(static_cast<size_t>(st.st_size), '\0');
+  size_t total = 0;
+  while (total < text.size()) {
+    const ssize_t n = read(fd.get(), text.data() + total, text.size() - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return Scan::Unreadable;
+    }
+    if (n == 0) break;
+    total += static_cast<size_t>(n);
   }
-  text.resize(n);
+  text.resize(total);
   return scan_text(text);
 }
 
