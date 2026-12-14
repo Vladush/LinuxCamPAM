@@ -41,9 +41,11 @@ bool DeadlineWorker::start() {
 
   std::vector<char *> arguments;
   arguments.reserve(command_.size() + 1);
-  for (auto &part : command_) {
-    arguments.push_back(part.data());
-  }
+  std::transform(command_.begin(), command_.end(),
+                 std::back_inserter(arguments),
+                 [](const std::string &part) {
+                   return const_cast<char *>(part.data());
+                 });
   arguments.push_back(nullptr);
   if (!error)
     error = posix_spawn(&pid_, arguments.front(), actions.get(),

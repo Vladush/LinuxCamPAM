@@ -75,7 +75,7 @@ public:
             std::cerr << "[Logger] Failed to open log file: " << path << '\n';
             return;
         }
-        FILE *file = fdopen(fd, "a");
+        FILE *const file = fdopen(fd, "a");
         if (file == nullptr) {
             close(fd);
             std::cerr << "[Logger] Failed to open log file: " << path << '\n';
