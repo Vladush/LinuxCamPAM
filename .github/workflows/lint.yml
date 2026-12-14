@@ -19,8 +19,16 @@ jobs:
       - name: Install Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y cppcheck pandoc
+          sudo apt-get install -y cppcheck pandoc clang-tidy clang-format \
+            cmake libopencv-dev libpam0g-dev nlohmann-json3-dev \
+            libgtest-dev libgmock-dev libudev-dev libhidapi-dev pkg-config
           sudo npm install -g markdownlint-cli
+
+      - name: Configure for clang-tidy
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Run clang-tidy
+        run: run-clang-tidy -p build -quiet
 
       - name: Run Cppcheck (Static Analysis)
         # Enable all checks except detailed information. Suppress missingInclude checks for system includes.

@@ -28,11 +28,16 @@ jobs:
           pattern: linuxcampam-*-deb
           merge-multiple: true
 
+      - name: Generate checksums
+        run: sha256sum linuxcampam_*.deb > SHA256SUMS
+
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.workflow_run.head_branch }}
-          files: linuxcampam_*.deb
+          files: |
+            linuxcampam_*.deb
+            SHA256SUMS
           draft: false
           generate_release_notes: true
           fail_on_unmatched_files: true

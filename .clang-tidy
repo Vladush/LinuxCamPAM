@@ -11,5 +11,5 @@ Checks: |
   -cppcoreguidelines-pro-type-vararg,
   -cert-err58-cpp
 WarningsAsErrors: "*"
-HeaderFilterRegex: '^(src|include/(?!json\.hpp))'
+HeaderFilterRegex: '(^|/)(src/|include/(constants|SensorParser)\.hpp)'
 FormatStyle: file

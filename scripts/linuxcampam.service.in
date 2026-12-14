@@ -1,0 +1,35 @@
+[Unit]
+Description=LinuxCamPAM Facial Authentication Service
+After=local-fs.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+RuntimeDirectory=linuxcampam
+RuntimeDirectoryMode=0755
+ExecStartPre=-@CMAKE_INSTALL_FULL_BINDIR@/linux-enable-ir-emitter run
+ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/detect_opencl.sh @CMAKE_INSTALL_FULL_BINDIR@/linuxcampamd
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/linuxcampam -/var/log/linuxcampam -/root/.cache/opencv /sys/bus/i2c/devices
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectKernelModules=yes
+ProtectKernelTunables=no
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+DevicePolicy=closed
+DeviceAllow=char-video4linux rw
+DeviceAllow=char-hidraw rw
+DeviceAllow=/dev/uinput rw
+DeviceAllow=/dev/dri rw
+
+[Install]
+WantedBy=multi-user.target

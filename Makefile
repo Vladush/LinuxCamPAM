@@ -44,6 +44,11 @@ uninstall:
 	@sudo rm -f /lib/x86_64-linux-gnu/security/pam_linuxcampam.so
 	@sudo rm -f /lib/systemd/system/linuxcampam.service
 	@sudo rm -f /usr/share/pam-configs/linuxcampam
+	@if [ "$(CONFIRM_PURGE)" != "1" ]; then \
+		echo "Refusing to delete /etc/linuxcampam (enrolled biometrics)."; \
+		echo "Re-run with CONFIRM_PURGE=1 to remove profiles."; \
+		exit 1; \
+	fi
 	@sudo rm -rf /etc/linuxcampam
 	@sudo systemctl daemon-reload
 	@echo "Uninstall complete."
