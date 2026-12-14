@@ -30,7 +30,8 @@ jobs:
       - name: Run clang-tidy
         # Scope to production sources; the test suite has pre-existing
         # guideline warnings that are tracked separately.
-        run: run-clang-tidy -p build -quiet "$PWD/src"
+        run: |
+          clang-tidy -p build $(git ls-files 'src/*.cpp' 'src/**/*.cpp')
 
       - name: Run Cppcheck (Static Analysis)
         # Enable all checks except detailed information. Suppress missingInclude checks for system includes.
