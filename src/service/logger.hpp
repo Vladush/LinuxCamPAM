@@ -75,6 +75,7 @@ public:
             std::cerr << "[Logger] Failed to open log file: " << path << '\n';
             return;
         }
+        // cppcheck-suppress constVariablePointer
         FILE *const file = fdopen(fd, "a");
         if (file == nullptr) {
             close(fd);
