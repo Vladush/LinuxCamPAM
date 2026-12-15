@@ -32,6 +32,8 @@ private:
     std::string i2c_address;
     std::string hid_id;
     std::string previous_hid_driver;
+    std::optional<std::string> original_wakeup_;
+    bool seized_ = false;
 
     [[nodiscard]] static bool write_sysfs(const std::string& path, std::string_view value);
     [[nodiscard]] bool resolve_hid_device();

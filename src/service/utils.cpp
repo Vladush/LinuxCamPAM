@@ -1,23 +1,32 @@
 #include "utils.hpp"
 
 #include "constants.hpp"
+#include "../common/device_validator.hpp"
+#include "../common/spawn_guards.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <linux/videodev2.h>
+#include <poll.h>
+#include <pwd.h>
+#include <signal.h>
+#include <spawn.h>
 #include <string_view>
 #include <sys/ioctl.h>
-#include <spawn.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
-#include <pwd.h>
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 extern char **environ;
@@ -30,33 +39,40 @@ namespace linuxcampam {
 
 std::vector<std::string> RealCameraBackend::getDevicePaths() const {
   std::vector<std::string> paths;
-  if (!fs::exists("/dev"))
-    return paths;
-
-  for (const auto &entry : fs::directory_iterator("/dev")) {
-    std::string name = entry.path().filename().string();
-    if (name.rfind("video", 0) == 0) {
-      paths.push_back(entry.path().string());
+  std::error_code ec;
+  fs::directory_iterator it("/dev", fs::directory_options::skip_permission_denied,
+                            ec);
+  const fs::directory_iterator end;
+  while (!ec && it != end) {
+    const std::string path = it->path().string();
+    if (isStandardVideoDeviceString(path)) {
+      paths.push_back(path);
     }
+    it.increment(ec);
   }
   return paths;
 }
 
 bool RealCameraBackend::isVideoCaptureDevice(std::string_view path) const {
-  FileDescriptor fd(open(std::string(path).c_str(), O_RDONLY | O_NONBLOCK));
+  FileDescriptor fd(open(std::string(path).c_str(),
+                         O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW));
   if (!fd.isValid())
     return false;
 
   struct v4l2_capability cap = {};
   if (ioctl(fd.get(), VIDIOC_QUERYCAP, &cap) < 0)
     return false;
-  return (cap.device_caps & V4L2_CAP_VIDEO_CAPTURE);
+  const uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) != 0
+                            ? cap.device_caps
+                            : cap.capabilities;
+  return (caps & V4L2_CAP_VIDEO_CAPTURE) != 0;
 }
 
 std::vector<uint32_t>
 RealCameraBackend::getPixelFormats(std::string_view path) const {
   std::vector<uint32_t> formats;
-  FileDescriptor fd(open(std::string(path).c_str(), O_RDONLY | O_NONBLOCK));
+  FileDescriptor fd(open(std::string(path).c_str(),
+                         O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW));
   if (!fd.isValid())
     return formats;
 
@@ -138,61 +154,253 @@ int poll_remaining_ms(std::chrono::steady_clock::time_point deadline,
   return static_cast<int>(remaining);
 }
 
-std::string getIREmitterVersion(std::string_view path) {
-  if (path.empty()) return {};
+namespace {
 
-  auto is_safe = [](char c) {
-    return std::isalnum(static_cast<unsigned char>(c))
-        || c == '/' || c == '.' || c == '_' || c == '-';
-  };
-  if (!std::all_of(path.begin(), path.end(), is_safe)) return {};
-  if (!fs::exists(path)) return {};
-
-  std::array<int, 2> pipefd{};
-  if (pipe(pipefd.data()) != 0) return {};
-
-  posix_spawn_file_actions_t actions;
-  posix_spawn_file_actions_init(&actions);
-  posix_spawn_file_actions_adddup2(&actions, pipefd[1], STDOUT_FILENO);
-  posix_spawn_file_actions_addclose(&actions, pipefd[0]);
-
-  std::string path_str(path);
-  std::string flag = "-V";
-  std::array<char*, 3> argv = {
-    path_str.data(),
-    flag.data(),
-    nullptr
-  };
-
-  pid_t pid = 0;
-  int status = posix_spawn(&pid, path_str.c_str(), &actions, nullptr,
-                           argv.data(), environ);
-  posix_spawn_file_actions_destroy(&actions);
-  close(pipefd[1]);
-
-  std::string version;
-  if (status == 0) {
-    constexpr size_t buf_size = 128;
-    std::array<char, buf_size> buf{};
-    ssize_t n = read(pipefd[0], buf.data(), buf.size() - 1);
-    if (n > 0) {
-      version.assign(buf.data(), static_cast<size_t>(n));
-      while (!version.empty() && (version.back() == '\n' || version.back() == '\r'))
-        version.pop_back();
-    }
-    waitpid(pid, nullptr, 0);
+bool hasValidIdentifierCharset(std::string_view value, bool allow_dollar) {
+  if (value.empty() || value.front() == '.') {
+    return false;
   }
-  close(pipefd[0]);
-  return version;
+  if (std::adjacent_find(value.begin(), value.end(), [](char a, char b) {
+        return a == '.' && b == '.';
+      }) != value.end()) {
+    return false;
+  }
+  return std::all_of(value.begin(), value.end(), [allow_dollar](char c) {
+    const auto uc = static_cast<unsigned char>(c);
+    return std::isalnum(uc) != 0 || c == '_' || c == '.' || c == '-' ||
+           (allow_dollar && c == '$');
+  });
 }
 
-int execute_command_spawn(const std::string& command_line) {
-  constexpr size_t MAX_COMMAND_LENGTH = 4096;
-  if (command_line.empty() || command_line.length() > MAX_COMMAND_LENGTH) {
+bool waitForChildWithDeadline(pid_t pid,
+                              std::chrono::steady_clock::time_point deadline,
+                              int &wait_status) {
+  pid_t waited = waitpid(pid, &wait_status, WNOHANG);
+  if (waited == pid) {
+    return true;
+  }
+  if (waited < 0 && errno != EINTR) {
+    return false;
+  }
+
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+  FileDescriptor pidfd(static_cast<int>(syscall(SYS_pidfd_open, pid, 0)));
+  if (pidfd.isValid()) {
+    while (true) {
+      const int remaining =
+          poll_remaining_ms(deadline, std::chrono::steady_clock::now());
+      if (remaining <= 0) {
+        return false;
+      }
+      pollfd pfd{pidfd.get(), POLLIN, 0};
+      const int ret = poll(&pfd, 1, remaining);
+      if (ret < 0 && errno == EINTR) {
+        continue;
+      }
+      if (ret <= 0) {
+        return false;
+      }
+      while ((waited = waitpid(pid, &wait_status, 0)) < 0 && errno == EINTR) {}
+      return waited == pid;
+    }
+  }
+
+  constexpr int kFallbackPollMs = 5;
+  while (true) {
+    waited = waitpid(pid, &wait_status, WNOHANG);
+    if (waited == pid) {
+      return true;
+    }
+    if (waited < 0 && errno != EINTR) {
+      return false;
+    }
+    const int remaining =
+        poll_remaining_ms(deadline, std::chrono::steady_clock::now());
+    if (remaining <= 0) {
+      return false;
+    }
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(std::min(remaining, kFallbackPollMs)));
+  }
+}
+
+void reapProcessGroup(pid_t pid) {
+  if (pid <= 0) {
+    return;
+  }
+  (void)kill(-pid, SIGKILL);
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+}
+
+} // namespace
+
+bool isSafeExecutablePath(std::string_view path) {
+  if (path.empty() || path.front() != '/' ||
+      path.find("..") != std::string_view::npos) {
+    return false;
+  }
+  const bool safe_chars =
+      std::all_of(path.begin(), path.end(), [](char c) {
+        const auto uc = static_cast<unsigned char>(c);
+        return std::isalnum(uc) != 0 || c == '/' || c == '.' || c == '_' ||
+               c == '-';
+      });
+  if (!safe_chars) {
+    return false;
+  }
+  std::string path_str(path);
+  std::error_code ec;
+  if (!fs::is_regular_file(path_str, ec) || ec) {
+    return false;
+  }
+  return ::access(path_str.c_str(), X_OK) == 0;
+}
+
+std::string getIREmitterVersion(std::string_view path, int timeout_ms) {
+  if (timeout_ms <= 0 || !isSafeExecutablePath(path)) {
+    return {};
+  }
+  std::string path_str(path);
+
+  std::array<int, 2> pipefd{};
+  if (pipe2(pipefd.data(), O_CLOEXEC) != 0) {
+    return {};
+  }
+  FileDescriptor read_fd(pipefd.at(0));
+  FileDescriptor write_fd(pipefd.at(1));
+  if (!spawn::ensureAboveStdFds(read_fd) ||
+      !spawn::ensureAboveStdFds(write_fd)) {
+    return {};
+  }
+
+  const int read_flags = fcntl(read_fd.get(), F_GETFL, 0);
+  if (read_flags < 0 ||
+      fcntl(read_fd.get(), F_SETFL, read_flags | O_NONBLOCK) < 0) {
+    return {};
+  }
+
+  spawn::SpawnFileActionsGuard actions;
+  spawn::SpawnAttrGuard attr;
+  if (!actions.init() || !attr.init()) {
+    return {};
+  }
+
+  int spawn_err = posix_spawn_file_actions_addopen(
+      actions.get(), STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+  if (spawn_err == 0) {
+    spawn_err = posix_spawn_file_actions_addopen(
+        actions.get(), STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+  }
+  if (spawn_err == 0) {
+    spawn_err = posix_spawn_file_actions_adddup2(
+        actions.get(), write_fd.get(), STDOUT_FILENO);
+  }
+  if (spawn_err == 0) {
+    spawn_err = spawn::addCloseFrom(actions.get(), STDERR_FILENO + 1);
+  }
+  if (spawn_err == 0) {
+    spawn_err = posix_spawnattr_setflags(attr.get(), POSIX_SPAWN_SETPGROUP);
+  }
+  if (spawn_err == 0) {
+    spawn_err = posix_spawnattr_setpgroup(attr.get(), 0);
+  }
+  if (spawn_err != 0) {
+    return {};
+  }
+
+  std::string flag = "-V";
+  std::array<char *, 3> argv = {path_str.data(), flag.data(), nullptr};
+  pid_t pid = -1;
+  spawn_err = posix_spawn(&pid, path_str.c_str(), actions.get(), attr.get(),
+                          argv.data(), environ);
+  write_fd = FileDescriptor{};
+  if (spawn_err != 0 || pid <= 0) {
+    return {};
+  }
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  constexpr size_t kMaxVersionBytes = 128;
+  std::string output;
+  bool timed_out = false;
+
+  while (output.size() < kMaxVersionBytes) {
+    const int remaining =
+        poll_remaining_ms(deadline, std::chrono::steady_clock::now());
+    if (remaining <= 0) {
+      timed_out = true;
+      break;
+    }
+
+    pollfd pfd{read_fd.get(), POLLIN, 0};
+    const int ready = poll(&pfd, 1, remaining);
+    if (ready < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    if (ready == 0) {
+      timed_out = true;
+      break;
+    }
+    if ((pfd.revents & (POLLIN | POLLHUP)) != 0) {
+      std::array<char, kMaxVersionBytes> buf{};
+      const size_t to_read =
+          std::min(buf.size(), kMaxVersionBytes - output.size());
+      const ssize_t n = read(read_fd.get(), buf.data(), to_read);
+      if (n > 0) {
+        output.append(buf.data(), static_cast<size_t>(n));
+        continue;
+      }
+      if (n == 0) {
+        break;
+      }
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+        continue;
+      }
+      break;
+    }
+    if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+      break;
+    }
+  }
+  read_fd = FileDescriptor{};
+
+  int wait_status = 0;
+  if (timed_out || !waitForChildWithDeadline(pid, deadline, wait_status)) {
+    reapProcessGroup(pid);
+    return {};
+  }
+  if (!WIFEXITED(wait_status) || WEXITSTATUS(wait_status) != 0) {
+    return {};
+  }
+
+  while (!output.empty() &&
+         (output.back() == '\n' || output.back() == '\r')) {
+    output.pop_back();
+  }
+  if (output.empty()) {
+    return {};
+  }
+  const bool has_ctrl = std::any_of(output.begin(), output.end(), [](char c) {
+    return std::iscntrl(static_cast<unsigned char>(c)) != 0;
+  });
+  if (has_ctrl) {
+    return {};
+  }
+  return output;
+}
+
+int execute_command_spawn(const std::string &command_line, int timeout_ms) {
+  constexpr size_t kMaxCommandLength = 4096;
+  if (command_line.empty() || command_line.length() > kMaxCommandLength ||
+      timeout_ms <= 0) {
     return -1;
   }
 
-  // Simple string tokenizer respecting single and double quotes
+  // Simple string tokenizer respecting single and double quotes.
   std::vector<std::string> args;
   std::string current_arg;
   bool in_single_quote = false;
@@ -200,11 +408,10 @@ int execute_command_spawn(const std::string& command_line) {
   bool escape_next = false;
 
   for (char c : command_line) {
-    // Basic sanitization: reject unprintable control characters (except whitespace)
-    if (std::iscntrl(static_cast<unsigned char>(c)) && !std::isspace(static_cast<unsigned char>(c))) {
+    const auto uc = static_cast<unsigned char>(c);
+    if (std::iscntrl(uc) != 0 && std::isspace(uc) == 0) {
       return -1;
     }
-
     if (escape_next) {
       current_arg += c;
       escape_next = false;
@@ -222,7 +429,7 @@ int execute_command_spawn(const std::string& command_line) {
       in_double_quote = !in_double_quote;
       continue;
     }
-    if (std::isspace(c) && !in_single_quote && !in_double_quote) {
+    if (std::isspace(uc) != 0 && !in_single_quote && !in_double_quote) {
       if (!current_arg.empty()) {
         args.push_back(current_arg);
         current_arg.clear();
@@ -231,73 +438,112 @@ int execute_command_spawn(const std::string& command_line) {
     }
     current_arg += c;
   }
+  if (escape_next || in_single_quote || in_double_quote) {
+    return -1;
+  }
   if (!current_arg.empty()) {
     args.push_back(current_arg);
   }
-
   if (args.empty()) return -1;
 
-  struct ArgvGuard {
-    std::vector<char*> ptrs;
-    ~ArgvGuard() { std::for_each(ptrs.begin(), ptrs.end(), free); }
-    ArgvGuard() = default;
-    ArgvGuard(const ArgvGuard&) = delete;
-    ArgvGuard& operator=(const ArgvGuard&) = delete;
-    ArgvGuard(ArgvGuard&&) = delete;
-    ArgvGuard& operator=(ArgvGuard&&) = delete;
-  } argv;
+  linuxcampam::spawn::SpawnFileActionsGuard actions;
+  linuxcampam::spawn::SpawnAttrGuard attr;
+  if (!actions.init() || !attr.init()) return -1;
 
-  argv.ptrs.reserve(args.size() + 1);
-  std::transform(args.begin(), args.end(), std::back_inserter(argv.ptrs),
-                 [](const std::string& arg) { return strdup(arg.c_str()); });
-  argv.ptrs.push_back(nullptr);
+  int error =
+      posix_spawn_file_actions_addopen(actions.get(), STDIN_FILENO, "/dev/null",
+                                       O_RDONLY, 0);
+  if (!error) {
+    error = posix_spawn_file_actions_addopen(
+        actions.get(), STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+  }
+  if (!error) {
+    error = posix_spawn_file_actions_addopen(
+        actions.get(), STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+  }
+  if (!error) {
+    error = linuxcampam::spawn::addCloseFrom(actions.get(), STDERR_FILENO + 1);
+  }
+  if (!error) {
+    error = posix_spawnattr_setflags(attr.get(), POSIX_SPAWN_SETPGROUP);
+  }
+  if (!error) error = posix_spawnattr_setpgroup(attr.get(), 0);
+  if (error != 0) return -1;
+
+  std::vector<char *> argv;
+  argv.reserve(args.size() + 1);
+  // cppcheck-suppress constVariableReference
+  for (auto &arg : args) {
+    // cppcheck-suppress useStlAlgorithm
+    argv.push_back(arg.data());
+  }
+  argv.push_back(nullptr);
 
   pid_t pid = -1;
-  int status = posix_spawnp(&pid, argv.ptrs[0], nullptr, nullptr, argv.ptrs.data(), environ);
-
-  if (status != 0) {
-    return status;
+  const int spawn_rc = posix_spawnp(&pid, argv.front(), actions.get(),
+                                    attr.get(), argv.data(), environ);
+  if (spawn_rc != 0 || pid <= 0) {
+    return spawn_rc != 0 ? spawn_rc : -1;
   }
 
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(timeout_ms);
   int wait_status = 0;
-  if (waitpid(pid, &wait_status, 0) != -1) {
-    if (WIFEXITED(wait_status)) {
-      return WEXITSTATUS(wait_status);
-    }
+  if (!waitForChildWithDeadline(pid, deadline, wait_status)) {
+    reapProcessGroup(pid);
+    return -1;
   }
-  return -1;
+  return WIFEXITED(wait_status) ? WEXITSTATUS(wait_status) : -1;
 }
 
 bool isValidUsername(std::string_view username) {
-  if (username.empty() || username.length() > linuxcampam::MAX_USERNAME_LENGTH)
-    return false;
+  return username.length() <= linuxcampam::MAX_USERNAME_LENGTH &&
+         hasValidIdentifierCharset(username, /*allow_dollar=*/true);
+}
 
-  // Hidden files
-  if (username.front() == '.')
-    return false;
+bool isValidLabel(std::string_view label) {
+  return label.length() <= linuxcampam::MAX_LABEL_LENGTH &&
+         hasValidIdentifierCharset(label, /*allow_dollar=*/false);
+}
 
-  // Detect Path Traversal ("..")
-  // Using explicit loop or adjacent_find
-  for (size_t i = 1; i < username.length(); ++i) {
-    if (username[i] == '.' && username[i - 1] == '.')
-      return false;
+bool isValidEmbedding(const std::vector<float> &embedding) {
+  if (embedding.size() != linuxcampam::SFACE_EMBEDDING_DIM) {
+    return false;
   }
-
-  // Strict allowlist (a-z, A-Z, 0-9, _, ., -, $)
-  return std::all_of(username.begin(), username.end(), [](char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' ||
-           c == '$';
-  });
+  double norm_sq = 0.0;
+  for (const float value : embedding) {
+    if (!std::isfinite(value)) {
+      return false;
+    }
+    norm_sq += static_cast<double>(value) * static_cast<double>(value);
+  }
+  constexpr double kMinEmbeddingNormSq = 1e-6;
+  return norm_sq > kMinEmbeddingNormSq;
 }
 
 std::optional<std::filesystem::path> getHomeDir(uid_t uid) {
   struct passwd pwd{};
   struct passwd *result = nullptr;
-  constexpr size_t GETPWUID_BUFFER_SIZE = 16384;
-  std::vector<char> buf(GETPWUID_BUFFER_SIZE);
-  if (getpwuid_r(uid, &pwd, buf.data(), buf.size(), &result) == 0 && result) {
-    return std::filesystem::path(result->pw_dir);
+  constexpr size_t kInitialBufferSize = 16384U;
+  constexpr size_t kMaxBufferSize = size_t{1} << 20;
+  size_t size = kInitialBufferSize;
+  while (size <= kMaxBufferSize) {
+    std::vector<char> buf(size);
+    int error = 0;
+    while ((error = getpwuid_r(uid, &pwd, buf.data(), buf.size(), &result)) ==
+           EINTR) {
+    }
+    if (error == 0) {
+      if (result != nullptr && result->pw_dir != nullptr &&
+          result->pw_dir[0] != '\0') {
+        return std::filesystem::path(result->pw_dir);
+      }
+      return std::nullopt;
+    }
+    if (error != ERANGE) {
+      return std::nullopt;
+    }
+    size *= 2;
   }
   return std::nullopt;
 }

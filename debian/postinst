@@ -30,7 +30,7 @@ if [ "$1" = "configure" ]; then
     # Run Camera Config Detection (only on fresh install, $2 is empty)
     if [ -z "$2" ] && [ -x /usr/bin/linuxcampam-setup-config ]; then
         echo "Auto-configuring cameras..."
-        /usr/bin/linuxcampam-setup-config || true
+        timeout 30 /usr/bin/linuxcampam-setup-config || true
     fi
 
     echo "Registering LinuxCamPAM with PAM..."

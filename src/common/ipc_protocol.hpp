@@ -2,16 +2,20 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cstdint>
+#include <cstring>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <vector>
 #include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
-#include <poll.h>
 #include <time.h>
-#include <string.h>
+#include <utility>
+#include <vector>
 
 namespace linuxcampam {
 namespace protocol {
@@ -92,12 +96,18 @@ inline Command stringToCommand(std::string_view str) {
 }
 
 struct Request {
-  Command cmd;
+  Command cmd = Command::UNKNOWN;
   std::vector<std::string> args;
 
   [[nodiscard]] std::string serialize() const {
     std::string out = commandToString(cmd);
     for (const auto &arg : args) {
+      if (std::any_of(arg.begin(), arg.end(), [](char c) {
+            const auto uc = static_cast<unsigned char>(c);
+            return std::iscntrl(uc) != 0 || c == '\0';
+          })) {
+        throw std::invalid_argument("IPC argument contains control characters");
+      }
       out += " " + arg;
     }
     return out;
@@ -134,34 +144,55 @@ constexpr uint32_t kMaxFrameSize = 1024 * 1024;
 
 inline int64_t _now_ms() {
     struct timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
     return static_cast<int64_t>(ts.tv_sec) * kMsPerSec + ts.tv_nsec / kNsPerMs;
 }
 
-inline bool send_message(int fd, const std::string& msg, int timeout_ms = kDefaultIpcTimeoutMs) {
-    int64_t deadline = _now_ms() + timeout_ms;
+inline bool send_message(int fd, std::string_view msg,
+                         int timeout_ms = kDefaultIpcTimeoutMs) {
+    if (msg.size() > kMaxFrameSize) {
+        errno = EMSGSIZE;
+        return false;
+    }
+    const int64_t deadline = _now_ms() + timeout_ms;
     std::array<char, kHeaderSize> header{};
     header.at(0) = static_cast<char>(PROTOCOL_VERSION);
-    uint32_t len = static_cast<uint32_t>(msg.size());
-    memcpy(header.data() + 1, &len, sizeof(len));
+    const auto len = static_cast<uint32_t>(msg.size());
+    const uint32_t len_net = htonl(len);
+    std::memcpy(header.data() + 1, &len_net, sizeof(len_net));
 
     int flags = MSG_DONTWAIT;
 #ifdef MSG_NOSIGNAL
     flags |= MSG_NOSIGNAL;
 #endif
 
-    auto send_all = [&](const char* buf, size_t length) {
+    auto send_all = [&](const char *buf, size_t length) -> bool {
         size_t sent = 0;
         while (sent < length) {
-            int64_t current = _now_ms();
-            if (current >= deadline) return false;
-            struct pollfd pfd = {fd, POLLOUT, 0};
-            int timeout = static_cast<int>(std::max<int64_t>(0, deadline - current));
-            int ret = poll(&pfd, 1, timeout);
-            if (ret <= 0) return false;
-            ssize_t n = send(fd, buf + sent, length - sent, flags);
+            const int64_t remaining = deadline - _now_ms();
+            if (remaining <= 0) {
+                errno = ETIMEDOUT;
+                return false;
+            }
+            struct pollfd pfd{fd, POLLOUT, 0};
+            const int timeout =
+                static_cast<int>(std::min<int64_t>(remaining, INT_MAX));
+            const int ret = poll(&pfd, 1, timeout);
+            if (ret < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (ret == 0) {
+                errno = ETIMEDOUT;
+                return false;
+            }
+            const ssize_t n = send(fd, buf + sent, length - sent, flags);
             if (n < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                    continue;
+                }
                 return false;
             }
             if (n == 0) return false;
@@ -170,24 +201,39 @@ inline bool send_message(int fd, const std::string& msg, int timeout_ms = kDefau
         return true;
     };
 
-    if (!send_all(header.data(), header.size())) return false;
-    return send_all(msg.data(), len);
+    return send_all(header.data(), header.size()) &&
+           send_all(msg.data(), len);
 }
 
-inline bool recv_message(int fd, std::string& out_msg, int timeout_ms = kDefaultIpcTimeoutMs) {
-    int64_t deadline = _now_ms() + timeout_ms;
-    auto recv_all = [&](char* buf, size_t length) {
+inline bool recv_message(int fd, std::string &out_msg,
+                         int timeout_ms = kDefaultIpcTimeoutMs) {
+    const int64_t deadline = _now_ms() + timeout_ms;
+    auto recv_all = [&](char *buf, size_t length) -> bool {
         size_t received = 0;
         while (received < length) {
-            int64_t current = _now_ms();
-            if (current >= deadline) return false;
-            struct pollfd pfd = {fd, POLLIN, 0};
-            int timeout = static_cast<int>(std::max<int64_t>(0, deadline - current));
-            int ret = poll(&pfd, 1, timeout);
-            if (ret <= 0) return false;
-            ssize_t n = recv(fd, buf + received, length - received, MSG_DONTWAIT);
+            const int64_t remaining = deadline - _now_ms();
+            if (remaining <= 0) {
+                errno = ETIMEDOUT;
+                return false;
+            }
+            struct pollfd pfd{fd, POLLIN, 0};
+            const int timeout =
+                static_cast<int>(std::min<int64_t>(remaining, INT_MAX));
+            const int ret = poll(&pfd, 1, timeout);
+            if (ret < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (ret == 0) {
+                errno = ETIMEDOUT;
+                return false;
+            }
+            const ssize_t n = recv(fd, buf + received, length - received,
+                                   MSG_DONTWAIT);
             if (n < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                    continue;
+                }
                 return false;
             }
             if (n == 0) return false;
@@ -199,14 +245,23 @@ inline bool recv_message(int fd, std::string& out_msg, int timeout_ms = kDefault
     std::array<char, kHeaderSize> header{};
     if (!recv_all(header.data(), header.size())) return false;
 
-    if (static_cast<uint8_t>(header.at(0)) != PROTOCOL_VERSION) return false;
-    uint32_t len = 0;
-    memcpy(&len, header.data() + 1, sizeof(len));
+    if (static_cast<uint8_t>(header.at(0)) != PROTOCOL_VERSION) {
+        errno = EPROTO;
+        return false;
+    }
+    uint32_t len_net = 0;
+    std::memcpy(&len_net, header.data() + 1, sizeof(len_net));
+    const uint32_t len = ntohl(len_net);
 
-    if (len > kMaxFrameSize) return false;
+    if (len > kMaxFrameSize) {
+        errno = EMSGSIZE;
+        return false;
+    }
 
-    out_msg.resize(len);
-    return recv_all(out_msg.data(), len);
+    std::string payload(len, '\0');
+    if (!recv_all(payload.data(), len)) return false;
+    out_msg = std::move(payload);
+    return true;
 }
 
 } // namespace protocol

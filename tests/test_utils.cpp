@@ -1,0 +1,216 @@
+#include "service/utils.hpp"
+#include "../src/common/spawn_guards.hpp"
+#include <array>
+#include <chrono>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr int kShortTimeoutMs = 150;
+constexpr auto kMaxTimeoutDuration = std::chrono::milliseconds(800);
+constexpr auto kPollStep = std::chrono::milliseconds(5);
+
+struct TempScriptDir {
+  fs::path dir;
+  explicit TempScriptDir(const std::string &prefix) {
+    std::string tmpl = "/tmp/" + prefix + "-XXXXXX";
+    char *created = mkdtemp(tmpl.data());
+    if (created != nullptr) {
+      dir = created;
+    }
+  }
+  ~TempScriptDir() {
+    if (!dir.empty()) {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+    }
+  }
+  TempScriptDir(const TempScriptDir &) = delete;
+  TempScriptDir &operator=(const TempScriptDir &) = delete;
+  TempScriptDir(TempScriptDir &&) = delete;
+  TempScriptDir &operator=(TempScriptDir &&) = delete;
+
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+  fs::path writeScript(const std::string &name, const std::string &content,
+                       mode_t mode = 0755) const {
+    fs::path path = dir / name;
+    {
+      std::ofstream f(path);
+      f << content;
+    }
+    chmod(path.c_str(), mode);
+    return path;
+  }
+};
+
+struct SubreaperGuard {
+  int previous = 0;
+  bool active = false;
+  SubreaperGuard() {
+    if (prctl(PR_GET_CHILD_SUBREAPER, &previous) == 0 &&
+        prctl(PR_SET_CHILD_SUBREAPER, 1) == 0) {
+      active = true;
+    }
+  }
+  ~SubreaperGuard() {
+    if (active) {
+      (void)prctl(PR_SET_CHILD_SUBREAPER, previous);
+    }
+  }
+  SubreaperGuard(const SubreaperGuard &) = delete;
+  SubreaperGuard &operator=(const SubreaperGuard &) = delete;
+  SubreaperGuard(SubreaperGuard &&) = delete;
+  SubreaperGuard &operator=(SubreaperGuard &&) = delete;
+};
+
+} // namespace
+
+TEST(UtilsTest, GetIrEmitterVersionReturnsTrimmedOutput) {
+  TempScriptDir tmp("linuxcampam-irver-ok");
+  ASSERT_FALSE(tmp.dir.empty());
+  const fs::path script = tmp.writeScript(
+      "emitter", "#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then printf '6.0.1\\r\\n'; fi\n");
+
+  EXPECT_EQ(linuxcampam::getIREmitterVersion(script.string()), "6.0.1");
+}
+
+TEST(UtilsTest, GetIrEmitterVersionRejectsNonZeroExitAndControlChars) {
+  TempScriptDir tmp("linuxcampam-irver-err");
+  ASSERT_FALSE(tmp.dir.empty());
+
+  const fs::path fail_script =
+      tmp.writeScript("fail_emitter", "#!/bin/sh\necho '1.0.0'\nexit 1\n");
+  EXPECT_TRUE(linuxcampam::getIREmitterVersion(fail_script.string()).empty());
+
+  const fs::path ctrl_script =
+      tmp.writeScript("ctrl_emitter", "#!/bin/sh\nprintf '1.0\\t0\\n'\n");
+  EXPECT_TRUE(linuxcampam::getIREmitterVersion(ctrl_script.string()).empty());
+
+  const fs::path non_exec =
+      tmp.writeScript("non_exec", "#!/bin/sh\necho '1.0'\n", 0644);
+  EXPECT_TRUE(linuxcampam::getIREmitterVersion(non_exec.string()).empty());
+}
+
+TEST(UtilsTest, GetIrEmitterVersionRejectsUnsafeOrMissingPaths) {
+  EXPECT_TRUE(linuxcampam::getIREmitterVersion("").empty());
+  EXPECT_TRUE(linuxcampam::getIREmitterVersion("relative/emitter").empty());
+  EXPECT_TRUE(linuxcampam::getIREmitterVersion("/usr/bin/../bin/true").empty());
+  EXPECT_TRUE(linuxcampam::getIREmitterVersion("/bin/true;id").empty());
+  EXPECT_TRUE(
+      linuxcampam::getIREmitterVersion("/nonexistent/linuxcampam-ir-emitter")
+          .empty());
+}
+
+TEST(UtilsTest, GetIrEmitterVersionTimesOutAndReapsProcessGroup) {
+  SubreaperGuard subreaper;
+  if (!subreaper.active) {
+    GTEST_SKIP() << "PR_SET_CHILD_SUBREAPER unavailable in this environment";
+  }
+
+  TempScriptDir tmp("linuxcampam-irver-hang");
+  ASSERT_FALSE(tmp.dir.empty());
+  const fs::path pid_file = tmp.dir / "grandchild.pid";
+  const fs::path hang_script = tmp.writeScript(
+      "hang_emitter",
+      "#!/bin/sh\n"
+      "sleep 30 &\n"
+      "echo $! > '" +
+          pid_file.string() +
+          "'\n"
+          "wait\n");
+
+  const auto start = std::chrono::steady_clock::now();
+  const std::string ver =
+      linuxcampam::getIREmitterVersion(hang_script.string(), kShortTimeoutMs);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+
+  EXPECT_TRUE(ver.empty());
+  EXPECT_LT(elapsed, kMaxTimeoutDuration);
+
+  pid_t grandchild = -1;
+  {
+    std::ifstream pf(pid_file);
+    pf >> grandchild;
+  }
+  ASSERT_GT(grandchild, 0);
+
+  int status = 0;
+  pid_t reaped = 0;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (std::chrono::steady_clock::now() < until) {
+    reaped = waitpid(grandchild, &status, WNOHANG);
+    if (reaped != 0) {
+      break;
+    }
+    std::this_thread::sleep_for(kPollStep);
+  }
+  EXPECT_EQ(reaped, grandchild);
+  if (reaped == 0) {
+    (void)kill(grandchild, SIGKILL);
+    (void)waitpid(grandchild, &status, 0);
+  }
+  EXPECT_TRUE(WIFSIGNALED(status));
+  EXPECT_EQ(WTERMSIG(status), SIGKILL);
+}
+
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+extern char **environ;
+
+TEST(UtilsTest, AddCloseInheritedFdsFallbackClosesNonCloexecFdInChild) {
+  std::array<int, 2> pipefd{};
+  ASSERT_EQ(pipe(pipefd.data()), 0);
+  linuxcampam::FileDescriptor read_fd(pipefd.at(0));
+  linuxcampam::FileDescriptor write_fd(pipefd.at(1));
+  ASSERT_GT(write_fd.get(), STDERR_FILENO);
+
+  const int flags = fcntl(write_fd.get(), F_GETFD);
+  ASSERT_GE(flags, 0);
+  ASSERT_EQ(flags & FD_CLOEXEC, 0);
+
+  TempScriptDir tmp("linuxcampam-closefrom-fallback");
+  ASSERT_FALSE(tmp.dir.empty());
+  const fs::path probe = tmp.writeScript(
+      "check_fd.sh",
+      "#!/bin/sh\n"
+      "if [ -e \"/proc/$$/fd/$1\" ]; then\n"
+      "  target=$(readlink \"/proc/$$/fd/$1\")\n"
+      "  case \"$target\" in\n"
+      "    pipe:*) exit 42 ;;\n"
+      "  esac\n"
+      "fi\n"
+      "exit 0\n");
+
+  linuxcampam::spawn::SpawnFileActionsGuard actions;
+  ASSERT_TRUE(actions.init());
+  ASSERT_EQ(linuxcampam::spawn::addCloseInheritedFdsFallback(
+                actions.get(), STDERR_FILENO + 1),
+            0);
+
+  std::string probe_str = probe.string();
+  std::string fd_arg = std::to_string(write_fd.get());
+  std::array<char *, 3> argv = {probe_str.data(), fd_arg.data(), nullptr};
+  pid_t pid = -1;
+  ASSERT_EQ(posix_spawn(&pid, probe_str.c_str(), actions.get(), nullptr,
+                        argv.data(), environ),
+            0);
+  ASSERT_GT(pid, 0);
+
+  int status = 0;
+  pid_t waited = -1;
+  while ((waited = waitpid(pid, &status, 0)) < 0 && errno == EINTR) {}
+  ASSERT_EQ(waited, pid);
+  EXPECT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}

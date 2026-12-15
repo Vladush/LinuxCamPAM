@@ -87,7 +87,7 @@ model_keep_alive_sec = 120
 TEST_F(AuthConfigTest, ParsesProximityConfig) {
   createConfig(R"(
 [Hardware]
-proximity_sensor_id = MY_SENSOR
+proximity_sensor_id = MYSENSOR
 
 [Proximity]
 wake_enabled = true
@@ -101,7 +101,7 @@ lock_command = custom_lock_cmd
   Configuration config;
   ASSERT_TRUE(config.load("config_test.ini"));
 
-  EXPECT_EQ(config.proximity_sensor_id, "MY_SENSOR");
+  EXPECT_EQ(config.proximity_sensor_id, "MYSENSOR");
   EXPECT_TRUE(config.wake_enabled);
   EXPECT_EQ(config.wake_confidence_threshold, 70);
   EXPECT_TRUE(config.lock_enabled);

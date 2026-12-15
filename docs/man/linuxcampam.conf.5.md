@@ -125,6 +125,7 @@ The file is in standard INI format. Sections and keys are case-insensitive.
 
 **mandatory** = *BOOL*
 :   Whether camera match is strictly required under the `adaptive` policy.
+    Defaults to `true` for `type = ir` and `false` otherwise; `adaptive` rejects `mandatory = false` on IR cameras.
 
 **ambient_subtraction** = *BOOL*
 :   Deferred in this release (must be `false` or omitted). Requests to enable it are rejected fail-closed.

@@ -2,6 +2,7 @@
 #include "service/logger.hpp"
 #include "service/utils.hpp"
 
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <linux/uinput.h>
@@ -13,17 +14,34 @@ constexpr uint16_t VIRTUAL_KEYBOARD_VENDOR_ID  = 0x1234;
 constexpr uint16_t VIRTUAL_KEYBOARD_PRODUCT_ID = 0x5678;
 } // namespace
 
+namespace {
+bool writeEvent(int fd, const input_event &event) {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+  const auto *data = reinterpret_cast<const unsigned char *>(&event);
+  size_t written = 0;
+  while (written < sizeof(event)) {
+    const ssize_t n = write(fd, data + written, sizeof(event) - written);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    written += static_cast<size_t>(n);
+  }
+  return true;
+}
+} // namespace
+
 VirtualKeyboard::~VirtualKeyboard() {
     std::lock_guard<std::mutex> lock(fd_mtx_);
-    if (uinput_fd_ >= 0) {
-        ioctl(uinput_fd_, UI_DEV_DESTROY);
-        close(uinput_fd_);
-        uinput_fd_ = -1;
+    if (uinput_fd_.isValid()) {
+        ioctl(uinput_fd_.get(), UI_DEV_DESTROY);
+        uinput_fd_ = linuxcampam::FileDescriptor{};
     }
 }
 
 bool VirtualKeyboard::init_locked() {
-    if (uinput_fd_ >= 0) return true;
+    if (uinput_fd_.isValid()) return true;
 
     linuxcampam::FileDescriptor temp_fd(open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC));
     if (!temp_fd.isValid()) {
@@ -59,7 +77,7 @@ bool VirtualKeyboard::init_locked() {
     }
 
     // Transfer fd ownership
-    uinput_fd_ = temp_fd.release();
+    uinput_fd_ = std::move(temp_fd);
     log_info("VirtualKeyboard successfully initialized");
     return true;
 }
@@ -78,8 +96,11 @@ bool VirtualKeyboard::emit_wakeup() {
     ev.type  = EV_KEY;
     ev.code  = KEY_WAKEUP;
     ev.value = 1;
-    if (write(uinput_fd_, &ev, sizeof(ev)) < 0) {
+    if (!writeEvent(uinput_fd_.get(), ev)) {
         log_error("Failed to write KEY_WAKEUP press event");
+        if (errno == ENODEV || errno == EIO) {
+            uinput_fd_ = linuxcampam::FileDescriptor{};
+        }
         return false;
     }
 
@@ -87,8 +108,11 @@ bool VirtualKeyboard::emit_wakeup() {
     ev.type  = EV_KEY;
     ev.code  = KEY_WAKEUP;
     ev.value = 0;
-    if (write(uinput_fd_, &ev, sizeof(ev)) < 0) {
+    if (!writeEvent(uinput_fd_.get(), ev)) {
         log_error("Failed to write KEY_WAKEUP release event");
+        if (errno == ENODEV || errno == EIO) {
+            uinput_fd_ = linuxcampam::FileDescriptor{};
+        }
         return false;
     }
 
@@ -96,8 +120,11 @@ bool VirtualKeyboard::emit_wakeup() {
     ev.type  = EV_SYN;
     ev.code  = SYN_REPORT;
     ev.value = 0;
-    if (write(uinput_fd_, &ev, sizeof(ev)) < 0) {
+    if (!writeEvent(uinput_fd_.get(), ev)) {
         log_error("Failed to write SYN_REPORT event");
+        if (errno == ENODEV || errno == EIO) {
+            uinput_fd_ = linuxcampam::FileDescriptor{};
+        }
         return false;
     }
 

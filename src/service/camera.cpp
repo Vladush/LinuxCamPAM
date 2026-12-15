@@ -4,16 +4,20 @@
 #include "logger.hpp"
 #include "utils.hpp"
 #include "../common/device_validator.hpp"
+#include "../common/spawn_guards.hpp"
 #include <array>
+#include <cmath>
 #include <fcntl.h>
 #include <filesystem>
 #include <linux/videodev2.h>
 #include <opencv2/core/utils/logger.hpp>
 #include <opencv2/photo.hpp>
 #include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sstream>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <system_error>
@@ -29,100 +33,27 @@ extern char **environ;
 
 namespace {
 using linuxcampam::FileDescriptor;
-}
-
-void Camera::triggerIrEmitter() {
-  log_info("[Camera] Triggering IR emitter");
-
-  pid_t pid = 0;
-  std::string cmd = "run";
-  std::vector<char *> args;
-
-  // Prepare argv for posix_spawn (requires mutable char* array)
-  // We copy strings into mutable buffers, then create pointers to them.
-  std::string path_str = ir_emitter_path_.string();
-  std::vector<char> path_buf(path_str.begin(), path_str.end());
-  path_buf.push_back('\0');
-
-  std::vector<char> cmd_buf(cmd.begin(), cmd.end());
-  cmd_buf.push_back('\0');
-
-  args.push_back(path_buf.data());
-  args.push_back(cmd_buf.data());
-  args.push_back(nullptr);
-
-  int status = posix_spawn(&pid, ir_emitter_path_.c_str(), nullptr, nullptr,
-                           args.data(), environ);
-
-  if (status == 0) {
-    constexpr int IR_TIMEOUT_MS = 5000;
-    int wait_status = 0;
-
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
-    FileDescriptor pidfd(static_cast<int>(syscall(SYS_pidfd_open, pid, 0)));
-    if (pidfd.isValid()) {
-      // poll() returns immediately when the process exits
-      struct pollfd pfd = {};
-      pfd.fd     = pidfd.get();
-      pfd.events = POLLIN;
-      // Shrink timeout on EINTR retries to strictly enforce the deadline.
-      const auto deadline = std::chrono::steady_clock::now() +
-                            std::chrono::milliseconds(IR_TIMEOUT_MS);
-      int ret = poll(&pfd, 1, IR_TIMEOUT_MS);
-      while (ret < 0 && errno == EINTR) {
-        const int remaining = linuxcampam::poll_remaining_ms(
-            deadline, std::chrono::steady_clock::now());
-        if (remaining == 0) {  // deadline reached; treat as timeout
-          ret = 0;
-          break;
-        }
-        ret = poll(&pfd, 1, remaining);
-      }
-      if (ret == 0) {
-        log_error("[Camera] IR emitter timed out; sending SIGKILL.");
-        kill(pid, SIGKILL);
-      }
-      while (waitpid(pid, &wait_status, 0) == -1 && errno == EINTR) {}
-    } else {
-      // Fallback to sleep-poll if pidfd_open fails
-      log_warn("[Camera] pidfd_open failed; falling back to sleep-poll.");
-      constexpr int POLL_INTERVAL_MS = 100;
-      bool exited = false;
-      for (int i = 0; i < IR_TIMEOUT_MS / POLL_INTERVAL_MS; ++i) {
-        const pid_t w = waitpid(pid, &wait_status, WNOHANG);
-        if (w == pid) { exited = true; break; }
-        if (w == -1 && errno != EINTR) { wait_status = -1; exited = true; break; }
-        std::this_thread::sleep_for(std::chrono::milliseconds(POLL_INTERVAL_MS));
-      }
-      if (!exited) {
-        log_error("[Camera] IR emitter timed out; sending SIGKILL.");
-        kill(pid, SIGKILL);
-        while (waitpid(pid, &wait_status, 0) == -1 && errno == EINTR) {}
-      }
-    }
-
-    if (wait_status != -1 && WIFEXITED(wait_status)) {
-      log_info("[Camera] IR emitter exited with code: " +
-               std::to_string(WEXITSTATUS(wait_status)));
-    } else {
-      log_error("[Camera] IR emitter terminated abnormally.");
-    }
-  } else {
-    std::ostringstream oss;
-    oss << "[Camera] posix_spawn failed for " << ir_emitter_path_ << ": "
-        << std::system_category().message(status) << " (" << status << ")";
-    log_error(oss.str());
-  }
-}
-
-namespace {
-using linuxcampam::FileDescriptor;
 constexpr int kMsPerSecond = 1000;
 
 class DefaultCameraSession : public ICameraSession {
 public:
-  bool open(std::string_view, int dev_id) override {
-    return cap_.open(dev_id, cv::CAP_V4L2);
+  DefaultCameraSession() = default;
+  ~DefaultCameraSession() override = default;
+  DefaultCameraSession(const DefaultCameraSession &) = delete;
+  DefaultCameraSession &operator=(const DefaultCameraSession &) = delete;
+  DefaultCameraSession(DefaultCameraSession &&) = delete;
+  DefaultCameraSession &operator=(DefaultCameraSession &&) = delete;
+
+  bool open(std::string_view path) override {
+    if (!linuxcampam::isStandardVideoDeviceString(path)) {
+      return false;
+    }
+    const std::string path_str(path);
+    struct stat st {};
+    if (stat(path_str.c_str(), &st) != 0 || !S_ISCHR(st.st_mode)) {
+      return false;
+    }
+    return cap_.open(path_str, cv::CAP_V4L2);
   }
 
   [[nodiscard]] bool isOpened() const override {
@@ -130,7 +61,9 @@ public:
   }
 
   [[nodiscard]] bool detectExposureSupport(std::string_view path) override {
-    FileDescriptor fd_wrapper(::open(std::string(path).c_str(), O_RDWR | O_CLOEXEC | O_NONBLOCK));
+    FileDescriptor fd_wrapper(::open(std::string(path).c_str(),
+                                     O_RDWR | O_CLOEXEC | O_NONBLOCK |
+                                         O_NOFOLLOW));
     if (!fd_wrapper.isValid())
       return false;
 
@@ -173,16 +106,203 @@ public:
 private:
   cv::VideoCapture cap_;
 };
+
+class ExposureRestoreGuard {
+public:
+  // NOLINTBEGIN(bugprone-easily-swappable-parameters)
+  ExposureRestoreGuard(ICameraSession &session, const std::string &device_path,
+                       double original_auto_exp, double original_exp,
+                       bool &supports_manual_exposure)
+      : session_(session),
+        device_path_(device_path),
+        original_auto_exp_(original_auto_exp),
+        original_exp_(original_exp),
+        supports_manual_exposure_(supports_manual_exposure) {}
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+
+  ~ExposureRestoreGuard() noexcept {
+    bool restored = true;
+    try {
+      if (!session_.setProperty(cv::CAP_PROP_AUTO_EXPOSURE, original_auto_exp_)) {
+        log_warn("[Camera] Failed to restore auto-exposure on " + device_path_);
+        restored = false;
+      }
+      if (std::isfinite(original_exp_) && original_exp_ != 0.0 &&
+          !session_.setProperty(cv::CAP_PROP_EXPOSURE, original_exp_)) {
+        log_warn("[Camera] Failed to restore exposure value on " + device_path_);
+        restored = false;
+      }
+    } catch (const std::exception &e) {
+      log_warn("[Camera] Exception restoring exposure on " + device_path_ +
+               ": " + e.what());
+      restored = false;
+    } catch (...) {
+      log_warn("[Camera] Unknown exception restoring exposure on " + device_path_);
+      restored = false;
+    }
+    if (!restored) {
+      supports_manual_exposure_ = false;
+    }
+  }
+
+  ExposureRestoreGuard(const ExposureRestoreGuard &) = delete;
+  ExposureRestoreGuard &operator=(const ExposureRestoreGuard &) = delete;
+  ExposureRestoreGuard(ExposureRestoreGuard &&) = delete;
+  ExposureRestoreGuard &operator=(ExposureRestoreGuard &&) = delete;
+
+private:
+  ICameraSession &session_;
+  const std::string &device_path_;
+  double original_auto_exp_;
+  double original_exp_;
+  bool &supports_manual_exposure_;
+};
+
+void drainWarmupFrames(ICameraSession &session) {
+  cv::Mat frame;
+  for (int i = 0; i < linuxcampam::CAMERA_WARMUP_FRAMES; ++i) {
+    (void)session.read(frame);
+  }
+  session.sleepMs(linuxcampam::CAMERA_WARMUP_DELAY_MS);
+  for (int i = 0; i < linuxcampam::CAMERA_DRAIN_GRAB_COUNT; ++i) {
+    (void)session.grab();
+  }
+}
+
 } // namespace
 
+void Camera::triggerIrEmitter() {
+  log_info("[Camera] Triggering IR emitter");
+
+  const std::string emitter_path = ir_emitter_path_.string();
+  if (!linuxcampam::isSafeExecutablePath(emitter_path)) {
+    log_error("[Camera] IR emitter path is not a safe executable: " +
+              emitter_path);
+    return;
+  }
+
+  linuxcampam::spawn::SpawnFileActionsGuard actions;
+  linuxcampam::spawn::SpawnAttrGuard attr;
+  if (!actions.init() || !attr.init()) {
+    log_error("[Camera] Failed to initialize posix_spawn attributes for IR emitter");
+    return;
+  }
+
+  int setup_err = posix_spawn_file_actions_addopen(
+      actions.get(), STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+  if (setup_err == 0) {
+    setup_err = posix_spawn_file_actions_addopen(
+        actions.get(), STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+  }
+  if (setup_err == 0) {
+    setup_err = posix_spawn_file_actions_addopen(
+        actions.get(), STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+  }
+  if (setup_err == 0) {
+    setup_err =
+        linuxcampam::spawn::addCloseFrom(actions.get(), STDERR_FILENO + 1);
+  }
+  if (setup_err == 0) {
+    setup_err = posix_spawnattr_setflags(attr.get(), POSIX_SPAWN_SETPGROUP);
+  }
+  if (setup_err == 0) {
+    setup_err = posix_spawnattr_setpgroup(attr.get(), 0);
+  }
+  if (setup_err != 0) {
+    log_error("[Camera] Failed to configure posix_spawn for IR emitter: " +
+              std::system_category().message(setup_err));
+    return;
+  }
+
+  pid_t pid = -1;
+  std::string cmd = "run";
+  std::string path_str = emitter_path;
+  std::array<char *, 3> args = {path_str.data(), cmd.data(), nullptr};
+
+  int status = posix_spawn(&pid, path_str.c_str(), actions.get(), attr.get(),
+                           args.data(), environ);
+
+  if (status == 0 && pid > 0) {
+    const int ir_timeout_ms = ir_emitter_timeout_ms_;
+    int wait_status = 0;
+
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+    FileDescriptor pidfd(static_cast<int>(syscall(SYS_pidfd_open, pid, 0)));
+    if (pidfd.isValid()) {
+      struct pollfd pfd = {};
+      pfd.fd = pidfd.get();
+      pfd.events = POLLIN;
+      const auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(ir_timeout_ms);
+      int ret = poll(&pfd, 1, ir_timeout_ms);
+      while (ret < 0 && errno == EINTR) {
+        const int remaining = linuxcampam::poll_remaining_ms(
+            deadline, std::chrono::steady_clock::now());
+        if (remaining == 0) {
+          ret = 0;
+          break;
+        }
+        ret = poll(&pfd, 1, remaining);
+      }
+      if (ret == 0) {
+        log_error("[Camera] IR emitter timed out; killing process group.");
+        (void)kill(-pid, SIGKILL);
+      }
+      while (waitpid(pid, &wait_status, 0) == -1 && errno == EINTR) {}
+    } else {
+      log_warn("[Camera] pidfd_open failed; falling back to sleep-poll.");
+      constexpr int POLL_INTERVAL_MS = 100;
+      const auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(ir_timeout_ms);
+      bool exited = false;
+      while (true) {
+        const pid_t w = waitpid(pid, &wait_status, WNOHANG);
+        if (w == pid) {
+          exited = true;
+          break;
+        }
+        if (w == -1 && errno != EINTR) {
+          wait_status = -1;
+          exited = true;
+          break;
+        }
+        const int remaining = linuxcampam::poll_remaining_ms(
+            deadline, std::chrono::steady_clock::now());
+        if (remaining <= 0) {
+          break;
+        }
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(std::min(remaining, POLL_INTERVAL_MS)));
+      }
+      if (!exited) {
+        log_error("[Camera] IR emitter timed out; killing process group.");
+        (void)kill(-pid, SIGKILL);
+        while (waitpid(pid, &wait_status, 0) == -1 && errno == EINTR) {}
+      }
+    }
+
+    if (wait_status != -1 && WIFEXITED(wait_status)) {
+      log_info("[Camera] IR emitter exited with code: " +
+               std::to_string(WEXITSTATUS(wait_status)));
+    } else {
+      log_error("[Camera] IR emitter terminated abnormally.");
+    }
+  } else {
+    std::ostringstream oss;
+    oss << "[Camera] posix_spawn failed for " << emitter_path << ": "
+        << std::system_category().message(status) << " (" << status << ")";
+    log_error(oss.str());
+  }
+}
+
 Camera::Camera(std::string_view device_path, bool is_ir,
-               const fs::path &ir_cmd_path, bool ambient_subtraction,
-               SessionFactory session_factory)
+               const fs::path &ir_cmd_path, SessionFactory session_factory,
+               DeviceResolver device_resolver)
     : raw_device_path_(device_path),
       device_path(device_path),
       is_ir_camera(is_ir),
-      ambient_subtraction_(ambient_subtraction),
-      session_factory_(std::move(session_factory)) {
+      session_factory_(std::move(session_factory)),
+      device_resolver_(std::move(device_resolver)) {
   if (ir_cmd_path.empty()) {
     ir_emitter_path_ = linuxcampam::IR_EMITTER_PATH;
   } else {
@@ -190,18 +310,11 @@ Camera::Camera(std::string_view device_path, bool is_ir,
   }
   cv::utils::logging::setLogLevel(cv::utils::logging::LOG_LEVEL_ERROR);
 
-  // Perform lexical path extraction without opening hardware in constructor
-  auto resolved = linuxcampam::resolveCameraPath(raw_device_path_, /*require_char_device=*/false);
-  if (resolved) {
-    device_id = resolved->device_id;
-    this->device_path = resolved->canonical_path;
-  } else {
-    device_id = -1;
+  // Construction checks syntax only. Resolve devices at capture time.
+  if (!linuxcampam::isValidCameraPath(raw_device_path_)) {
     log_error("[Camera] Invalid camera device path: " + raw_device_path_);
   }
 }
-
-Camera::~Camera() {}
 
 std::unique_ptr<ICameraSession> Camera::createSession() const {
   if (session_factory_) {
@@ -210,60 +323,73 @@ std::unique_ptr<ICameraSession> Camera::createSession() const {
   return std::make_unique<DefaultCameraSession>();
 }
 
+std::optional<linuxcampam::CameraPathInfo> Camera::resolveDevice() const {
+  if (!linuxcampam::isValidCameraPath(raw_device_path_)) {
+    return std::nullopt;
+  }
+
+  auto resolved = device_resolver_
+                      ? device_resolver_(raw_device_path_)
+                      : linuxcampam::resolveCameraPath(raw_device_path_, true);
+  if (!resolved) {
+    return std::nullopt;
+  }
+
+  const auto canonical_id =
+      linuxcampam::extractVideoDeviceId(resolved->canonical_path);
+  if (!canonical_id || *canonical_id < 0 ||
+      *canonical_id != resolved->device_id) {
+    return std::nullopt;
+  }
+  return resolved;
+}
+
 bool Camera::openAndWarmup(ICameraSession &session) {
-  // Open camera FIRST, then trigger IR emitter
-  // IR state resets when camera device is released, so we must keep it open
+  // Never reuse identity or capability from a previous capture session.
+  device_path = raw_device_path_;
+  supports_manual_exposure_ = false;
+  bool opened_this_session = false;
+
   for (int attempt = 0; attempt < linuxcampam::CAPTURE_RETRY_ATTEMPTS; ++attempt) {
-    auto resolved = linuxcampam::resolveCameraPath(raw_device_path_, /*require_char_device=*/true);
-    if (resolved) {
-      device_id = resolved->device_id;
-      this->device_path = resolved->canonical_path;
-      if (session.open(this->device_path, device_id)) {
-        break;
-      }
-    } else if (session.open(raw_device_path_, device_id)) {
-      this->device_path = raw_device_path_;
+    const auto resolved = resolveDevice();
+    if (resolved && session.open(resolved->canonical_path) &&
+        session.isOpened()) {
+      device_path = resolved->canonical_path;
+      opened_this_session = true;
       break;
     }
     if (attempt + 1 < linuxcampam::CAPTURE_RETRY_ATTEMPTS) {
-      log_warn("[Camera] Device unavailable or busy. Retrying (" + std::to_string(attempt + 1) +
-               "/" + std::to_string(linuxcampam::CAPTURE_RETRY_ATTEMPTS) + ")...");
+      log_warn("[Camera] Device unavailable or busy. Retrying (" +
+               std::to_string(attempt + 1) + "/" +
+               std::to_string(linuxcampam::CAPTURE_RETRY_ATTEMPTS) + ")...");
       session.sleepMs(linuxcampam::CAPTURE_RETRY_DELAY_S * kMsPerSecond);
     }
   }
 
-  if (!session.isOpened())
+  if (!opened_this_session) {
     return false;
+  }
 
-  // Query hardware exposure support once device is opened
-  supports_manual_exposure_ = session.detectExposureSupport(this->device_path);
-
-  // Now trigger IR emitter while camera is open
+  supports_manual_exposure_ = session.detectExposureSupport(device_path);
   if (is_ir_camera) {
     triggerIrEmitter();
     session.sleepMs(linuxcampam::IR_TRIGGER_DELAY_MS);
   }
-
   return true;
 }
 
 cv::Mat Camera::capture() {
   auto session = createSession();
+  if (!session) {
+    log_error("[Camera] Failed to create capture session");
+    return cv::Mat();
+  }
   if (!openAndWarmup(*session)) {
     log_error("[Camera] Failed to open " + device_path);
     return cv::Mat();
   }
 
-  cv::Mat frame;
-  // Discard initial frames for auto-exposure settling
-  for (int i = 0; i < linuxcampam::CAMERA_WARMUP_FRAMES; i++)
-    session->read(frame); // Read and discard
-
-  session->sleepMs(linuxcampam::CAMERA_WARMUP_DELAY_MS);
-  for (int i = 0; i < linuxcampam::CAMERA_DRAIN_GRAB_COUNT; ++i) {
-    session->grab();
-  }
-
+  drainWarmupFrames(*session);
   return captureSingleOnSession(*session);
 }
 
@@ -273,44 +399,33 @@ cv::Mat Camera::captureAveraged(int num_frames) {
   }
 
   auto session = createSession();
+  if (!session) {
+    log_error("[Camera] Failed to create capture session for averaging");
+    return cv::Mat();
+  }
   if (!openAndWarmup(*session)) {
     log_error("[Camera] Failed to open for averaging " + device_path);
     return cv::Mat();
   }
 
-  // Warmup drain
-  cv::Mat frame;
-  for (int i = 0; i < linuxcampam::CAMERA_WARMUP_FRAMES; i++)
-    session->read(frame);
-
-  session->sleepMs(linuxcampam::CAMERA_WARMUP_DELAY_MS);
-  for (int i = 0; i < linuxcampam::CAMERA_DRAIN_GRAB_COUNT; ++i) {
-    session->grab();
-  }
-
+  drainWarmupFrames(*session);
   return captureAverageOnSession(*session, num_frames);
 }
 
 cv::Mat Camera::captureEnrollment(std::string_view hdr_mode, bool use_averaging,
                                   int avg_frames) {
   auto session = createSession();
+  if (!session) {
+    log_error("[Camera] Failed to create capture session for enrollment");
+    return cv::Mat();
+  }
   if (!openAndWarmup(*session)) {
     log_error("[Camera] Failed to open for enrollment capture: " + device_path);
     return cv::Mat();
   }
 
-  // Warmup drain
-  cv::Mat frame;
-  for (int i = 0; i < linuxcampam::CAMERA_WARMUP_FRAMES; i++) {
-    session->read(frame);
-  }
+  drainWarmupFrames(*session);
 
-  session->sleepMs(linuxcampam::CAMERA_WARMUP_DELAY_MS);
-  for (int i = 0; i < linuxcampam::CAMERA_DRAIN_GRAB_COUNT; ++i) {
-    session->grab();
-  }
-
-  // Capability has been probed on this active session in openAndWarmup()
   bool is_hdr_explicit = (hdr_mode == "on" || hdr_mode == "true");
   bool is_hdr_auto = (hdr_mode == "auto");
 
@@ -318,94 +433,105 @@ cv::Mat Camera::captureEnrollment(std::string_view hdr_mode, bool use_averaging,
   if (is_hdr_explicit) {
     if (supports_manual_exposure_) {
       do_hdr = true;
+    } else if (use_averaging && avg_frames > 1) {
+      log_warn("[Camera] Explicit HDR requested ('on'), but manual exposure unsupported on " +
+               device_path + "; falling back to averaging (" + std::to_string(avg_frames) + " frames)");
     } else {
-      if (use_averaging && avg_frames > 1) {
-        log_warn("[Camera] Explicit HDR requested ('on'), but manual exposure unsupported on " +
-                 device_path + "; falling back to averaging (" + std::to_string(avg_frames) + " frames)");
-      } else {
-        log_warn("[Camera] Explicit HDR requested ('on'), but manual exposure unsupported on " +
-                 device_path + "; falling back to standard single capture");
-      }
+      log_warn("[Camera] Explicit HDR requested ('on'), but manual exposure unsupported on " +
+               device_path + "; falling back to standard single capture");
     }
   } else if (is_hdr_auto) {
     if (supports_manual_exposure_) {
       do_hdr = true;
+    } else if (use_averaging && avg_frames > 1) {
+      log_info("[Camera] HDR auto: manual exposure unsupported on " + device_path +
+               "; using configured averaging (" + std::to_string(avg_frames) + " frames)");
     } else {
-      if (use_averaging && avg_frames > 1) {
-        log_info("[Camera] HDR auto: manual exposure unsupported on " + device_path +
-                 "; using configured averaging (" + std::to_string(avg_frames) + " frames)");
-      } else {
-        log_info("[Camera] HDR auto: manual exposure unsupported on " + device_path +
-                 "; using standard single capture");
-      }
+      log_info("[Camera] HDR auto: manual exposure unsupported on " + device_path +
+               "; using standard single capture");
     }
   }
 
   if (do_hdr) {
-    // Save original auto-exposure mode and manual exposure value
-    double original_auto_exp = session->getProperty(cv::CAP_PROP_AUTO_EXPOSURE);
-    double original_exp = session->getProperty(cv::CAP_PROP_EXPOSURE);
+    const double original_auto_exp = session->getProperty(cv::CAP_PROP_AUTO_EXPOSURE);
+    const double original_exp = session->getProperty(cv::CAP_PROP_EXPOSURE);
 
-    bool set_auto_ok = session->setProperty(cv::CAP_PROP_AUTO_EXPOSURE, 1);
-    if (!set_auto_ok) {
+    constexpr double kV4l2ExposureManual = 1.0;
+    if (!session->setProperty(cv::CAP_PROP_AUTO_EXPOSURE,
+                              kV4l2ExposureManual)) {
       log_warn("[Camera] Failed to set manual exposure mode on " + device_path);
     } else {
-      std::vector<cv::Mat> exposures;
-      std::array<int, 3> exp_values = {linuxcampam::HDR_EXPOSURE_1,
-                                       linuxcampam::HDR_EXPOSURE_2,
-                                       linuxcampam::HDR_EXPOSURE_3};
+      ExposureRestoreGuard restore_guard(
+          *session, device_path, original_auto_exp, original_exp,
+          supports_manual_exposure_);
+      try {
+        std::vector<cv::Mat> exposures;
+        const std::array<int, 3> exp_values = {
+            linuxcampam::HDR_EXPOSURE_1,
+            linuxcampam::HDR_EXPOSURE_2,
+            linuxcampam::HDR_EXPOSURE_3};
 
-      bool exposure_failed = false;
-      for (int exp : exp_values) {
-        if (!session->setProperty(cv::CAP_PROP_EXPOSURE, exp)) {
-          log_warn("[Camera] Failed to set exposure value " + std::to_string(exp) + " on " + device_path);
-          exposure_failed = true;
-          break;
+        bool exposure_failed = false;
+        cv::Mat frame;
+        for (int exp : exp_values) {
+          if (!session->setProperty(cv::CAP_PROP_EXPOSURE, exp)) {
+            log_warn("[Camera] Failed to set exposure value " +
+                     std::to_string(exp) + " on " + device_path);
+            exposure_failed = true;
+            break;
+          }
+          session->sleepMs(linuxcampam::HDR_SETTLE_MS);
+
+          for (int j = 0; j < linuxcampam::CAMERA_DRAIN_GRAB_COUNT; ++j) {
+            (void)session->grab();
+          }
+
+          cv::Mat exp_frame;
+          if (is_ir_camera) {
+            auto reader = [&session](cv::Mat &out) {
+              return session->read(out);
+            };
+            linuxcampam::CapturePolicy policy;
+            policy.max_reads = linuxcampam::HDR_CANDIDATE_READS;
+            for (int attempt = 0;
+                 attempt < linuxcampam::IR_BURST_RETRY_ATTEMPTS && exp_frame.empty();
+                 ++attempt) {
+              exp_frame = linuxcampam::selectBestLitFrame(reader, policy);
+            }
+          } else {
+            frame.release();
+            if (session->read(frame) && !frame.empty()) {
+              exp_frame = frame.clone();
+            }
+          }
+          if (!exp_frame.empty()) {
+            exposures.push_back(std::move(exp_frame));
+          }
         }
-        session->sleepMs(linuxcampam::HDR_SETTLE_MS);
 
-        for (int j = 0; j < linuxcampam::CAMERA_DRAIN_GRAB_COUNT; ++j) {
-          session->grab();
+        if (!exposure_failed &&
+            exposures.size() >= static_cast<size_t>(linuxcampam::MIN_HDR_EXPOSURES)) {
+          cv::Ptr<cv::MergeMertens> merge = cv::createMergeMertens();
+          cv::Mat hdr;
+          merge->process(exposures, hdr);
+          cv::Mat result;
+          hdr.convertTo(result, CV_8U, linuxcampam::HDR_BIT_DEPTH);
+          log_info("[Camera] HDR merged " + std::to_string(exposures.size()) +
+                   " exposures on " + device_path);
+          return result;
         }
-
-        cv::Mat exp_frame;
-        if (is_ir_camera) {
-          auto reader = [&session](cv::Mat &out) {
-            return session->read(out);
-          };
-          exp_frame = linuxcampam::selectBestLitFrame(
-              reader, linuxcampam::HDR_CANDIDATE_READS, /*ambient_subtraction=*/false);
-        } else {
-          session->read(frame);
-          if (!frame.empty())
-            exp_frame = frame.clone();
-        }
-        if (!exp_frame.empty())
-          exposures.push_back(exp_frame);
+        log_warn("[Camera] HDR capture failed to collect sufficient exposures on " +
+                 device_path);
+      } catch (const cv::Exception &e) {
+        log_warn("[Camera] OpenCV error during HDR capture on " + device_path +
+                 ": " + e.what());
+      } catch (const std::exception &e) {
+        log_warn("[Camera] Error during HDR capture on " + device_path +
+                 ": " + e.what());
       }
-
-      // Restore original auto-exposure mode and exposure value
-      session->setProperty(cv::CAP_PROP_AUTO_EXPOSURE, original_auto_exp);
-      if (original_exp > 0) {
-        session->setProperty(cv::CAP_PROP_EXPOSURE, original_exp);
-      }
-
-      if (!exposure_failed && exposures.size() >= static_cast<size_t>(linuxcampam::MIN_HDR_EXPOSURES)) {
-        cv::Ptr<cv::MergeMertens> merge = cv::createMergeMertens();
-        cv::Mat hdr;
-        merge->process(exposures, hdr);
-        cv::Mat result;
-        hdr.convertTo(result, CV_8U, linuxcampam::HDR_BIT_DEPTH);
-        log_info("[Camera] HDR merged " + std::to_string(exposures.size()) +
-                 " exposures on " + device_path);
-        return result;
-      }
-
-      log_warn("[Camera] HDR capture failed to collect sufficient exposures on " + device_path);
     }
   }
 
-  // Averaging capture
   if (use_averaging && avg_frames > 1) {
     return captureAverageOnSession(*session, avg_frames);
   }
@@ -414,37 +540,61 @@ cv::Mat Camera::captureEnrollment(std::string_view hdr_mode, bool use_averaging,
 }
 
 cv::Mat Camera::captureSingleOnSession(ICameraSession &session) {
-  cv::Mat frame;
   if (!is_ir_camera) {
-    session.read(frame);
-    return frame.empty() ? cv::Mat() : frame.clone();
+    for (int attempt = 0; attempt < linuxcampam::IR_BURST_RETRY_ATTEMPTS;
+         ++attempt) {
+      cv::Mat frame;
+      if (session.read(frame) && !frame.empty()) {
+        return frame.clone();
+      }
+    }
+    return cv::Mat();
   }
 
   auto reader = [&session](cv::Mat &out) {
     return session.read(out);
   };
-  cv::Mat best = linuxcampam::selectBestLitFrame(
-      reader, linuxcampam::kDefaultMaxCandidateReads, /*ambient_subtraction=*/false);
-  if (best.empty()) {
-    log_warn("[Camera] No illuminated frame detected for IR camera " + device_path);
-    return cv::Mat();
+  for (int attempt = 0; attempt < linuxcampam::IR_BURST_RETRY_ATTEMPTS; ++attempt) {
+    cv::Mat best = linuxcampam::selectBestLitFrame(reader);
+    if (!best.empty()) {
+      return best;
+    }
+    if (attempt + 1 < linuxcampam::IR_BURST_RETRY_ATTEMPTS) {
+      log_warn("[Camera] IR burst failed on " + device_path + "; retrying once...");
+    }
   }
-  return best;
+  log_warn("[Camera] No illuminated frame detected for IR camera " + device_path);
+  return cv::Mat();
 }
 
 cv::Mat Camera::captureAverageOnSession(ICameraSession &session, int num_frames) {
-  cv::Mat frame;
-  auto reader = [&session](cv::Mat &out) {
-    return session.read(out);
-  };
-
   std::vector<cv::Mat> frames_to_average;
   if (is_ir_camera) {
-    frames_to_average = linuxcampam::collectLitFrames(
-        reader, num_frames, -1, /*ambient_subtraction=*/false);
+    auto reader = [&session](cv::Mat &out) {
+      return session.read(out);
+    };
+    std::string last_reason;
+    for (int attempt = 0; attempt < linuxcampam::IR_BURST_RETRY_ATTEMPTS; ++attempt) {
+      auto collection = linuxcampam::collectLitFramesResult(reader, num_frames);
+      if (collection.frames.size() >= static_cast<size_t>(num_frames)) {
+        frames_to_average = std::move(collection.frames);
+        break;
+      }
+      last_reason = collection.reason;
+      if (attempt + 1 < linuxcampam::IR_BURST_RETRY_ATTEMPTS) {
+        log_warn("[Camera] IR averaging burst failed (" + last_reason + ") on " +
+                 device_path + "; retrying once...");
+      }
+    }
+    if (frames_to_average.empty() && !last_reason.empty()) {
+      log_warn("[Camera] IR averaging rejected (" + last_reason + ") on " +
+               device_path);
+    }
   } else {
     frames_to_average.reserve(static_cast<size_t>(num_frames));
-    for (int i = 0; i < num_frames; i++) {
+    cv::Mat frame;
+    for (int i = 0; i < num_frames; ++i) {
+      frame.release();
       if (session.read(frame) && !frame.empty()) {
         frames_to_average.push_back(frame.clone());
       }
@@ -452,9 +602,14 @@ cv::Mat Camera::captureAverageOnSession(ICameraSession &session, int num_frames)
   }
 
   if (frames_to_average.size() >= static_cast<size_t>(num_frames)) {
+    cv::Mat averaged = linuxcampam::averageFrames(frames_to_average);
+    if (averaged.empty()) {
+      log_warn("[Camera] Failed to average incompatible frames on " + device_path);
+      return cv::Mat();
+    }
     log_info("[Camera] Averaged " + std::to_string(frames_to_average.size()) +
              " frames on " + device_path);
-    return linuxcampam::averageFrames(frames_to_average);
+    return averaged;
   }
 
   log_warn("[Camera] Failed to collect sufficient frames for averaging (" +

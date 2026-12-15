@@ -115,6 +115,56 @@ jobs:
           path: linuxcampam_*.deb
           retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 90 || 7 }}
 
+  build-asan:
+    name: Build (ASan/UBSan)
+    needs: download-models
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake libopencv-dev libpam0g-dev \
+            nlohmann-json3-dev v4l-utils libgtest-dev libgmock-dev \
+            libudev-dev libhidapi-dev pkg-config
+
+      - name: Cache OpenCV Static
+        id: cache-opencv
+        uses: actions/cache@v5
+        with:
+          path: opencv_static
+          key: ${{ runner.os }}-${{ runner.arch }}-opencv-4.12.0-static-asan-${{ hashFiles('scripts/build_opencv.sh') }}
+
+      - name: Build OpenCV Static
+        if: steps.cache-opencv.outputs.cache-hit != 'true'
+        run: ./scripts/build_opencv.sh
+
+      - name: Retrieve models
+        uses: actions/download-artifact@v8
+        with:
+          name: ai-models
+          path: models
+
+      - name: Install models to system
+        run: |
+          sudo mkdir -p /usr/share/linuxcampam/models
+          sudo cp models/*.onnx /usr/share/linuxcampam/models/
+
+      - name: Configure
+        run: |
+          cmake -B build_asan -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build
+        run: cmake --build build_asan -j$(nproc)
+
+      - name: Test
+        run: ./build_asan/linuxcampam_tests
+
   build-clang:
     name: Build (Clang)
     needs: download-models
@@ -459,3 +509,38 @@ jobs:
 
       - name: Install and verify package with only its runtime dependencies
         run: bash arch/smoke-test.sh arch-packages/*.pkg.tar.zst
+
+  publish-release:
+    name: Publish Release
+    needs:
+      - build-gcc
+      - build-aarch64
+      - build-i386
+      - build-riscv64
+      - build-arch-linux
+    if: ${{ github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: linuxcampam-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          files: |
+            release-assets/*
+          draft: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true

@@ -62,6 +62,14 @@ else
     if [ ! -d "$SOURCE_DIR" ]; then
         echo "Downloading OpenCV..."
         wget -O opencv.zip "https://github.com/opencv/opencv/archive/$OPENCV_VER.zip"
+        if [[ "$OPENCV_VER" == "4.12.0" ]]; then
+            echo "fa3faf7581f1fa943c9e670cf57dd6ba1c5b4178f363a188a2c8bff1eb28b7e4  opencv.zip" | sha256sum -c --status
+        elif [[ -n "${OPENCV_SHA256:-}" ]]; then
+            printf '%s  opencv.zip\n' "$OPENCV_SHA256" | sha256sum -c --status
+        else
+            echo "ERROR: set OPENCV_SHA256 for OpenCV $OPENCV_VER" >&2
+            exit 1
+        fi
         unzip -q opencv.zip
     fi
 fi

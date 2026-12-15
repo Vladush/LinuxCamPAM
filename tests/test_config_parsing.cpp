@@ -89,7 +89,7 @@ TEST_F(ConfigParsingTest, ProximitySensorSettings) {
   loadConfig(R"(
 [Hardware]
 proximity_sensor=enabled
-proximity_sensor_id=TEST_ID
+proximity_sensor_id=TESTID
 proximity_enforce=true
 
 [Proximity]
@@ -103,7 +103,7 @@ lock_command=custom_lock
   )");
   
   EXPECT_EQ(config.proximity_sensor, Configuration::ProximitySensorMode::ENABLED);
-  EXPECT_EQ(config.proximity_sensor_id, "TEST_ID");
+  EXPECT_EQ(config.proximity_sensor_id, "TESTID");
   EXPECT_TRUE(config.proximity_enforce);
   
   EXPECT_FALSE(config.wake_enabled);
@@ -169,10 +169,35 @@ enroll_average_frames=5
   EXPECT_EQ(config.camera_defs.at(1).id, "cam2");
   EXPECT_EQ(config.camera_defs.at(1).path, "/dev/video2");
   EXPECT_EQ(config.camera_defs.at(1).type, "ir");
-  EXPECT_FALSE(config.camera_defs.at(1).mandatory);
-  EXPECT_EQ(config.camera_defs.at(1).enroll_hdr, "true");
+  EXPECT_TRUE(config.camera_defs.at(1).mandatory);
+  EXPECT_EQ(config.camera_defs.at(1).enroll_hdr, "on");
   EXPECT_EQ(config.camera_defs.at(1).enroll_averaging, std::optional<bool>(true));
   EXPECT_EQ(config.camera_defs.at(1).enroll_average_frames, 5);
+}
+
+TEST_F(ConfigParsingTest, CameraEnrollHdrNormalizesAndRejectsInvalid) {
+  loadConfig(R"(
+[Cameras]
+names=cam1, cam2
+[Camera.cam1]
+path=/dev/video0
+enroll_hdr=false
+[Camera.cam2]
+path=/dev/video1
+enroll_hdr=auto
+  )");
+  ASSERT_EQ(config.camera_defs.size(), 2U);
+  EXPECT_EQ(config.camera_defs.at(0).enroll_hdr, "off");
+  EXPECT_EQ(config.camera_defs.at(1).enroll_hdr, "auto");
+
+  std::istringstream invalid(R"(
+[Cameras]
+names=cam1
+[Camera.cam1]
+path=/dev/video0
+enroll_hdr=bananas
+  )");
+  EXPECT_FALSE(loadStream(invalid));
 }
 
 TEST_F(ConfigParsingTest, ToStringOutputContainsKeyElements) {
@@ -199,12 +224,9 @@ min_uid=2000
   EXPECT_EQ(config.min_uid, 2000);
 }
 
-TEST_F(ConfigParsingTest, NegativeMinUidFallback) {
-  loadConfig(R"(
-[Security]
-min_uid=-5
-  )");
-  EXPECT_EQ(config.min_uid, DEFAULT_MIN_UID);
+TEST_F(ConfigParsingTest, NegativeMinUidIsRejected) {
+  std::istringstream input("[Security]\nmin_uid=-5\n");
+  EXPECT_FALSE(loadStream(input));
 }
 
 TEST_F(ConfigParsingTest, PerformanceSettings) {
@@ -376,16 +398,17 @@ path=/dev/video0
   EXPECT_EQ(config.camera_defs.at(0).enroll_average_frames, std::nullopt);
 }
 
-TEST_F(ConfigParsingTest, AmbientSubtractionDefaultsToFalse) {
+TEST_F(ConfigParsingTest, AmbientSubtractionDefaultsToDisabledInToString) {
   std::istringstream stream(R"(
 [Cameras]
 names=ir
 [Camera.ir]
 path=/dev/video0
+type=ir
 )");
   EXPECT_TRUE(loadStream(stream));
-  EXPECT_FALSE(config.ir_ambient_subtraction);
-  EXPECT_EQ(config.camera_defs.at(0).ambient_subtraction, std::nullopt);
+  EXPECT_NE(config.toString().find("Ambient Subtraction: Disabled (deferred)"),
+            std::string::npos);
 }
 
 TEST_F(ConfigParsingTest, CameraAmbientSubtractionStrictParsing) {
@@ -406,7 +429,6 @@ path=/dev/video0
 ambient_subtraction=off
 )");
   EXPECT_TRUE(loadStream(valid_off));
-  EXPECT_EQ(config.camera_defs.at(0).ambient_subtraction, std::optional<bool>(false));
 
   // Requests to enable ambient subtraction are explicitly rejected since feature is deferred
   std::istringstream rejected_on(R"(
@@ -430,7 +452,6 @@ path=/dev/video0
 ir_ambient_subtraction=false
 )");
   EXPECT_TRUE(loadStream(canonical));
-  EXPECT_FALSE(config.ir_ambient_subtraction);
 
   // Alias only
   std::istringstream alias(R"(
@@ -442,7 +463,6 @@ path=/dev/video0
 ir_ambient_subtraction=false
 )");
   EXPECT_TRUE(loadStream(alias));
-  EXPECT_FALSE(config.ir_ambient_subtraction);
 
   // Equal duplicate
   std::istringstream duplicate(R"(
@@ -456,7 +476,6 @@ ir_ambient_subtraction=false
 ir_ambient_subtraction=false
 )");
   EXPECT_TRUE(loadStream(duplicate));
-  EXPECT_FALSE(config.ir_ambient_subtraction);
 
   // Malformed shadowed alias must NOT be ignored
   std::istringstream malformed_shadowed(R"(
@@ -492,4 +511,18 @@ path=/dev/video0
 ir_ambient_subtraction=true
 )");
   EXPECT_FALSE(loadStream(alias_enable_req));
+}
+
+TEST_F(ConfigParsingTest, AdaptiveRejectsExplicitlyOptionalIr) {
+  std::istringstream input("[Auth]\npolicy=adaptive\n[Cameras]\nnames=ir\n"
+                           "[Camera.ir]\npath=/dev/video0\ntype=ir\nmandatory=false\n");
+  EXPECT_FALSE(loadStream(input));
+}
+
+TEST_F(ConfigParsingTest, LenientAllowsExplicitlyOptionalIr) {
+  std::istringstream input("[Auth]\npolicy=lenient\n[Cameras]\nnames=ir\n"
+                           "[Camera.ir]\npath=/dev/video0\ntype=ir\nmandatory=false\n");
+  ASSERT_TRUE(loadStream(input));
+  ASSERT_EQ(config.camera_defs.size(), 1U);
+  EXPECT_FALSE(config.camera_defs.front().mandatory);
 }

@@ -12,6 +12,10 @@ on:
     types: [completed]
   workflow_dispatch:
 
+concurrency:
+  group: release-${{ github.event.workflow_run.head_branch || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
   create-release:
     name: Create GitHub Release
@@ -26,7 +30,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Verify tag matches the built commit
+      - name: Verify tag still points at the built commit
+        id: verify
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.workflow_run.head_branch }}
@@ -34,23 +39,37 @@ jobs:
         run: |
           tag_sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG}" --jq .sha)
           if [ "$tag_sha" != "$HEAD_SHA" ]; then
-            echo "::error::Tag ${TAG} (${tag_sha}) does not match CI commit ${HEAD_SHA}"
-            exit 1
+            echo "::notice::Tag ${TAG} now points to ${tag_sha}, not ${HEAD_SHA}; a newer CI run publishes this tag."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
 
       - name: Download artifacts
+        if: steps.verify.outputs.publish == 'true'
         uses: actions/download-artifact@v4
         with:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          pattern: linuxcampam-*-deb
+          pattern: linuxcampam-*
+          path: release-assets
           merge-multiple: true
 
+      - name: Generate checksums
+        if: steps.verify.outputs.publish == 'true'
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS
+
       - name: Create Release
+        if: steps.verify.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.workflow_run.head_branch }}
-          files: linuxcampam_*.deb
+          files: |
+            release-assets/linuxcampam_*.deb
+            release-assets/linuxcampam-*.pkg.tar.zst
+            release-assets/SHA256SUMS
           draft: false
           generate_release_notes: true
           fail_on_unmatched_files: true

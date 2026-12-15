@@ -8,6 +8,7 @@
 namespace linuxcampam {
 struct FileCloser {
   void operator()(FILE *file) const noexcept {
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
     if (file) (void)std::fclose(file);
   }
 };
@@ -31,7 +32,7 @@ public:
   }
   [[nodiscard]] int get() const noexcept { return fd_; }
   [[nodiscard]] bool isValid() const noexcept { return fd_ >= 0; }
+  [[nodiscard]] explicit operator bool() const noexcept { return isValid(); }
   [[nodiscard]] int release() noexcept { return std::exchange(fd_, -1); }
-  operator int() const noexcept { return fd_; }
 };
 } // namespace linuxcampam

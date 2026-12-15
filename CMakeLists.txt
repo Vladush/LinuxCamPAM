@@ -3,17 +3,25 @@ project(LinuxCamPAM VERSION 0.9.7.5 LANGUAGES C CXX)
 
 # --- Automatic Git Hook Installation ---
 # Installs/Updates the pre-push hook to prevent accidental pushes to master
-if(EXISTS "${CMAKE_SOURCE_DIR}/.git" AND EXISTS "${CMAKE_SOURCE_DIR}/scripts/hooks/pre-push")
-    message(STATUS "Installing git pre-push hook...")
+if(EXISTS "${CMAKE_SOURCE_DIR}/scripts/hooks/pre-push")
     execute_process(
-        COMMAND ${CMAKE_COMMAND} -E copy
-        "${CMAKE_SOURCE_DIR}/scripts/hooks/pre-push"
-        "${CMAKE_SOURCE_DIR}/.git/hooks/pre-push"
+        COMMAND git rev-parse --git-path hooks
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        OUTPUT_VARIABLE GIT_HOOKS_DIR
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
     )
-    # Ensure it's executable
-    execute_process(
-        COMMAND chmod +x "${CMAKE_SOURCE_DIR}/.git/hooks/pre-push"
-    )
+    if(GIT_HOOKS_DIR)
+        message(STATUS "Installing git pre-push hook...")
+        execute_process(
+            COMMAND ${CMAKE_COMMAND} -E copy
+            "${CMAKE_SOURCE_DIR}/scripts/hooks/pre-push"
+            "${CMAKE_SOURCE_DIR}/${GIT_HOOKS_DIR}/pre-push"
+        )
+        execute_process(
+            COMMAND chmod +x "${CMAKE_SOURCE_DIR}/${GIT_HOOKS_DIR}/pre-push"
+        )
+    endif()
 endif()
 
 # --- Versioning with Git Hash ---
@@ -38,6 +46,7 @@ add_compile_definitions(LINUXCAMPAM_VERSION="${FULL_VERSION}")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -104,6 +113,7 @@ else()
     FetchContent_Declare(
       hidapi
       URL https://github.com/libusb/hidapi/archive/refs/tags/hidapi-0.14.0.tar.gz
+      URL_HASH SHA256=a5714234abe6e1f53647dd8cba7d69f65f71c558b7896ed218864ffcf405bcbd
       DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
     FetchContent_MakeAvailable(hidapi)
@@ -155,7 +165,7 @@ add_executable(linuxcampamd src/service/main.cpp)
 target_link_libraries(linuxcampamd PRIVATE service_core)
 
 # CLI Tool
-add_executable(linuxcampam src/cli/main.cpp)
+add_executable(linuxcampam src/cli/main.cpp src/service/utils.cpp)
 target_include_directories(linuxcampam PRIVATE include src/pam src/common)
 target_link_libraries(linuxcampam PRIVATE stdc++fs)
 
@@ -170,7 +180,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     endforeach()
 endif()
 
-# --- Testing ---
 # --- Testing ---
 enable_testing()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -244,6 +253,7 @@ if(TARGET gtest)
         tests/test_presence_actions.cpp
         tests/test_deadline_worker.cpp
         tests/test_camera_frames.cpp
+        tests/test_utils.cpp
     )
     
     # The tests link against the service_core library to test internal logic without
@@ -312,9 +322,12 @@ install(TARGETS pam_linuxcampam
 )
 
 # --- Install Config and Models ---
-install(FILES ${CMAKE_SOURCE_DIR}/config/config.ini
-    DESTINATION /etc/linuxcampam
-)
+install(CODE "
+  if(NOT EXISTS \"\$ENV{DESTDIR}/etc/linuxcampam/config.ini\")
+    file(INSTALL DESTINATION \"/etc/linuxcampam\" TYPE FILE
+         FILES \"${CMAKE_SOURCE_DIR}/config/config.ini\")
+  endif()
+")
 
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/models/
     DESTINATION /usr/share/linuxcampam/models
@@ -327,7 +340,9 @@ if(INSTALL_PAM_AUTH_UPDATE_PROFILE)
         RENAME linuxcampam
     )
 endif()
-install(FILES ${CMAKE_SOURCE_DIR}/scripts/linuxcampam.service
+configure_file(${CMAKE_SOURCE_DIR}/scripts/linuxcampam.service.in
+    ${CMAKE_BINARY_DIR}/linuxcampam.service @ONLY)
+install(FILES ${CMAKE_BINARY_DIR}/linuxcampam.service
     DESTINATION ${LINUXCAMPAM_SYSTEMD_UNIT_DIR}
 )
 

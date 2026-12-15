@@ -29,7 +29,10 @@ public:
         PayloadFormat payload{};
         std::memcpy(&payload, buffer, sizeof(PayloadFormat));
         
-        if (payload.magic == MAGIC_BYTE) {
+        constexpr uint8_t kMaxConfidence = 100;
+        if (payload.magic == MAGIC_BYTE && payload.confidence <= kMaxConfidence &&
+            payload.presence <= 1 &&
+            !(payload.presence == 1 && payload.confidence == 0)) {
             return SensorState{payload.confidence, payload.presence == 1};
         }
         return std::nullopt;

@@ -1,4 +1,5 @@
 #pragma once
+#include "constants.hpp"
 #include "../common/resources.hpp"
 #include "../common/user_lookup.hpp"
 
@@ -60,7 +61,12 @@ enumerateCameras(const ICameraBackend &backend);
 enumerateCameras();
 
 // Helpers
-[[nodiscard]] std::string getIREmitterVersion(std::string_view path);
+[[nodiscard]] std::string getIREmitterVersion(
+    std::string_view path,
+    int timeout_ms = linuxcampam::IR_EMITTER_VERSION_TIMEOUT_MS);
+
+// Validates an absolute regular executable path without shell metacharacters.
+[[nodiscard]] bool isSafeExecutablePath(std::string_view path);
 
 // Computes ms remaining until deadline.
 // Clamps to [0, INT_MAX] to prevent infinite poll() blocks.
@@ -68,11 +74,15 @@ enumerateCameras();
 poll_remaining_ms(std::chrono::steady_clock::time_point deadline,
                   std::chrono::steady_clock::time_point now);
 
-// Execute a shell-free command using posix_spawnp
-[[nodiscard]] int execute_command_spawn(const std::string& command_line);
+// Execute a shell-free command using posix_spawnp with a hard deadline.
+[[nodiscard]] int execute_command_spawn(
+    const std::string &command_line,
+    int timeout_ms = linuxcampam::LOCK_COMMAND_TIMEOUT_MS);
 
 // Security Utils
 [[nodiscard]] bool isValidUsername(std::string_view username);
+[[nodiscard]] bool isValidLabel(std::string_view label);
+[[nodiscard]] bool isValidEmbedding(const std::vector<float> &embedding);
 [[nodiscard]] std::optional<std::filesystem::path> getHomeDir(uid_t uid);
 
 } // namespace linuxcampam

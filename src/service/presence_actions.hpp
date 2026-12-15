@@ -23,6 +23,8 @@ public:
   }
   PresenceActions(const PresenceActions &) = delete;
   PresenceActions &operator=(const PresenceActions &) = delete;
+  PresenceActions(PresenceActions &&) = delete;
+  PresenceActions &operator=(PresenceActions &&) = delete;
 
   void observe(bool present, int confidence) {
     bool wake = false;

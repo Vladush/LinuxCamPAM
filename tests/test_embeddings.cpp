@@ -1,4 +1,4 @@
-#include <algorithm>
+#include "../src/service/utils.hpp"
 #include <ctime>
 #include <gtest/gtest.h>
 #include <string>
@@ -9,7 +9,6 @@
 using json = nlohmann::json;
 
 namespace {
-constexpr size_t kMaxLabelLength = 32;
 constexpr size_t kMockEmbeddingSize = 128;
 constexpr float kVal01 = 0.1F;
 constexpr float kVal02 = 0.2F;
@@ -18,29 +17,23 @@ constexpr float kVal04 = 0.4F;
 constexpr float kVal05 = 0.5F;
 } // namespace
 
-// Label validation (copy for testing)
-bool isValidLabel(const std::string &label) {
-  if (label.empty() || label.length() > kMaxLabelLength)
-    return false;
-  return std::all_of(label.begin(), label.end(), [](char c) {
-    return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-';
-  });
-}
-
 TEST(LabelValidationTest, ValidLabels) {
-  EXPECT_TRUE(isValidLabel("default"));
-  EXPECT_TRUE(isValidLabel("daylight"));
-  EXPECT_TRUE(isValidLabel("glasses-on"));
-  EXPECT_TRUE(isValidLabel("low_light_2"));
+  EXPECT_TRUE(linuxcampam::isValidLabel("default"));
+  EXPECT_TRUE(linuxcampam::isValidLabel("daylight"));
+  EXPECT_TRUE(linuxcampam::isValidLabel("glasses-on"));
+  EXPECT_TRUE(linuxcampam::isValidLabel("low_light_2"));
+  EXPECT_TRUE(linuxcampam::isValidLabel("v1.2"));
 }
 
 TEST(LabelValidationTest, InvalidLabels) {
-  EXPECT_FALSE(isValidLabel(""));
-  EXPECT_FALSE(isValidLabel("label with spaces"));
-  EXPECT_FALSE(isValidLabel("label/slash"));
-  EXPECT_FALSE(isValidLabel("label..dots"));
+  EXPECT_FALSE(linuxcampam::isValidLabel(""));
+  EXPECT_FALSE(linuxcampam::isValidLabel(".hidden"));
+  EXPECT_FALSE(linuxcampam::isValidLabel("label with spaces"));
+  EXPECT_FALSE(linuxcampam::isValidLabel("label/slash"));
+  EXPECT_FALSE(linuxcampam::isValidLabel("label..dots"));
+  EXPECT_FALSE(linuxcampam::isValidLabel("label$var"));
   EXPECT_FALSE(
-      isValidLabel("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")); // >32 chars
+      linuxcampam::isValidLabel("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")); // >32 chars
 }
 
 TEST(EmbeddingFormatTest, SingleEmbeddingStructure) {

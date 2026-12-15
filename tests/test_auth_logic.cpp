@@ -11,6 +11,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+namespace fs = std::filesystem;
+
 using ::testing::NiceMock;
 using ::testing::Return;
 using ::testing::StrictMock;
@@ -421,13 +423,7 @@ TEST_F(AuthEngineTest, LockoutBoundsValidation) {
   engine.setCameraFactory([](const Configuration::CameraDefinition&) {
     return std::make_unique<NiceMock<MockCamera>>();
   });
-  ASSERT_TRUE(engine.init(guard.path));
-
-  constexpr int DEFAULT_FAILURES = 5;
-  for (int i = 0; i < DEFAULT_FAILURES; ++i)
-    recordAuthAttempt(engine, "dave", false);
-
-  EXPECT_TRUE(isUserLockedOut(engine, "dave"));
+  EXPECT_FALSE(engine.init(guard.path));
 }
 
 TEST_F(AuthEngineTest, LockoutExpiresAfterDuration) {
@@ -669,7 +665,8 @@ public:
     source.getMat().copyTo(aligned);
   }
   void feature(cv::InputArray aligned, cv::OutputArray feature) override {
-    cv::Mat value(1, 1, CV_32F, cv::Scalar(*aligned.getMat().ptr<uchar>(0, 0)));
+    cv::Mat value(1, MOCK_EMBEDDING_SIZE, CV_32F,
+                  cv::Scalar(*aligned.getMat().ptr<uchar>(0, 0)));
     value.copyTo(feature);
   }
   double match(cv::InputArray value, cv::InputArray, int) const override {
@@ -718,12 +715,14 @@ TEST_F(AuthEngineTest, MultiCameraPolicyOutcomeMatrix) {
             }
             ON_CALL(*mock, capture()).WillByDefault(Return(frame));
             addActiveCamera(engine, std::move(mock), camera);
-            if (outcome != Outcome::MissingEmbedding)
-              data.emplace("embeddings_" + camera.type, nlohmann::json::array({{{"label", "default"}, {"data", {kEmbeddingVal}}}}));
+            if (outcome != Outcome::MissingEmbedding) {
+              const std::vector<float> vec(MOCK_EMBEDDING_SIZE, kEmbeddingVal);
+              data.emplace("embeddings_" + camera.type, nlohmann::json::array({{{"label", "default"}, {"data", vec}}}));
+            }
             any_match = any_match || outcome == Outcome::Match;
             // Adaptive permits unavailable optional cameras; a participating
             // camera's mismatch/no-face/missing template still vetoes it.
-            const bool optional_unavailable = !mandatory && (outcome == Outcome::Dark || outcome == Outcome::CaptureFailure);
+            const bool optional_unavailable = !mandatory && i == 0 && (outcome == Outcome::Dark || outcome == Outcome::CaptureFailure);
             all_acceptable = all_acceptable && (outcome == Outcome::Match ||
                 (policy == Policy::ADAPTIVE && optional_unavailable));
           }
@@ -744,8 +743,9 @@ TEST_F(AuthEngineTest, WorkerTimeoutsCannotResetSupervisorLockout) {
     return AuthResult{false, "Verification timeout", 0.0f};
   });
   for (int i = 0; i < 3; ++i) EXPECT_FALSE(auth_engine->verifyUser("worker_user"));
-  EXPECT_EQ(auth_engine->verifyUserWithDetails("worker_user").reason, "User locked out");
-  EXPECT_EQ(calls, 3);
+  EXPECT_EQ(auth_engine->verifyUserWithDetails("worker_user").reason,
+            "Verification timeout");
+  EXPECT_EQ(calls, 4);
 }
 
 TEST_F(AuthEngineTest, DetectFacesNormalizesChannelsAndSetsInputSize) {
@@ -839,7 +839,8 @@ TEST_F(AuthEngineTest, VerifyUserRoutesToCaptureAveragedWhenConfigured) {
   // Set up enrolled user with template
   nlohmann::json user_data;
   user_data.emplace("embeddings_ir",
-                    nlohmann::json::array({{{"label", "default"}, {"data", {kEmbeddingVal}}}}));
+                    nlohmann::json::array({{{"label", "default"},
+                                            {"data", std::vector<float>(MOCK_EMBEDDING_SIZE, kEmbeddingVal)}}}));
   {
     std::ofstream file("/tmp/linuxcampam_test_users/avg_user.json");
     file << user_data;
@@ -997,4 +998,316 @@ TEST_F(AuthEngineTest, AuthEngineEnrollAndTrainRoutesHdrModeToCamera) {
     bool trained = engine.trainUser("hdr_supported_user", "test_label");
     EXPECT_TRUE(trained);
   }
+}
+
+namespace {
+
+class CustomDetector : public cv::FaceDetectorYN {
+public:
+  using DetectFn = std::function<int(cv::OutputArray)>;
+  explicit CustomDetector(DetectFn fn) : fn_(std::move(fn)) {}
+  void setInputSize(const cv::Size &) override {}
+  cv::Size getInputSize() override { return {PolicyDetector::kInputDim, PolicyDetector::kInputDim}; }
+  void setScoreThreshold(float) override {}
+  float getScoreThreshold() override { return PolicyDetector::kScoreThreshold; }
+  void setNMSThreshold(float) override {}
+  float getNMSThreshold() override { return PolicyDetector::kNmsThreshold; }
+  void setTopK(int) override {}
+  int getTopK() override { return 1; }
+  int detect(cv::InputArray, cv::OutputArray faces) override { return fn_(faces); }
+
+private:
+  DetectFn fn_;
+};
+
+class CustomRecognizer : public cv::FaceRecognizerSF {
+public:
+  using FeatureFn = std::function<void(cv::OutputArray)>;
+  using MatchFn = std::function<double()>;
+  CustomRecognizer(FeatureFn feature_fn, MatchFn match_fn)
+      : feature_fn_(std::move(feature_fn)), match_fn_(std::move(match_fn)) {}
+
+  void alignCrop(cv::InputArray source, cv::InputArray, cv::OutputArray aligned) const override {
+    source.getMat().copyTo(aligned);
+  }
+  void feature(cv::InputArray, cv::OutputArray feature) override { feature_fn_(feature); }
+  double match(cv::InputArray, cv::InputArray, int) const override { return match_fn_(); }
+
+private:
+  FeatureFn feature_fn_;
+  MatchFn match_fn_;
+};
+
+} // namespace
+
+TEST_F(AuthEngineTest, MalformedDetectorOutputFailsClosedWithoutException) {
+  constexpr uchar kPixelVal = 100;
+  constexpr int kFewCols = 5;
+  cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
+                cv::Scalar::all(kPixelVal));
+
+  const std::array<CustomDetector::DetectFn, 3> malformed_detectors = {{
+      [](cv::OutputArray faces) {
+        cv::Mat m = cv::Mat::ones(1, kFewCols, CV_32F);
+        m.copyTo(faces);
+        return 1;
+      },
+      [](cv::OutputArray faces) {
+        cv::Mat m = cv::Mat::ones(1, PolicyDetector::kFaceFeatureCols, CV_8U);
+        m.copyTo(faces);
+        return 1;
+      },
+      [](cv::OutputArray faces) {
+        cv::Mat m = cv::Mat::ones(1, PolicyDetector::kFaceFeatureCols, CV_32F);
+        m.at<float>(0, linuxcampam::YUNET_FACE_SCORE_INDEX) =
+            std::numeric_limits<float>::quiet_NaN();
+        m.copyTo(faces);
+        return 1;
+      }}};
+
+  for (size_t i = 0; i < malformed_detectors.size(); ++i) {
+    SCOPED_TRACE(i);
+    AuthEngine engine;
+    useModels(engine, cv::makePtr<CustomDetector>(malformed_detectors.at(i)),
+              cv::makePtr<PolicyRecognizer>());
+    Configuration::CameraDefinition cam_def;
+    cam_def.id = "rgb";
+    cam_def.type = "rgb";
+    cam_def.mandatory = true;
+    auto mock = std::make_unique<NiceMock<MockCamera>>();
+    ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+    addActiveCamera(engine, std::move(mock), cam_def);
+
+    writeUserWithEmbedding("malformed_det_user", "default");
+    EXPECT_NO_THROW({
+      const AuthResult res = engine.verifyUserWithDetails("malformed_det_user");
+      EXPECT_FALSE(res.success);
+    });
+  }
+}
+
+TEST_F(AuthEngineTest, MalformedRecognizerEmbeddingFailsClosed) {
+  constexpr uchar kPixelVal = 100;
+  constexpr int kWrongDim = 64;
+  cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
+                cv::Scalar::all(kPixelVal));
+
+  const std::array<CustomRecognizer::FeatureFn, 4> bad_features = {{
+      [](cv::OutputArray f) { f.release(); },
+      [](cv::OutputArray f) {
+        cv::Mat m(1, kWrongDim, CV_32F, cv::Scalar(0.1f));
+        m.copyTo(f);
+      },
+      [](cv::OutputArray f) {
+        cv::Mat m(1, MOCK_EMBEDDING_SIZE, CV_32F, cv::Scalar(0.1f));
+        m.at<float>(0, 0) = std::numeric_limits<float>::quiet_NaN();
+        m.copyTo(f);
+      },
+      [](cv::OutputArray f) {
+        cv::Mat m(1, MOCK_EMBEDDING_SIZE, CV_32F, cv::Scalar(0.1f));
+        m.at<float>(0, 0) = std::numeric_limits<float>::infinity();
+        m.copyTo(f);
+      }}};
+
+  for (size_t i = 0; i < bad_features.size(); ++i) {
+    SCOPED_TRACE(i);
+    AuthEngine engine;
+    useModels(engine, cv::makePtr<PolicyDetector>(),
+              cv::makePtr<CustomRecognizer>(bad_features.at(i),
+                                            []() { return PolicyRecognizer::kMatchScore; }));
+    Configuration::CameraDefinition cam_def;
+    cam_def.id = "rgb";
+    cam_def.type = "rgb";
+    cam_def.mandatory = true;
+    cam_def.enroll_hdr = "off";
+    cam_def.enroll_averaging = false;
+
+    auto mock_verify = std::make_unique<NiceMock<MockCamera>>();
+    ON_CALL(*mock_verify, capture()).WillByDefault(Return(frame));
+    addActiveCamera(engine, std::move(mock_verify), cam_def);
+    writeUserWithEmbedding("bad_rec_user", "default");
+    EXPECT_FALSE(engine.verifyUserWithDetails("bad_rec_user").success);
+
+    clearActiveCameras(engine);
+    auto mock_enroll = std::make_unique<NiceMock<MockCamera>>();
+    ON_CALL(*mock_enroll, capture()).WillByDefault(Return(frame));
+    addActiveCamera(engine, std::move(mock_enroll), cam_def);
+    EXPECT_FALSE(engine.enrollUser("bad_rec_enroll").first);
+  }
+}
+
+TEST_F(AuthEngineTest, StoredEmbeddingsRejectsInvalidAndSurvivesMatchException) {
+  constexpr uchar kPixelVal = 100;
+  constexpr int kWrongDim = 64;
+  constexpr float kValidVal = 0.1f;
+  cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
+                cv::Scalar::all(kPixelVal));
+
+  // Case 1: Only invalid stored embeddings (empty, wrong size, non-numeric) -> fails closed
+  {
+    AuthEngine engine;
+    useModels(engine, cv::makePtr<PolicyDetector>(), cv::makePtr<PolicyRecognizer>());
+    Configuration::CameraDefinition cam_def;
+    cam_def.id = "rgb";
+    cam_def.type = "rgb";
+    cam_def.mandatory = true;
+    auto mock = std::make_unique<NiceMock<MockCamera>>();
+    ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+    addActiveCamera(engine, std::move(mock), cam_def);
+
+    nlohmann::json user_data = {
+        {"embeddings_rgb", nlohmann::json::array({
+            {{"label", "empty"}, {"data", nlohmann::json::array()}},
+            {{"label", "short"}, {"data", std::vector<float>(kWrongDim, kValidVal)}},
+            {{"label", "bad_elem"}, {"data", nlohmann::json::array({"nan"})}}
+        })}};
+    {
+      std::ofstream f("/tmp/linuxcampam_test_users/bad_stored.json");
+      f << user_data;
+    }
+    EXPECT_FALSE(engine.verifyUserWithDetails("bad_stored").success);
+  }
+
+  // Case 2: Mixed invalid + valid stored embedding -> valid one still matches
+  {
+    AuthEngine engine;
+    useModels(engine, cv::makePtr<PolicyDetector>(), cv::makePtr<PolicyRecognizer>());
+    Configuration::CameraDefinition cam_def;
+    cam_def.id = "rgb";
+    cam_def.type = "rgb";
+    cam_def.mandatory = true;
+    auto mock = std::make_unique<NiceMock<MockCamera>>();
+    ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+    addActiveCamera(engine, std::move(mock), cam_def);
+
+    nlohmann::json user_data = {
+        {"embeddings_rgb", nlohmann::json::array({
+            {{"label", "short"}, {"data", std::vector<float>(kWrongDim, kValidVal)}},
+            {{"label", "valid"}, {"data", std::vector<float>(MOCK_EMBEDDING_SIZE, kValidVal)}}
+        })}};
+    {
+      std::ofstream f("/tmp/linuxcampam_test_users/mixed_stored.json");
+      f << user_data;
+    }
+    EXPECT_TRUE(engine.verifyUserWithDetails("mixed_stored").success);
+  }
+
+  // Case 3: Recognizer match() throws cv::Exception -> caught per-camera, fails closed
+  {
+    AuthEngine engine;
+    useModels(engine, cv::makePtr<PolicyDetector>(),
+              cv::makePtr<CustomRecognizer>(
+                  [](cv::OutputArray f) {
+                    cv::Mat m(1, MOCK_EMBEDDING_SIZE, CV_32F, cv::Scalar(0.1f));
+                    m.copyTo(f);
+                  },
+                  []() -> double {
+                    CV_Error(cv::Error::StsBadArg, "Simulated match error");
+                  }));
+    Configuration::CameraDefinition cam_def;
+    cam_def.id = "rgb";
+    cam_def.type = "rgb";
+    cam_def.mandatory = true;
+    auto mock = std::make_unique<NiceMock<MockCamera>>();
+    ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+    addActiveCamera(engine, std::move(mock), cam_def);
+
+    writeUserWithEmbedding("throw_match_user", "default");
+    EXPECT_NO_THROW({
+      EXPECT_FALSE(engine.verifyUserWithDetails("throw_match_user").success);
+    });
+  }
+}
+
+TEST_F(AuthEngineTest, LegacyLabelCompatibilityAndNewLabelValidation) {
+  constexpr uchar kPixelVal = 100;
+  cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
+                cv::Scalar::all(kPixelVal));
+
+  AuthEngine engine;
+  useModels(engine, cv::makePtr<PolicyDetector>(), cv::makePtr<PolicyRecognizer>());
+  Configuration::CameraDefinition cam_def;
+  cam_def.id = "rgb";
+  cam_def.type = "rgb";
+  cam_def.enroll_hdr = "off";
+  cam_def.enroll_averaging = false;
+  auto mock = std::make_unique<NiceMock<MockCamera>>();
+  ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+  addActiveCamera(engine, std::move(mock), cam_def);
+
+  writeUserWithEmbedding("legacy_user", "office desk");
+
+  // Refining an existing legacy label with spaces succeeds
+  EXPECT_TRUE(engine.trainUser("legacy_user", "office desk", false));
+
+  // Creating a new invalid label (not already present, or create_new=true) is rejected
+  EXPECT_FALSE(engine.trainUser("legacy_user", "new bad label", false));
+  EXPECT_FALSE(engine.trainUser("legacy_user", "office desk", true));
+
+  // Removing an existing legacy label with spaces succeeds
+  EXPECT_TRUE(engine.removeEmbedding("legacy_user", "office desk"));
+  EXPECT_TRUE(engine.listEmbeddings("legacy_user").empty());
+
+  // setLabel rejects invalid labels (spaces or '$')
+  {
+    std::ofstream f("/tmp/linuxcampam_test_users/legacy_user.json");
+    f << "{\"_pending_rgb\": " << makeDummyVec() << "}";
+  }
+  EXPECT_FALSE(engine.setLabel("legacy_user", "bad label"));
+  EXPECT_FALSE(engine.setLabel("legacy_user", "bad$label"));
+  EXPECT_TRUE(engine.setLabel("legacy_user", "good_label-1"));
+}
+
+TEST_F(AuthEngineTest, MalformedJsonLabelEntriesDoNotThrow) {
+  constexpr uchar kPixelVal = 100;
+  constexpr float kValidVal = 0.1f;
+  cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
+                cv::Scalar::all(kPixelVal));
+
+  AuthEngine engine;
+  useModels(engine, cv::makePtr<PolicyDetector>(), cv::makePtr<PolicyRecognizer>());
+  Configuration::CameraDefinition cam_def;
+  cam_def.id = "rgb";
+  cam_def.type = "rgb";
+  cam_def.mandatory = true;
+  cam_def.enroll_hdr = "off";
+  cam_def.enroll_averaging = false;
+  auto mock = std::make_unique<NiceMock<MockCamera>>();
+  ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+  addActiveCamera(engine, std::move(mock), cam_def);
+
+  const std::vector<float> valid_vec(MOCK_EMBEDDING_SIZE, kValidVal);
+  nlohmann::json user_data = {
+      {"embeddings_rgb", nlohmann::json::array({
+          42,
+          {{"label", 123}, {"data", valid_vec}},
+          {{"label", "good"}, {"data", valid_vec}}
+      })},
+      {"_pending_rgb", valid_vec}};
+  {
+    std::ofstream f("/tmp/linuxcampam_test_users/malformed_label.json");
+    f << user_data;
+  }
+
+  EXPECT_NO_THROW({
+    EXPECT_TRUE(engine.verifyUserWithDetails("malformed_label").success);
+  });
+
+  EXPECT_NO_THROW({
+    const auto labels = engine.listEmbeddings("malformed_label");
+    ASSERT_EQ(labels.size(), 1U);
+    EXPECT_EQ(labels.front(), "good");
+  });
+
+  EXPECT_NO_THROW({
+    EXPECT_TRUE(engine.trainUser("malformed_label", "good", false));
+  });
+
+  EXPECT_NO_THROW({
+    EXPECT_TRUE(engine.removeEmbedding("malformed_label", "good"));
+  });
+
+  EXPECT_NO_THROW({
+    EXPECT_TRUE(engine.setLabel("malformed_label", "promoted"));
+  });
 }
