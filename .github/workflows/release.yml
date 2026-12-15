@@ -52,11 +52,14 @@ jobs:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           pattern: linuxcampam-*
+          path: release-assets
           merge-multiple: true
 
       - name: Generate checksums
         if: steps.verify.outputs.publish == 'true'
-        run: sha256sum * > SHA256SUMS
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS
 
       - name: Create Release
         if: steps.verify.outputs.publish == 'true'
@@ -64,9 +67,9 @@ jobs:
         with:
           tag_name: ${{ github.event.workflow_run.head_branch }}
           files: |
-            linuxcampam_*.deb
-            linuxcampam-*.pkg.tar.zst
-            SHA256SUMS
+            release-assets/linuxcampam_*.deb
+            release-assets/linuxcampam-*.pkg.tar.zst
+            release-assets/SHA256SUMS
           draft: false
           generate_release_notes: true
           fail_on_unmatched_files: true
