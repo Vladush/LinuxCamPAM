@@ -118,6 +118,31 @@ if [ -f /etc/arch-release ]; then
     OPENCV_PLATFORM_FLAGS=(-D WITH_OPENMP=ON -D WITH_LAPACK=OFF)
 fi
 
+OPENCV_PORTABLE_FLAGS=()
+if [[ "${OPENCV_PORTABLE:-0}" == "1" ]]; then
+    OPENCV_PLATFORM_FLAGS=(-D WITH_OPENMP=OFF -D WITH_LAPACK=OFF)
+    # Bundle codecs statically and avoid libv4l so binaries only need stable core libs.
+    OPENCV_PORTABLE_FLAGS=(
+        -D BUILD_JPEG=ON
+        -D BUILD_PNG=ON
+        -D BUILD_ZLIB=ON
+        -D WITH_LIBV4L=OFF
+        -D WITH_TIFF=OFF
+        -D WITH_WEBP=OFF
+        -D WITH_OPENJPEG=OFF
+        -D WITH_AVIF=OFF
+        -D WITH_JASPER=OFF
+        -D WITH_GDCM=OFF
+        -D WITH_1394=OFF
+        -D WITH_GPHOTO2=OFF
+        -D WITH_VA=OFF
+        -D WITH_IPP=OFF
+        -D WITH_ITT=OFF
+        -D WITH_TBB=OFF
+        -D "BUILD_LIST=core,videoio,imgproc,dnn,objdetect,photo"
+    )
+fi
+
 echo "=== Building OpenCV $OPENCV_VER (Static) from Source ==="
 echo "Target: $INSTALL_DIR"
 
@@ -136,13 +161,17 @@ if [[ -z "${SKIP_DEPS:-}" ]]; then
             v4l-utils python unzip wget
     elif command -v apt-get >/dev/null 2>&1; then
         $SUDO apt-get update
-        # Note: libgtk-3-dev removed as we are building headless
-        # libatlas-base-dev for linear algebra optimizations
-        $SUDO apt-get install -y build-essential cmake git pkg-config \
-            libjpeg-dev libpng-dev libtiff-dev \
-            libavcodec-dev libavformat-dev libswscale-dev libv4l-dev \
-            libxvidcore-dev libx264-dev \
-            libatlas-base-dev gfortran python3-dev unzip wget
+        if [[ "${OPENCV_PORTABLE:-0}" == "1" ]]; then
+            $SUDO apt-get install -y build-essential cmake git pkg-config unzip wget
+        else
+            # Note: libgtk-3-dev removed as we are building headless
+            # libatlas-base-dev for linear algebra optimizations
+            $SUDO apt-get install -y build-essential cmake git pkg-config \
+                libjpeg-dev libpng-dev libtiff-dev \
+                libavcodec-dev libavformat-dev libswscale-dev libv4l-dev \
+                libxvidcore-dev libx264-dev \
+                libatlas-base-dev gfortran python3-dev unzip wget
+        fi
     else
         echo "Unsupported package manager. Please install dependencies manually."
         exit 1
@@ -178,6 +207,7 @@ echo "Configuring CMake..."
 # - WITH_FFMPEG=OFF: Capture directly through V4L2 without FFmpeg
 cmake -D CMAKE_BUILD_TYPE=Release \
     -D CMAKE_INSTALL_PREFIX="$INSTALL_DIR" \
+    -D CMAKE_INSTALL_LIBDIR=lib \
     -D BUILD_SHARED_LIBS=OFF \
     -D OPENCV_GENERATE_PKGCONFIG=ON \
     -D WITH_FFMPEG=OFF \
@@ -190,6 +220,7 @@ cmake -D CMAKE_BUILD_TYPE=Release \
     -D WITH_OPENEXR=OFF \
     -D BUILD_EXAMPLES=OFF \
     "${OPENCV_PLATFORM_FLAGS[@]}" \
+    "${OPENCV_PORTABLE_FLAGS[@]}" \
     -D BUILD_TESTS=OFF \
     -D BUILD_PERF_TESTS=OFF \
     -D BUILD_JAVA=OFF \
