@@ -2,10 +2,25 @@
 set -e
 
 OPENCV_VER="${OPENCV_VER:-4.12.0}"
+OPENCV_DEFAULT_SHA256="fa3faf7581f1fa943c9e670cf57dd6ba1c5b4178f363a188a2c8bff1eb28b7e4"
 # Install to a local directory for static linking
 # This ensures we don't pollute /usr/local and makes packaging predictable
 INSTALL_DIR="${INSTALL_DIR:-$(pwd)/opencv_static}"
 CORES="${MAKE_JOBS:-$(nproc)}"
+
+verify_opencv_sha256() {
+    local archive="$1"
+    local expected="${OPENCV_SHA256:-}"
+    if [[ -z "$expected" ]]; then
+        if [[ "$OPENCV_VER" == "4.12.0" ]]; then
+            expected="$OPENCV_DEFAULT_SHA256"
+        else
+            echo "ERROR: set OPENCV_SHA256 for OpenCV $OPENCV_VER" >&2
+            return 1
+        fi
+    fi
+    printf '%s  %s\n' "$expected" "$archive" | sha256sum -c --status
+}
 # Packagers can supply an already verified, extracted OpenCV source tree.
 if [[ -n "${OPENCV_SOURCE_DIR:-}" ]]; then
     OPENCV_SOURCE_DIR="$(cd "$OPENCV_SOURCE_DIR" && pwd)"
@@ -61,7 +76,12 @@ else
     SOURCE_DIR="$(pwd)/opencv-$OPENCV_VER"
     if [ ! -d "$SOURCE_DIR" ]; then
         echo "Downloading OpenCV..."
-        wget -O opencv.zip "https://github.com/opencv/opencv/archive/$OPENCV_VER.zip"
+        wget -O opencv.zip "https://github.com/opencv/opencv/archive/refs/tags/$OPENCV_VER.zip"
+        if ! verify_opencv_sha256 "$(pwd)/opencv.zip"; then
+            echo "ERROR: SHA-256 verification failed for OpenCV $OPENCV_VER archive: $(pwd)/opencv.zip" >&2
+            rm -f opencv.zip
+            exit 1
+        fi
         unzip -q opencv.zip
     fi
 fi
