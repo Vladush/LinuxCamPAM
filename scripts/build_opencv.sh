@@ -29,6 +29,10 @@ download_opencv_archive() {
     local delay="${OPENCV_DOWNLOAD_BACKOFF_SEC:-5}"
     local max_backoff="${OPENCV_DOWNLOAD_MAX_BACKOFF_SEC:-120}"
     local tmp_file="${dest}.part"
+    if ! [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: OPENCV_DOWNLOAD_RETRIES must be a positive integer" >&2
+        return 1
+    fi
     local err_log
     err_log="$(mktemp)"
 
@@ -58,7 +62,10 @@ download_opencv_archive() {
         fi
 
         local retry_after
-        retry_after="$(awk 'BEGIN{IGNORECASE=1} {sub(/\r$/, "")} /^[[:space:]]*Retry-After:[[:space:]]*[0-9]+[[:space:]]*$/ {val=$2} END{print val}' "$err_log")"
+        retry_after="$(awk '{line = tolower($0); sub(/\r$/, "", line)}
+            line ~ /^[[:space:]]*retry-after:[[:space:]]*[0-9]+[[:space:]]*$/ {
+                sub(/^[^:]*:/, "", line); gsub(/[^0-9]/, "", line); val = line
+            } END {print val}' "$err_log")"
         local sleep_sec="$delay"
         if [[ -n "$retry_after" ]] && (( 10#$retry_after > 0 && 10#$retry_after > sleep_sec )); then
             sleep_sec=$((10#$retry_after))

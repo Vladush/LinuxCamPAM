@@ -137,6 +137,23 @@ exit "$code"
         self.assertEqual(self.sleeps(), ["17"])
         self.assertEqual(archive.read_bytes(), self.payload)
 
+    def test_lowercase_retry_after_header(self):
+        archive = self.root / "out/opencv-4.12.0.zip"
+        self.set_responses([
+            (8, "  HTTP/1.1 429 Too Many Requests\r\n  retry-after: 9\r\nERROR 429: Too Many Requests.\n", ""),
+            (0, "", str(self.payload_file)),
+        ])
+        result = self.run_script({"OPENCV_DOWNLOAD_ARCHIVE": str(archive)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.sleeps(), ["9"])
+
+    def test_rejects_zero_retries(self):
+        archive = self.root / "out/opencv-4.12.0.zip"
+        self.set_responses([(0, "", str(self.payload_file))])
+        result = self.run_script({"OPENCV_DOWNLOAD_ARCHIVE": str(archive), "OPENCV_DOWNLOAD_RETRIES": "0"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.wget_calls(), [])
+
     def test_retries_network_error_exit_4(self):
         archive = self.root / "out/opencv-4.12.0.zip"
         self.set_responses([
