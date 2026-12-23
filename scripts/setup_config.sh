@@ -145,7 +145,7 @@ if [ -n "$IR_CAM" ]; then
         if ! command -v apt-get &> /dev/null; then
             echo "[Setup] The bundled installer needs apt-get, so it cannot run on this system."
             echo "        Install linux-enable-ir-emitter yourself (on Arch Linux, from the AUR)."
-            echo "        Then set ir_emitter_path in $CONFIG_FILE to its location,"
+            echo "        Then set ir_emitter_path under [Paths] in $CONFIG_FILE to its location,"
             echo "        for example /usr/bin/linux-enable-ir-emitter, and run:"
             echo "          sudo linux-enable-ir-emitter configure"
         # Check if we are running interactively (e.g. manual run by user vs apt postinst)

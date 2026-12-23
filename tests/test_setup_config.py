@@ -123,7 +123,10 @@ class IrEmitterSetupTest(unittest.TestCase):
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
         os.write(master, answer)
-        return subprocess.run([str(self.bin / "bash"), str(self.script)], stdin=slave, cwd=self.root,
+        return self.run_script(slave)
+
+    def run_script(self, stdin):
+        return subprocess.run([str(self.bin / "bash"), str(self.script)], stdin=stdin, cwd=self.root,
                               env={"PATH": str(self.bin), "DEBIAN_FRONTEND": "noninteractive"},  # no lock prompt
                               capture_output=True, text=True, timeout=20)
 
@@ -132,16 +135,23 @@ class IrEmitterSetupTest(unittest.TestCase):
         self.assertIn(f"camera_path_rgb = {self.root}/video0", self.config.read_text())
 
     def test_without_apt_points_to_the_package_and_finishes(self):
-        result = self.run_setup(b"y")
+        result = self.run_setup(b"y\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("Fetching install script", result.stdout)
         self.assertIn("AUR", result.stdout)
         self.assertIn("ir_emitter_path", result.stdout)
         self.assert_cameras_saved()
 
+    def test_without_apt_and_without_a_terminal_finishes(self):
+        result = self.run_script(subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("AUR", result.stdout)
+        self.assertIn("[Paths]", result.stdout)
+        self.assert_cameras_saved()
+
     def test_with_apt_still_offers_the_installer(self):
         self.mock("apt-get", "exit 1")
-        result = self.run_setup(b"n")
+        result = self.run_setup(b"n\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Skipping installation", result.stdout)
         self.assertNotIn("AUR", result.stdout)
