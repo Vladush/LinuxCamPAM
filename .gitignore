@@ -40,6 +40,8 @@ CTestTestfile.cmake
 .vscode/
 .idea/
 .cache/
+.ccache/
+dist/
 *.swp
 *~
 .DS_Store
