@@ -2,6 +2,8 @@
 """Exercise the actual setup script with temporary config and mocked privileged commands."""
 import os
 from pathlib import Path
+import pty
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -80,6 +82,70 @@ class SetupConfigTest(unittest.TestCase):
         self.mock("lsattr", 'echo "-------------- $1"')
         self.assertEqual(self.run_setup().returncode, 0)
         self.assertFalse(self.log.exists())
+
+
+class IrEmitterSetupTest(unittest.TestCase):
+    """Runs the camera setup with an IR camera, no emitter tool, and a user at the terminal."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="linuxcampam-setup-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.config = self.root / "config.ini"
+        self.config.write_text("[Hardware]\ncamera_path_ir = old\ncamera_path_rgb = old\n"
+                               "[Performance]\nmodel_keep_alive_sec = 0\n[General]\nlog_file =\n")
+        for name in ["video0", "video2"]:
+            (self.root / name).touch()
+        script = (REPO / "scripts/setup_config.sh").read_text()
+        for old, new in [('CONFIG_FILE="/etc/linuxcampam/config.ini"', f'CONFIG_FILE="{self.config}"'),
+                         ("in /dev/video*;", f"in {self.root}/video*;"),
+                         ("/usr/share/linuxcampam/install_ir_emitter.sh", f"{self.root}/no-installer")]:
+            self.assertIn(old, script)
+            script = script.replace(old, new)
+        self.script = self.root / "setup.sh"
+        self.script.write_text(script)
+        # Only these commands exist, so the host's apt-get and emitter tool are hidden.
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        for tool in ["awk", "bash", "cat", "cut", "grep", "mktemp", "rm", "sed", "tee"]:
+            (self.bin / tool).symlink_to(shutil.which(tool))
+        self.mock("sudo", 'exec "$@"')
+        self.mock("curl", "exit 22")  # never download anything
+        self.mock("v4l2-ctl", 'case "$2" in *video2) echo GREY ;; *) echo YUYV ;; esac')
+
+    def mock(self, name, body):
+        file = self.bin / name
+        file.write_text("#!/bin/bash\n" + body + "\n")
+        file.chmod(0o755)
+
+    def run_setup(self, answer):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        os.write(master, answer)
+        return subprocess.run([str(self.bin / "bash"), str(self.script)], stdin=slave, cwd=self.root,
+                              env={"PATH": str(self.bin), "DEBIAN_FRONTEND": "noninteractive"},  # no lock prompt
+                              capture_output=True, text=True, timeout=20)
+
+    def assert_cameras_saved(self):
+        self.assertIn(f"camera_path_ir = {self.root}/video2", self.config.read_text())
+        self.assertIn(f"camera_path_rgb = {self.root}/video0", self.config.read_text())
+
+    def test_without_apt_points_to_the_package_and_finishes(self):
+        result = self.run_setup(b"y")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("Fetching install script", result.stdout)
+        self.assertIn("AUR", result.stdout)
+        self.assertIn("ir_emitter_path", result.stdout)
+        self.assert_cameras_saved()
+
+    def test_with_apt_still_offers_the_installer(self):
+        self.mock("apt-get", "exit 1")
+        result = self.run_setup(b"n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Skipping installation", result.stdout)
+        self.assertNotIn("AUR", result.stdout)
+        self.assert_cameras_saved()
 
 
 if __name__ == "__main__":
