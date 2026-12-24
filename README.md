@@ -263,7 +263,7 @@ sudo systemctl restart linuxcampam
 
 *(Note: To lock the configuration non-interactively in automated deployments, append the `--lock` flag).*
 
-> **IR Camera Note:** If your IR camera implies it's working but doesn't light up, you likely need to configure the emitter. This project relies on the excellent **[linux-enable-ir-emitter](https://github.com/EmixamPP/linux-enable-ir-emitter)** tool for this. Run `scripts/install_ir_emitter.sh` to install it (it will use a patched version from <https://github.com/Vladush/linux-enable-ir-emitter> by default).
+> **IR Camera Note:** If your IR camera implies it's working but doesn't light up, you likely need to configure the emitter. This project relies on the excellent **[linux-enable-ir-emitter](https://github.com/EmixamPP/linux-enable-ir-emitter)** tool for this. Run `scripts/install_ir_emitter.sh` to install it (it will use a patched version from <https://github.com/Vladush/linux-enable-ir-emitter> by default). That script needs `apt-get`. On Arch Linux, install `linux-enable-ir-emitter` from the AUR and set `ir_emitter_path` under `[Paths]` in `/etc/linuxcampam/config.ini` to `/usr/bin/linux-enable-ir-emitter`.
 
 For advanced policies (e.g., Mandatory IR + Optional RGB), see the [Configuration Guide](docs/CONFIGURATION.md).
 
