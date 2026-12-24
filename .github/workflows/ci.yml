@@ -49,9 +49,34 @@ jobs:
           path: models/*.onnx
           retention-days: 1
 
+  download-opencv-source:
+    name: Download OpenCV Source
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Cache OpenCV source archive
+        id: cache-opencv-source
+        uses: actions/cache@v5
+        with:
+          path: opencv-source/opencv-4.12.0.zip
+          key: opencv-source-4.12.0-fa3faf7581f1fa943c9e670cf57dd6ba1c5b4178f363a188a2c8bff1eb28b7e4
+
+      - name: Download and verify OpenCV source
+        run: |
+          chmod +x scripts/build_opencv.sh
+          OPENCV_DOWNLOAD_ARCHIVE="$PWD/opencv-source/opencv-4.12.0.zip" ./scripts/build_opencv.sh
+
+      - name: Upload OpenCV source artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: opencv-source
+          path: opencv-source/opencv-4.12.0.zip
+          retention-days: 1
+
   build-gcc:
     name: Build (GCC)
-    needs: download-models
+    needs: [download-models, download-opencv-source]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -71,11 +96,20 @@ jobs:
           path: opencv_static
           key: ${{ runner.os }}-${{ runner.arch }}-opencv-4.12.0-static-${{ hashFiles('scripts/build_opencv.sh') }}
 
+      - name: Retrieve OpenCV source
+        if: steps.cache-opencv.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: opencv-source
+          path: ${{ runner.temp }}/opencv-source
+
       - name: Build OpenCV Static
         if: steps.cache-opencv.outputs.cache-hit != 'true'
         run: |
+          echo "fa3faf7581f1fa943c9e670cf57dd6ba1c5b4178f363a188a2c8bff1eb28b7e4  ${{ runner.temp }}/opencv-source/opencv-4.12.0.zip" | sha256sum -c --status
+          unzip -q "${{ runner.temp }}/opencv-source/opencv-4.12.0.zip" -d "${{ runner.temp }}/opencv-source"
           chmod +x scripts/build_opencv.sh
-          ./scripts/build_opencv.sh
+          OPENCV_SOURCE_DIR="${{ runner.temp }}/opencv-source/opencv-4.12.0" ./scripts/build_opencv.sh
 
       - name: Retrieve models
         uses: actions/download-artifact@v8
@@ -117,7 +151,7 @@ jobs:
 
   build-clang:
     name: Build (Clang)
-    needs: download-models
+    needs: [download-models, download-opencv-source]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -137,14 +171,23 @@ jobs:
           path: opencv_static
           key: ${{ runner.os }}-${{ runner.arch }}-opencv-4.12.0-static-clang-${{ hashFiles('scripts/build_opencv.sh') }}
 
+      - name: Retrieve OpenCV source
+        if: steps.cache-opencv.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: opencv-source
+          path: ${{ runner.temp }}/opencv-source
+
       - name: Build OpenCV Static
         if: steps.cache-opencv.outputs.cache-hit != 'true'
         env:
           CC: clang
           CXX: clang++
         run: |
+          echo "fa3faf7581f1fa943c9e670cf57dd6ba1c5b4178f363a188a2c8bff1eb28b7e4  ${{ runner.temp }}/opencv-source/opencv-4.12.0.zip" | sha256sum -c --status
+          unzip -q "${{ runner.temp }}/opencv-source/opencv-4.12.0.zip" -d "${{ runner.temp }}/opencv-source"
           chmod +x scripts/build_opencv.sh
-          ./scripts/build_opencv.sh
+          OPENCV_SOURCE_DIR="${{ runner.temp }}/opencv-source/opencv-4.12.0" ./scripts/build_opencv.sh
 
       - name: Retrieve models
         uses: actions/download-artifact@v8
@@ -174,7 +217,7 @@ jobs:
 
   build-aarch64:
     name: Build (aarch64)
-    needs: download-models
+    needs: [download-models, download-opencv-source]
     runs-on: ubuntu-24.04-arm # Native ARM runner - faster than QEMU
     steps:
       - uses: actions/checkout@v6
@@ -194,11 +237,20 @@ jobs:
           path: opencv_static
           key: ${{ runner.os }}-${{ runner.arch }}-opencv-4.12.0-static-${{ hashFiles('scripts/build_opencv.sh') }}
 
+      - name: Retrieve OpenCV source
+        if: steps.cache-opencv.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: opencv-source
+          path: ${{ runner.temp }}/opencv-source
+
       - name: Build OpenCV Static
         if: steps.cache-opencv.outputs.cache-hit != 'true'
         run: |
+          echo "fa3faf7581f1fa943c9e670cf57dd6ba1c5b4178f363a188a2c8bff1eb28b7e4  ${{ runner.temp }}/opencv-source/opencv-4.12.0.zip" | sha256sum -c --status
+          unzip -q "${{ runner.temp }}/opencv-source/opencv-4.12.0.zip" -d "${{ runner.temp }}/opencv-source"
           chmod +x scripts/build_opencv.sh
-          ./scripts/build_opencv.sh
+          OPENCV_SOURCE_DIR="${{ runner.temp }}/opencv-source/opencv-4.12.0" ./scripts/build_opencv.sh
 
       - name: Retrieve models
         uses: actions/download-artifact@v8
@@ -234,7 +286,7 @@ jobs:
 
   build-i386:
     name: Build (i386)
-    needs: download-models
+    needs: [download-models, download-opencv-source]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -281,6 +333,13 @@ jobs:
           path: opencv_static_cached
           key: ${{ runner.os }}-i386-opencv-4.12.0-static-${{ hashFiles('scripts/build_opencv.sh') }}
 
+      - name: Retrieve OpenCV source
+        if: steps.cache-opencv.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: opencv-source
+          path: opencv_source_cached
+
       - name: Build i386
         uses: docker/build-push-action@v7
         with:
@@ -314,7 +373,7 @@ jobs:
 
   build-riscv64:
     name: Build (riscv64)
-    needs: download-models
+    needs: [download-models, download-opencv-source]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
@@ -361,6 +420,13 @@ jobs:
           path: opencv_static_cached
           key: ${{ runner.os }}-riscv64-opencv-4.12.0-static-${{ hashFiles('scripts/build_opencv.sh') }}
 
+      - name: Retrieve OpenCV source
+        if: steps.cache-opencv.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: opencv-source
+          path: opencv_source_cached
+
       - name: Build riscv64
         uses: docker/build-push-action@v7
         with:
@@ -394,6 +460,7 @@ jobs:
 
   build-arch-linux:
     name: Build Arch Linux (makepkg)
+    needs: download-opencv-source
     runs-on: ubuntu-latest
     container:
       image: archlinux:base-devel
@@ -407,6 +474,12 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+
+      - name: Retrieve OpenCV source
+        uses: actions/download-artifact@v8
+        with:
+          name: opencv-source
+          path: arch
 
       - name: Prepare build environment
         run: |

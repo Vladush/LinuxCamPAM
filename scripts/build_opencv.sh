@@ -2,10 +2,109 @@
 set -e
 
 OPENCV_VER="${OPENCV_VER:-4.12.0}"
+OPENCV_DEFAULT_SHA256="fa3faf7581f1fa943c9e670cf57dd6ba1c5b4178f363a188a2c8bff1eb28b7e4"
 # Install to a local directory for static linking
 # This ensures we don't pollute /usr/local and makes packaging predictable
 INSTALL_DIR="${INSTALL_DIR:-$(pwd)/opencv_static}"
 CORES="${MAKE_JOBS:-$(nproc)}"
+
+verify_opencv_sha256() {
+    local archive="$1"
+    local expected="${OPENCV_SHA256:-}"
+    if [[ -z "$expected" ]]; then
+        if [[ "$OPENCV_VER" == "4.12.0" ]]; then
+            expected="$OPENCV_DEFAULT_SHA256"
+        else
+            echo "ERROR: set OPENCV_SHA256 for OpenCV $OPENCV_VER" >&2
+            return 1
+        fi
+    fi
+    printf '%s  %s\n' "$expected" "$archive" | sha256sum -c --status
+}
+
+download_opencv_archive() {
+    local url="$1"
+    local dest="$2"
+    local max_attempts="${OPENCV_DOWNLOAD_RETRIES:-5}"
+    local delay="${OPENCV_DOWNLOAD_BACKOFF_SEC:-5}"
+    local max_backoff="${OPENCV_DOWNLOAD_MAX_BACKOFF_SEC:-120}"
+    local tmp_file="${dest}.part"
+    if ! [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: OPENCV_DOWNLOAD_RETRIES must be a positive integer" >&2
+        return 1
+    fi
+    local err_log
+    err_log="$(mktemp)"
+
+    for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+        local status=0
+        set +e
+        wget --https-only --timeout=30 --tries=1 --server-response --progress=dot:giga \
+            -O "$tmp_file" "$url" 2>"$err_log"
+        status=$?
+        set -e
+        cat "$err_log" >&2
+
+        if [[ "$status" -eq 0 ]]; then
+            mv -f "$tmp_file" "$dest"
+            rm -f "$err_log"
+            return 0
+        fi
+
+        if [[ "$status" -ne 4 ]] && ! grep -Eq 'ERROR (429|5[0-9]{2}):|HTTP/[0-9.]+ (429|5[0-9]{2})([^0-9]|$)' "$err_log"; then
+            rm -f "$tmp_file" "$err_log"
+            return "$status"
+        fi
+
+        if [[ "$attempt" -eq "$max_attempts" ]]; then
+            rm -f "$tmp_file" "$err_log"
+            return "$status"
+        fi
+
+        local retry_after
+        retry_after="$(awk '{line = tolower($0); sub(/\r$/, "", line)}
+            line ~ /^[[:space:]]*retry-after:[[:space:]]*[0-9]+[[:space:]]*$/ {
+                sub(/^[^:]*:/, "", line); gsub(/[^0-9]/, "", line); val = line
+            } END {print val}' "$err_log")"
+        local sleep_sec="$delay"
+        if [[ -n "$retry_after" ]] && (( 10#$retry_after > 0 && 10#$retry_after > sleep_sec )); then
+            sleep_sec=$((10#$retry_after))
+        fi
+        if [[ "$sleep_sec" -gt "$max_backoff" ]]; then
+            sleep_sec="$max_backoff"
+        fi
+
+        echo "Download failed (attempt $attempt/$max_attempts, exit $status); retrying in ${sleep_sec}s..." >&2
+        rm -f "$tmp_file"
+        sleep "$sleep_sec"
+        delay=$((delay * 2))
+        if [[ "$delay" -gt "$max_backoff" ]]; then
+            delay="$max_backoff"
+        fi
+    done
+}
+
+ensure_opencv_archive() {
+    local dest="$1"
+    mkdir -p "$(dirname "$dest")"
+    if [ -f "$dest" ] && verify_opencv_sha256 "$dest"; then
+        echo "OpenCV $OPENCV_VER archive verified: $dest"
+        return 0
+    fi
+    rm -f "$dest"
+    download_opencv_archive "https://github.com/opencv/opencv/archive/refs/tags/$OPENCV_VER.zip" "$dest"
+    if ! verify_opencv_sha256 "$dest"; then
+        echo "ERROR: SHA-256 verification failed for OpenCV $OPENCV_VER archive: $dest" >&2
+        rm -f "$dest"
+        return 1
+    fi
+    echo "OpenCV $OPENCV_VER archive verified: $dest"
+}
+
+if [[ -n "${OPENCV_DOWNLOAD_ARCHIVE:-}" ]]; then
+    ensure_opencv_archive "$OPENCV_DOWNLOAD_ARCHIVE"
+    exit 0
+fi
 # Packagers can supply an already verified, extracted OpenCV source tree.
 if [[ -n "${OPENCV_SOURCE_DIR:-}" ]]; then
     OPENCV_SOURCE_DIR="$(cd "$OPENCV_SOURCE_DIR" && pwd)"
@@ -61,7 +160,7 @@ else
     SOURCE_DIR="$(pwd)/opencv-$OPENCV_VER"
     if [ ! -d "$SOURCE_DIR" ]; then
         echo "Downloading OpenCV..."
-        wget -O opencv.zip "https://github.com/opencv/opencv/archive/$OPENCV_VER.zip"
+        ensure_opencv_archive "$(pwd)/opencv.zip"
         unzip -q opencv.zip
     fi
 fi

@@ -175,6 +175,7 @@ endif()
 enable_testing()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME SetupConfig COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_setup_config.py)
+add_test(NAME BuildOpenCV COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_build_opencv.py)
 
 include(FetchContent)
 # Handle DOWNLOAD_EXTRACT_TIMESTAMP for CMake 3.24+
