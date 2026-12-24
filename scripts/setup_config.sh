@@ -142,8 +142,14 @@ if [ -n "$IR_CAM" ]; then
         echo "        This tool is often required to turn on the IR LEDs."
         echo "====================================================================="
         
+        if ! command -v apt-get &> /dev/null; then
+            echo "[Setup] The bundled installer needs apt-get, so it cannot run on this system."
+            echo "        Install linux-enable-ir-emitter yourself (on Arch Linux, from the AUR)."
+            echo "        Then set ir_emitter_path under [Paths] in $CONFIG_FILE to its location,"
+            echo "        for example /usr/bin/linux-enable-ir-emitter, and run:"
+            echo "          sudo linux-enable-ir-emitter configure"
         # Check if we are running interactively (e.g. manual run by user vs apt postinst)
-        if [ -t 0 ]; then
+        elif [ -t 0 ]; then
             read -p "[Setup] Would you like to download and install it now? [y/N] " -n 1 -r
             echo
             if [[ $REPLY =~ ^[Yy]$ ]]; then

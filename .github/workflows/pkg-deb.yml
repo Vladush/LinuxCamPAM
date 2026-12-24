@@ -1,0 +1,133 @@
+name: Package Debian/Ubuntu
+
+on:
+  workflow_call:
+    inputs:
+      distro:
+        required: true
+        type: string
+      build_image:
+        required: true
+        type: string
+      arch:
+        required: true
+        type: string
+      platform:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+      use_qemu:
+        required: false
+        type: boolean
+        default: false
+      test_images:
+        required: true
+        type: string
+      make_jobs:
+        required: false
+        type: string
+        default: ""
+      validate_cpack:
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ inputs.distro }}/${{ inputs.arch }})
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up QEMU
+        if: inputs.use_qemu
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: ${{ inputs.platform }}
+          cache-image: false
+        continue-on-error: true
+
+      - name: Set up QEMU (Retry)
+        if: inputs.use_qemu && failure()
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: ${{ inputs.platform }}
+          cache-image: false
+
+      - name: Retrieve models
+        uses: actions/download-artifact@v8
+        with:
+          name: ai-models
+          path: models
+
+      - name: Cache OpenCV Static
+        id: cache-opencv
+        uses: actions/cache@v5
+        with:
+          path: opencv_static
+          key: deb-${{ inputs.distro }}-${{ inputs.arch }}-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
+
+      - name: Retrieve OpenCV source
+        if: steps.cache-opencv.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: opencv-source
+          path: ${{ runner.temp }}/opencv-source
+
+      - name: Extract OpenCV source
+        if: steps.cache-opencv.outputs.cache-hit != 'true'
+        run: |
+          echo "fa3faf7581f1fa943c9e670cf57dd6ba1c5b4178f363a188a2c8bff1eb28b7e4  ${{ runner.temp }}/opencv-source/opencv-4.12.0.zip" | sha256sum -c --status
+          unzip -oq "${{ runner.temp }}/opencv-source/opencv-4.12.0.zip" -d "${{ runner.temp }}/opencv-source"
+
+      - name: Build, test, and package (${{ inputs.distro }}/${{ inputs.arch }})
+        env:
+          DISTRO: ${{ inputs.distro }}
+          MAKE_JOBS: ${{ inputs.make_jobs }}
+          VALIDATE_CPACK: ${{ inputs.validate_cpack && '1' || '0' }}
+          BUILD_IMAGE: ${{ inputs.build_image }}
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          docker_args=(
+            run --rm
+            --platform "$PLATFORM"
+            -v "$GITHUB_WORKSPACE:/src"
+            -e "DISTRO=$DISTRO"
+            -e "MAKE_JOBS=$MAKE_JOBS"
+            -e "VALIDATE_CPACK=$VALIDATE_CPACK"
+          )
+          if [ -d "${{ runner.temp }}/opencv-source/opencv-4.12.0" ]; then
+            docker_args+=(-v "${{ runner.temp }}/opencv-source:/opencv-source:ro")
+          fi
+          docker "${docker_args[@]}" "$BUILD_IMAGE" bash /src/scripts/ci_build_deb.sh
+
+      - name: Lifecycle test across target releases
+        env:
+          TEST_IMAGES: ${{ inputs.test_images }}
+          PLATFORM: ${{ inputs.platform }}
+          BUILD_IMAGE: ${{ inputs.build_image }}
+          VALIDATE_CPACK: ${{ inputs.validate_cpack && '1' || '0' }}
+        run: |
+          for img in $TEST_IMAGES; do
+            echo "=== Testing on $img ($PLATFORM) ==="
+            DEBIAN_TEST_IMAGE="$img" DEBIAN_TEST_PLATFORM="$PLATFORM" \
+              ./tests/test_debian_lifecycle.sh --lifecycle dist/linuxcampam_*.deb
+          done
+          if [ "$VALIDATE_CPACK" = "1" ]; then
+            echo "=== Testing CPack package on $BUILD_IMAGE ($PLATFORM) ==="
+            DEBIAN_TEST_IMAGE="$BUILD_IMAGE" DEBIAN_TEST_PLATFORM="$PLATFORM" \
+              ./tests/test_debian_lifecycle.sh --lifecycle dist/cpack/linuxcampam-*.deb
+          fi
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: linuxcampam-pkg-${{ inputs.distro }}-${{ inputs.arch }}
+          path: dist/linuxcampam_*.deb
+          if-no-files-found: error
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 90 || 7 }}

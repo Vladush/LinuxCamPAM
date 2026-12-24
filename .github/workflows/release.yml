@@ -47,11 +47,11 @@ jobs:
 
       - name: Download artifacts
         if: steps.verify.outputs.publish == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          pattern: linuxcampam-*
+          pattern: linuxcampam-pkg-*
           path: release-assets
           merge-multiple: true
 
@@ -59,17 +59,14 @@ jobs:
         if: steps.verify.outputs.publish == 'true'
         run: |
           cd release-assets
-          sha256sum * > SHA256SUMS
+          sha256sum -- * > SHA256SUMS
 
       - name: Create Release
         if: steps.verify.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.workflow_run.head_branch }}
-          files: |
-            release-assets/linuxcampam_*.deb
-            release-assets/linuxcampam-*.pkg.tar.zst
-            release-assets/SHA256SUMS
+          files: release-assets/*
           draft: false
           generate_release_notes: true
           fail_on_unmatched_files: true

@@ -1,0 +1,96 @@
+name: Warm CI Caches
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+    # Touch master caches before GitHub's 7-day unused-cache eviction window.
+    - cron: "17 3 */5 * *"
+  workflow_dispatch:
+
+jobs:
+  warm-caches:
+    name: Warm OpenCV & ccache Entries
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Warm OpenCV source archive
+        id: opencv-source
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/warm/opencv-source
+          key: opencv-source-4.12.0-fa3faf7581f1fa943c9e670cf57dd6ba1c5b4178f363a188a2c8bff1eb28b7e4
+
+      - name: Warm Ubuntu amd64 OpenCV
+        id: ubuntu-amd64
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/warm/ubuntu-amd64
+          key: deb-ubuntu-amd64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
+
+      - name: Warm Ubuntu arm64 OpenCV
+        id: ubuntu-arm64
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/warm/ubuntu-arm64
+          key: deb-ubuntu-arm64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
+
+      - name: Warm Debian amd64 OpenCV
+        id: debian-amd64
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/warm/debian-amd64
+          key: deb-debian-amd64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
+
+      - name: Warm Debian arm64 OpenCV
+        id: debian-arm64
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/warm/debian-arm64
+          key: deb-debian-arm64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
+
+      - name: Warm Debian i386 OpenCV
+        id: debian-i386
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/warm/debian-i386
+          key: deb-debian-i386-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
+
+      - name: Warm Debian riscv64 OpenCV
+        id: debian-riscv64
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/warm/debian-riscv64
+          key: deb-debian-riscv64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
+
+      - name: Warm Clang amd64 OpenCV
+        id: clang-amd64
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/warm/clang-amd64
+          key: clang-amd64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
+
+      - name: Warm Arch x86_64 ccache
+        id: arch-ccache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/warm/arch-ccache
+          key: arch-x86_64-ccache-${{ hashFiles('scripts/build_opencv.sh', 'arch/PKGBUILD') }}-
+          restore-keys: |
+            arch-x86_64-ccache-${{ hashFiles('scripts/build_opencv.sh', 'arch/PKGBUILD') }}-
+            arch-x86_64-ccache-
+
+      - name: Report cache status and clean up
+        run: |
+          rm -rf "${{ runner.temp }}/warm"
+          echo "opencv-source:  ${{ steps.opencv-source.outputs.cache-matched-key || 'MISS' }}"
+          echo "ubuntu-amd64:   ${{ steps.ubuntu-amd64.outputs.cache-matched-key || 'MISS' }}"
+          echo "ubuntu-arm64:   ${{ steps.ubuntu-arm64.outputs.cache-matched-key || 'MISS' }}"
+          echo "debian-amd64:   ${{ steps.debian-amd64.outputs.cache-matched-key || 'MISS' }}"
+          echo "debian-arm64:   ${{ steps.debian-arm64.outputs.cache-matched-key || 'MISS' }}"
+          echo "debian-i386:    ${{ steps.debian-i386.outputs.cache-matched-key || 'MISS' }}"
+          echo "debian-riscv64: ${{ steps.debian-riscv64.outputs.cache-matched-key || 'MISS' }}"
+          echo "clang-amd64:    ${{ steps.clang-amd64.outputs.cache-matched-key || 'MISS' }}"
+          echo "arch-ccache:    ${{ steps.arch-ccache.outputs.cache-matched-key || 'MISS' }}"

@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Setup without `apt-get`**: `linuxcampam-setup-config` no longer starts the Debian-only IR emitter installer on other distributions, where it failed and ended the setup early. It explains how to install the tool instead and finishes, and the README covers Arch Linux (#85).
 - On upgrade, systems with the stock Kubuntu KDE PAM stack and no explicit `confirmation_exempt_services` switch to `single_enter`. Set `kde_lockscreen = legacy` to keep the previous behavior.
 - **Breaking (`enroll_average_frames`)**: Frame averaging counts are strictly validated between 1 and 15 frames; per-camera `enroll_average_frames = 0` (previously inheriting the global value) is now rejected. Omit the per-camera key to inherit `[Capture].enroll_average_frames`.
 - Ambient IR Subtraction: Feature is deferred in this release; requests to enable it are rejected fail-closed with an actionable error.
