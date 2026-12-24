@@ -2,7 +2,6 @@ name: CI
 
 permissions:
   contents: read
-  packages: write
 
 on:
   push:
@@ -72,82 +71,8 @@ jobs:
         with:
           name: opencv-source
           path: opencv-source/opencv-4.12.0.zip
+          compression-level: 0
           retention-days: 1
-
-  build-gcc:
-    name: Build (GCC)
-    needs: [download-models, download-opencv-source]
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v6
-
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential cmake libopencv-dev libpam0g-dev \
-            libjsoncpp-dev nlohmann-json3-dev v4l-utils \
-            libgtest-dev devscripts debhelper dh-cmake pandoc libudev-dev libhidapi-dev libgmock-dev pkg-config
-
-      - name: Cache OpenCV Static
-        id: cache-opencv
-        uses: actions/cache@v5
-        with:
-          path: opencv_static
-          key: ${{ runner.os }}-${{ runner.arch }}-opencv-4.12.0-static-${{ hashFiles('scripts/build_opencv.sh') }}
-
-      - name: Retrieve OpenCV source
-        if: steps.cache-opencv.outputs.cache-hit != 'true'
-        uses: actions/download-artifact@v8
-        with:
-          name: opencv-source
-          path: ${{ runner.temp }}/opencv-source
-
-      - name: Build OpenCV Static
-        if: steps.cache-opencv.outputs.cache-hit != 'true'
-        run: |
-          echo "fa3faf7581f1fa943c9e670cf57dd6ba1c5b4178f363a188a2c8bff1eb28b7e4  ${{ runner.temp }}/opencv-source/opencv-4.12.0.zip" | sha256sum -c --status
-          unzip -q "${{ runner.temp }}/opencv-source/opencv-4.12.0.zip" -d "${{ runner.temp }}/opencv-source"
-          chmod +x scripts/build_opencv.sh
-          OPENCV_SOURCE_DIR="${{ runner.temp }}/opencv-source/opencv-4.12.0" ./scripts/build_opencv.sh
-
-      - name: Retrieve models
-        uses: actions/download-artifact@v8
-        with:
-          name: ai-models
-          path: models
-
-      - name: Install models to system
-        run: |
-          sudo mkdir -p /usr/share/linuxcampam/models
-          sudo cp models/*.onnx /usr/share/linuxcampam/models/
-
-      - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
-
-      - name: Build
-        run: cmake --build build -j$(nproc)
-
-      - name: Test
-        run: ctest --test-dir build --output-on-failure
-
-      - name: Validate CPack Debian metadata
-        run: ./tests/test_debian_lifecycle.sh --metadata build
-
-      - name: Build package
-        run: |
-          dpkg-buildpackage -b -uc -us
-          mv ../linuxcampam_*.deb .
-
-      - name: Test CPack and debhelper package lifecycles
-        run: ./tests/test_debian_lifecycle.sh --lifecycle build/linuxcampam-*.deb linuxcampam_*.deb
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: linuxcampam-amd64-deb
-          path: linuxcampam_*.deb
-          retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 90 || 7 }}
 
   build-clang:
     name: Build (Clang)
@@ -160,16 +85,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential cmake libopencv-dev libpam0g-dev \
-            libjsoncpp-dev nlohmann-json3-dev v4l-utils \
-            libgtest-dev devscripts debhelper dh-cmake pandoc libudev-dev libhidapi-dev libgmock-dev pkg-config
+            build-essential cmake libpam0g-dev \
+            nlohmann-json3-dev v4l-utils nasm \
+            libgtest-dev pandoc libudev-dev libhidapi-dev libgmock-dev pkg-config
 
       - name: Cache OpenCV Static
         id: cache-opencv
         uses: actions/cache@v5
         with:
           path: opencv_static
-          key: ${{ runner.os }}-${{ runner.arch }}-opencv-4.12.0-static-clang-${{ hashFiles('scripts/build_opencv.sh') }}
+          key: clang-amd64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Retrieve OpenCV source
         if: steps.cache-opencv.outputs.cache-hit != 'true'
@@ -183,9 +108,10 @@ jobs:
         env:
           CC: clang
           CXX: clang++
+          OPENCV_PORTABLE: "1"
         run: |
           echo "fa3faf7581f1fa943c9e670cf57dd6ba1c5b4178f363a188a2c8bff1eb28b7e4  ${{ runner.temp }}/opencv-source/opencv-4.12.0.zip" | sha256sum -c --status
-          unzip -q "${{ runner.temp }}/opencv-source/opencv-4.12.0.zip" -d "${{ runner.temp }}/opencv-source"
+          unzip -oq "${{ runner.temp }}/opencv-source/opencv-4.12.0.zip" -d "${{ runner.temp }}/opencv-source"
           chmod +x scripts/build_opencv.sh
           OPENCV_SOURCE_DIR="${{ runner.temp }}/opencv-source/opencv-4.12.0" ./scripts/build_opencv.sh
 
@@ -210,257 +136,140 @@ jobs:
         env:
           CC: clang
           CXX: clang++
-        run: cmake --build build -j$(nproc)
+        run: cmake --build build -j"$(nproc)"
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
+
+  package-deb:
+    name: Package (${{ matrix.distro }}/${{ matrix.arch }})
+    needs: [download-models, download-opencv-source]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: ubuntu
+            build_image: ubuntu:22.04
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+            use_qemu: false
+            test_images: "ubuntu:22.04 ubuntu:24.04 ubuntu:26.04"
+            make_jobs: ""
+            validate_cpack: true
+          - distro: ubuntu
+            build_image: ubuntu:22.04
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            use_qemu: false
+            test_images: "ubuntu:22.04 ubuntu:24.04 ubuntu:26.04"
+            make_jobs: ""
+            validate_cpack: false
+          - distro: debian
+            build_image: debian:bookworm
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+            use_qemu: false
+            test_images: "debian:bookworm debian:trixie"
+            make_jobs: ""
+            validate_cpack: true
+          - distro: debian
+            build_image: debian:bookworm
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            use_qemu: false
+            test_images: "debian:bookworm debian:trixie"
+            make_jobs: ""
+            validate_cpack: false
+          - distro: debian
+            build_image: debian:bookworm
+            arch: i386
+            platform: linux/386
+            runner: ubuntu-24.04
+            use_qemu: true
+            test_images: "debian:bookworm debian:trixie"
+            make_jobs: "2"
+            validate_cpack: false
+          - distro: debian
+            build_image: debian:trixie
+            arch: riscv64
+            platform: linux/riscv64
+            runner: ubuntu-24.04
+            use_qemu: true
+            test_images: "debian:trixie"
+            make_jobs: "2"
+            validate_cpack: false
+    uses: ./.github/workflows/pkg-deb.yml
+    with:
+      distro: ${{ matrix.distro }}
+      build_image: ${{ matrix.build_image }}
+      arch: ${{ matrix.arch }}
+      platform: ${{ matrix.platform }}
+      runner: ${{ matrix.runner }}
+      use_qemu: ${{ matrix.use_qemu }}
+      test_images: ${{ matrix.test_images }}
+      make_jobs: ${{ matrix.make_jobs }}
+      validate_cpack: ${{ matrix.validate_cpack }}
+
+  # Compatibility gate jobs for existing branch-protection required checks.
+  build-gcc:
+    name: Build (GCC)
+    needs: package-deb
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify package-deb succeeded
+        run: |
+          if [ "${{ needs.package-deb.result }}" != "success" ]; then
+            echo "::error::package-deb finished with status: ${{ needs.package-deb.result }}"
+            exit 1
+          fi
 
   build-aarch64:
     name: Build (aarch64)
-    needs: [download-models, download-opencv-source]
-    runs-on: ubuntu-24.04-arm # Native ARM runner - faster than QEMU
+    needs: package-deb
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
-
-      - name: Install dependencies
+      - name: Verify package-deb succeeded
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential cmake libopencv-dev libpam0g-dev \
-            libjsoncpp-dev nlohmann-json3-dev v4l-utils \
-            libgtest-dev devscripts debhelper dh-cmake pandoc libudev-dev libhidapi-dev libgmock-dev pkg-config
-
-      - name: Cache OpenCV Static
-        id: cache-opencv
-        uses: actions/cache@v5
-        with:
-          path: opencv_static
-          key: ${{ runner.os }}-${{ runner.arch }}-opencv-4.12.0-static-${{ hashFiles('scripts/build_opencv.sh') }}
-
-      - name: Retrieve OpenCV source
-        if: steps.cache-opencv.outputs.cache-hit != 'true'
-        uses: actions/download-artifact@v8
-        with:
-          name: opencv-source
-          path: ${{ runner.temp }}/opencv-source
-
-      - name: Build OpenCV Static
-        if: steps.cache-opencv.outputs.cache-hit != 'true'
-        run: |
-          echo "fa3faf7581f1fa943c9e670cf57dd6ba1c5b4178f363a188a2c8bff1eb28b7e4  ${{ runner.temp }}/opencv-source/opencv-4.12.0.zip" | sha256sum -c --status
-          unzip -q "${{ runner.temp }}/opencv-source/opencv-4.12.0.zip" -d "${{ runner.temp }}/opencv-source"
-          chmod +x scripts/build_opencv.sh
-          OPENCV_SOURCE_DIR="${{ runner.temp }}/opencv-source/opencv-4.12.0" ./scripts/build_opencv.sh
-
-      - name: Retrieve models
-        uses: actions/download-artifact@v8
-        with:
-          name: ai-models
-          path: models
-
-      - name: Install models to system
-        run: |
-          sudo mkdir -p /usr/share/linuxcampam/models
-          sudo cp models/*.onnx /usr/share/linuxcampam/models/
-
-      - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
-
-      - name: Build
-        run: cmake --build build -j$(nproc)
-
-      - name: Test
-        run: ctest --test-dir build --output-on-failure
-
-      - name: Build package
-        run: |
-          dpkg-buildpackage -b -uc -us
-          mv ../linuxcampam_*.deb .
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: linuxcampam-aarch64-deb
-          path: linuxcampam_*.deb
-          retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 90 || 7 }}
+          if [ "${{ needs.package-deb.result }}" != "success" ]; then
+            echo "::error::package-deb finished with status: ${{ needs.package-deb.result }}"
+            exit 1
+          fi
 
   build-i386:
     name: Build (i386)
-    needs: [download-models, download-opencv-source]
+    needs: package-deb
+    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-        with:
-          platforms: linux/386
-          cache-image: false
-        continue-on-error: true
-
-      - name: Set up QEMU (Retry)
-        if: failure()
-        uses: docker/setup-qemu-action@v4
-        with:
-          platforms: linux/386
-          cache-image: false
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-        continue-on-error: true
-
-      - name: Set up Docker Buildx (Retry)
-        if: failure()
-        uses: docker/setup-buildx-action@v4
-
-      - name: Login to GHCR
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Retrieve models
-        uses: actions/download-artifact@v8
-        with:
-          name: ai-models
-          path: models
-
-      - name: Cache OpenCV Static
-        id: cache-opencv
-        uses: actions/cache@v5
-        with:
-          path: opencv_static_cached
-          key: ${{ runner.os }}-i386-opencv-4.12.0-static-${{ hashFiles('scripts/build_opencv.sh') }}
-
-      - name: Retrieve OpenCV source
-        if: steps.cache-opencv.outputs.cache-hit != 'true'
-        uses: actions/download-artifact@v8
-        with:
-          name: opencv-source
-          path: opencv_source_cached
-
-      - name: Build i386
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: docker/Dockerfile.i386
-          platforms: linux/386
-          load: true
-          tags: linuxcampam:i386
-          cache-from: type=registry,ref=ghcr.io/vladush/linuxcampam-cache:i386
-          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=registry,ref=ghcr.io/vladush/linuxcampam-cache:i386,mode=max' || '' }}
-
-      - name: Extract artifacts
+      - name: Verify package-deb succeeded
         run: |
-          docker create --name temp_container linuxcampam:i386
-          docker cp temp_container:/artifacts/. .
-          rm -rf ./opencv_static_cached
-          mv ./opencv_static ./opencv_static_cached || true
-          docker rm temp_container
-          echo "Extracted files:"
-          ls -la linuxcampam_*.deb || { echo "ERROR: No .deb files found!"; exit 1; }
-
-      - name: Verify
-        run: docker run --rm --platform linux/386 --entrypoint /usr/bin/linuxcampam linuxcampam:i386 help
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: linuxcampam-i386-deb
-          path: linuxcampam_*.deb
-          retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 90 || 7 }}
+          if [ "${{ needs.package-deb.result }}" != "success" ]; then
+            echo "::error::package-deb finished with status: ${{ needs.package-deb.result }}"
+            exit 1
+          fi
 
   build-riscv64:
     name: Build (riscv64)
-    needs: [download-models, download-opencv-source]
+    needs: package-deb
+    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-        with:
-          platforms: linux/riscv64
-          cache-image: false
-        continue-on-error: true
-
-      - name: Set up QEMU (Retry)
-        if: failure()
-        uses: docker/setup-qemu-action@v4
-        with:
-          platforms: linux/riscv64
-          cache-image: false
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-        continue-on-error: true
-
-      - name: Set up Docker Buildx (Retry)
-        if: failure()
-        uses: docker/setup-buildx-action@v4
-
-      - name: Login to GHCR
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Retrieve models
-        uses: actions/download-artifact@v8
-        with:
-          name: ai-models
-          path: models
-
-      - name: Cache OpenCV Static
-        id: cache-opencv
-        uses: actions/cache@v5
-        with:
-          path: opencv_static_cached
-          key: ${{ runner.os }}-riscv64-opencv-4.12.0-static-${{ hashFiles('scripts/build_opencv.sh') }}
-
-      - name: Retrieve OpenCV source
-        if: steps.cache-opencv.outputs.cache-hit != 'true'
-        uses: actions/download-artifact@v8
-        with:
-          name: opencv-source
-          path: opencv_source_cached
-
-      - name: Build riscv64
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: docker/Dockerfile.riscv64
-          platforms: linux/riscv64
-          load: true
-          tags: linuxcampam:riscv64
-          cache-from: type=registry,ref=ghcr.io/vladush/linuxcampam-cache:riscv64
-          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=registry,ref=ghcr.io/vladush/linuxcampam-cache:riscv64,mode=max' || '' }}
-
-      - name: Extract artifacts
+      - name: Verify package-deb succeeded
         run: |
-          docker create --name temp_container linuxcampam:riscv64
-          docker cp temp_container:/artifacts/. .
-          rm -rf ./opencv_static_cached
-          mv ./opencv_static ./opencv_static_cached || true
-          docker rm temp_container
-          echo "Extracted files:"
-          ls -la linuxcampam_*.deb || { echo "ERROR: No .deb files found!"; exit 1; }
-
-      - name: Verify
-        run: docker run --rm --platform linux/riscv64 --entrypoint /usr/bin/linuxcampam linuxcampam:riscv64 help
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: linuxcampam-riscv64-deb
-          path: linuxcampam_*.deb
-          retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 90 || 7 }}
+          if [ "${{ needs.package-deb.result }}" != "success" ]; then
+            echo "::error::package-deb finished with status: ${{ needs.package-deb.result }}"
+            exit 1
+          fi
 
   build-arch-linux:
     name: Build Arch Linux (makepkg)
-    needs: download-opencv-source
+    needs: [download-models, download-opencv-source]
     runs-on: ubuntu-latest
     container:
       image: archlinux:base-devel
@@ -475,16 +284,33 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Retrieve models
+        uses: actions/download-artifact@v8
+        with:
+          name: ai-models
+          path: arch
+
       - name: Retrieve OpenCV source
         uses: actions/download-artifact@v8
         with:
           name: opencv-source
           path: arch
 
+      - name: Cache ccache
+        uses: actions/cache@v5
+        with:
+          path: .ccache
+          key: arch-x86_64-ccache-${{ hashFiles('scripts/build_opencv.sh', 'arch/PKGBUILD') }}-${{ github.sha }}
+          restore-keys: |
+            arch-x86_64-ccache-${{ hashFiles('scripts/build_opencv.sh', 'arch/PKGBUILD') }}-
+            arch-x86_64-ccache-
+
       - name: Prepare build environment
         run: |
           source arch/PKGBUILD
-          pacman -S --needed --noconfirm "${depends[@]}" "${makedepends[@]}" "${checkdepends[@]}"
+          pacman -S --needed --noconfirm ccache "${depends[@]}" "${makedepends[@]}" "${checkdepends[@]}"
+          sed -i 's/!ccache/ccache/' /etc/makepkg.conf
+          mkdir -p "$GITHUB_WORKSPACE/.ccache"
           useradd -m builduser
           chown -R builduser:builduser "$GITHUB_WORKSPACE"
 
@@ -494,7 +320,10 @@ jobs:
           # A local Git source includes the checked-out PR merge commit as well as tags.
           export LINUXCAMPAM_SOURCE="git+file://$GITHUB_WORKSPACE#commit=$GITHUB_SHA"
           runuser -u builduser -- env LINUXCAMPAM_SOURCE="$LINUXCAMPAM_SOURCE" makepkg --verifysource
-          runuser -u builduser -- env LINUXCAMPAM_SOURCE="$LINUXCAMPAM_SOURCE" makepkg --noconfirm
+          runuser -u builduser -- env LINUXCAMPAM_SOURCE="$LINUXCAMPAM_SOURCE" \
+            CCACHE_DIR="$GITHUB_WORKSPACE/.ccache" CCACHE_MAXSIZE="500M" \
+            makepkg --noconfirm
+          runuser -u builduser -- env CCACHE_DIR="$GITHUB_WORKSPACE/.ccache" ccache -s
 
       - name: Run the full test suite with installed models
         run: |
@@ -504,7 +333,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: linuxcampam-archlinux-pkg
+          name: linuxcampam-pkg-arch-x86_64
           path: arch/*.pkg.tar.zst
           if-no-files-found: error
           retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 90 || 7 }}
@@ -524,7 +353,7 @@ jobs:
       - name: Retrieve package
         uses: actions/download-artifact@v8
         with:
-          name: linuxcampam-archlinux-pkg
+          name: linuxcampam-pkg-arch-x86_64
           path: arch-packages
 
       - name: Update clean runtime environment

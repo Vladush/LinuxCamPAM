@@ -8,6 +8,27 @@ test "$(dpkg-query -W -f='${Status}' linuxcampam)" = 'install ok installed'
 test "$(stat -c '%a' /etc/linuxcampam/users)" = 700
 grep -q 'pam_linuxcampam.so' /etc/pam.d/common-auth
 
+test -s /usr/share/linuxcampam/models/face_detection_yunet_2023mar.onnx
+test -s /usr/share/linuxcampam/models/face_recognition_sface_2021dec.onnx
+pam_so="$(find /lib /usr/lib -name pam_linuxcampam.so 2>/dev/null | head -n 1)"
+test -n "$pam_so"
+for binary in \
+    /usr/bin/linuxcampam \
+    /usr/bin/linuxcampamd \
+    /usr/bin/check_opencl \
+    "$pam_so"; do
+    if ! links="$(ldd "$binary" 2>&1)"; then
+        printf 'Unable to check shared libraries for %s:\n%s\n' "$binary" "$links" >&2
+        exit 1
+    fi
+    if grep -Fq 'not found' <<< "$links"; then
+        printf 'Missing shared libraries for %s:\n%s\n' "$binary" "$links" >&2
+        exit 1
+    fi
+done
+linuxcampam help >/dev/null
+linuxcampam version
+
 # Exercise an administrator edit together with a changed vendor default.
 printf '\n; local lifecycle edit\n' >> /etc/linuxcampam/config.ini
 cp /etc/linuxcampam/config.ini /tmp/expected.ini
