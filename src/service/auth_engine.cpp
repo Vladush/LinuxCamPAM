@@ -873,8 +873,9 @@ bool AuthEngine::verifyUser(std::string_view username) {
   return verifyAndLog(username, false).success;
 }
 
-AuthResult AuthEngine::verifyUserWithDetails(std::string_view username) {
-  return verifyAndLog(username, true);
+AuthResult AuthEngine::verifyUserWithDetails(std::string_view username,
+                                             bool diagnostic) {
+  return verifyAndLog(username, diagnostic);
 }
 
 AuthResult AuthEngine::verifyAndLog(std::string_view username, bool diagnostic) {

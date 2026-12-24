@@ -42,7 +42,10 @@ public:
 
   // Operations
   [[nodiscard]] bool verifyUser(std::string_view username);
-  [[nodiscard]] AuthResult verifyUserWithDetails(std::string_view username);
+  // diagnostic selects the CLI-style log lines and image names only; the
+  // returned reason is the same for both kinds of request.
+  [[nodiscard]] AuthResult verifyUserWithDetails(std::string_view username,
+                                                 bool diagnostic = true);
   [[nodiscard]] std::pair<bool, std::string>
   enrollUser(std::string_view username);
   // NOLINTBEGIN(bugprone-easily-swappable-parameters)

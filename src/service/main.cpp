@@ -395,10 +395,10 @@ static int verification_worker(const char *config_path, std::string_view supervi
         return 1;
       }
       Logger::setLevel(static_cast<LogLevel>(raw_level));
-      AuthResult result;
-      // The supervisor also tracks failures, so a restart cannot reset lockout.
-      if (diagnostic) result = engine.verifyUserWithDetails(user);
-      else { result.success = engine.verifyUser(user); }
+      // Return the reason for normal requests too. The supervisor decides from
+      // it which failures count toward the lockout, and its counter is the one
+      // that survives a restart of this worker.
+      const AuthResult result = engine.verifyUserWithDetails(user, diagnostic);
       json response = {{"success", result.success}, {"reason", result.reason}, {"score", result.best_score}};
       if (!linuxcampam::protocol::send_message(DeadlineWorker::CHANNEL_FD, response.dump(), kWorkerIpcTimeoutMs)) return 0;
     } catch (const std::exception &error) {

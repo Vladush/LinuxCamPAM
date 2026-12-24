@@ -748,6 +748,22 @@ TEST_F(AuthEngineTest, WorkerTimeoutsCannotResetSupervisorLockout) {
   EXPECT_EQ(calls, 4);
 }
 
+TEST_F(AuthEngineTest, WorkerFaceMismatchesTripSupervisorLockout) {
+  ASSERT_TRUE(auth_engine->init("test_auth_config.ini", false));
+  int calls = 0;
+  // The reason the worker reports for a normal request that does not match.
+  auth_engine->setVerificationRunner([&](std::string_view, bool) {
+    ++calls;
+    return AuthResult{false, "Face mismatch (score: 0.100000)", 0.1f};
+  });
+  // lockout_attempts=3 in the fixture: the supervisor must refuse the fourth
+  // request itself, without another worker run.
+  for (int i = 0; i < 3; ++i) EXPECT_FALSE(auth_engine->verifyUser("worker_user"));
+  EXPECT_EQ(auth_engine->verifyUserWithDetails("worker_user").reason,
+            "User locked out");
+  EXPECT_EQ(calls, 3);
+}
+
 TEST_F(AuthEngineTest, DetectFacesNormalizesChannelsAndSetsInputSize) {
   AuthEngine engine;
   auto detector = cv::makePtr<PolicyDetector>();
