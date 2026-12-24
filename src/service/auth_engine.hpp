@@ -50,7 +50,7 @@ public:
   enrollUser(std::string_view username);
   // NOLINTBEGIN(bugprone-easily-swappable-parameters)
   // Risk of swapping username and label is low since they are strictly validated
-  // by the IPC protocol parser in main.cpp. Strong types are overkill here.
+  // by the request handler in request_handler.cpp. Strong types are overkill here.
   [[nodiscard]] bool setLabel(std::string_view username,
                               std::string_view label);
   [[nodiscard]] bool trainUser(std::string_view username,

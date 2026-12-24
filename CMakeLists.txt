@@ -143,6 +143,7 @@ add_library(service_core STATIC
     src/service/camera.cpp
     src/service/camera_frames.cpp
     src/service/config.cpp
+    src/service/request_handler.cpp
     src/service/utils.cpp
     src/PresenceTripwire.cpp
     src/VirtualKeyboard.cpp
@@ -253,6 +254,7 @@ if(TARGET gtest)
         tests/test_scoped_worker.cpp
         tests/test_presence_actions.cpp
         tests/test_deadline_worker.cpp
+        tests/test_request_handler.cpp
         tests/test_camera_frames.cpp
         tests/test_utils.cpp
     )
