@@ -22,6 +22,9 @@ constexpr int kShortTimeoutMs = 100;
 constexpr int kStallTimeoutMs = 50;
 constexpr int kChildTimeoutMs = 200;
 constexpr int kMaxTimeoutMs = 5000;
+// Start of the real daemon binary plus one reply. Generous, because the
+// package builds run the tests under emulation; a reply ends the wait early.
+constexpr int kWorkerReplyTimeoutMs = 30000;
 constexpr auto kPollInterval = std::chrono::milliseconds(5);
 constexpr auto kDisconnectDelay = std::chrono::milliseconds(30);
 constexpr auto kMaxWaitDuration = std::chrono::milliseconds(500);
@@ -135,6 +138,45 @@ TEST(DeadlineWorkerTest, ActualVerificationWorkerBoundsModelLoadingAndCapture) {
   nlohmann::json request = {{"user", "enrolled"}, {"diagnostic", true}, {"log_level", 3}};
   EXPECT_FALSE(worker.request(request.dump(), kShortTimeoutMs));
   EXPECT_LT(std::chrono::steady_clock::now() - start, kModelLoadThreshold);
+}
+
+TEST(DeadlineWorkerTest, ActualVerificationWorkerReportsReasonForNormalRequest) {
+  std::string pattern = "/tmp/linuxcampam-worker-reason-XXXXXX";
+  char *directory = mkdtemp(pattern.data());
+  ASSERT_NE(directory, nullptr);
+  const std::filesystem::path root(directory);
+  struct Cleanup {
+    std::filesystem::path path;
+    Cleanup(const Cleanup &) = delete;
+    Cleanup &operator=(const Cleanup &) = delete;
+    Cleanup(Cleanup &&) = delete;
+    Cleanup &operator=(Cleanup &&) = delete;
+    ~Cleanup() { std::filesystem::remove_all(path); }
+  } cleanup{root};
+  const auto config = root / "config.ini";
+  { std::ofstream file(config);
+    file << "[Paths]\nusers_dir=" << root.string()
+         << "\nmodels_dir=" << root.string()
+         << "\n[Cameras]\nnames=invalid\n[Camera.invalid]\npath=/dev/video9999\ntype=rgb"
+         << "\n[Hardware]\nprovider_priority=CPU\n";
+  }
+  DeadlineWorker worker({LINUXCAMPAMD_EXECUTABLE, "--verification-worker", config.string(), std::to_string(getpid())});
+  // The worker refuses this name before it needs a model or a camera, so the
+  // reply is the same on every machine. The supervisor never sends such a
+  // name; the test only needs a failure with a known reason.
+  for (const bool diagnostic : {true, false}) {
+    const nlohmann::json request = {{"user", "not/a/user"}, {"diagnostic", diagnostic}, {"log_level", 3}};
+    const auto reply = worker.request(request.dump(), kWorkerReplyTimeoutMs);
+    ASSERT_TRUE(reply.has_value())
+        << "no reply from the verification worker, diagnostic=" << diagnostic;
+    if (!reply.has_value()) return;
+    const auto data = nlohmann::json::parse(reply.value());
+    EXPECT_FALSE(data.at("success").get<bool>());
+    // The supervisor counts a failure toward the lockout only by its reason,
+    // so a normal request must carry it like a diagnostic one.
+    EXPECT_EQ(data.at("reason").get<std::string>(), "Invalid username")
+        << "diagnostic=" << diagnostic;
+  }
 }
 
 TEST(DeadlineWorkerTest, ClientDisconnectCancelsVerificationBeforeDeadline) {
