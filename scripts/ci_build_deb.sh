@@ -22,6 +22,9 @@ build_deps=(
     libgtest-dev libgmock-dev libudev-dev libhidapi-dev pkg-config
     devscripts debhelper pandoc python3 unzip wget ca-certificates git
 )
+case "$(dpkg --print-architecture)" in
+    amd64|i386) build_deps+=(nasm) ;;
+esac
 apt-get install -y --no-install-recommends "${build_deps[@]}"
 
 git config --global --add safe.directory '*'

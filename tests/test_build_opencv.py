@@ -198,6 +198,13 @@ exit "$code"
         self.assertEqual(self.wget_calls(), [])
         self.assertEqual(self.sleeps(), [])
 
+    def assert_download_path_outside_source(self, args, src):
+        download_args = [arg for arg in args if arg.startswith("OPENCV_DOWNLOAD_PATH=")]
+        self.assertEqual(len(download_args), 1, args)
+        download_path = download_args[0].split("=", 1)[1]
+        self.assertTrue(download_path.endswith("/opencv_build/build/.cache"), download_path)
+        self.assertNotIn(str(src), download_path)
+
     def test_uses_opencv_source_dir_without_downloading(self):
         src = self.root / "opencv-src"
         src.mkdir()
@@ -209,6 +216,7 @@ exit "$code"
         args = self.cmake_log.read_text().splitlines()
         self.assertIn(str(src), args)
         self.assertIn("CMAKE_INSTALL_LIBDIR=lib", args)
+        self.assert_download_path_outside_source(args, src)
         self.assertNotIn("BUILD_JPEG=ON", args)
 
     def test_portable_mode_configures_bundled_codecs_and_no_lapack(self):
@@ -218,6 +226,7 @@ exit "$code"
         result = self.run_script({"OPENCV_SOURCE_DIR": str(src), "OPENCV_PORTABLE": "1"})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         args = self.cmake_log.read_text().splitlines()
+        self.assert_download_path_outside_source(args, src)
         for expected in (
             "CMAKE_INSTALL_LIBDIR=lib",
             "WITH_LAPACK=OFF",

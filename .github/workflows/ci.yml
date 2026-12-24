@@ -86,7 +86,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             build-essential cmake libpam0g-dev \
-            nlohmann-json3-dev v4l-utils \
+            nlohmann-json3-dev v4l-utils nasm \
             libgtest-dev pandoc libudev-dev libhidapi-dev libgmock-dev pkg-config
 
       - name: Cache OpenCV Static
@@ -213,6 +213,59 @@ jobs:
       test_images: ${{ matrix.test_images }}
       make_jobs: ${{ matrix.make_jobs }}
       validate_cpack: ${{ matrix.validate_cpack }}
+
+  # Compatibility gate jobs for existing branch-protection required checks.
+  build-gcc:
+    name: Build (GCC)
+    needs: package-deb
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify package-deb succeeded
+        run: |
+          if [ "${{ needs.package-deb.result }}" != "success" ]; then
+            echo "::error::package-deb finished with status: ${{ needs.package-deb.result }}"
+            exit 1
+          fi
+
+  build-aarch64:
+    name: Build (aarch64)
+    needs: package-deb
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify package-deb succeeded
+        run: |
+          if [ "${{ needs.package-deb.result }}" != "success" ]; then
+            echo "::error::package-deb finished with status: ${{ needs.package-deb.result }}"
+            exit 1
+          fi
+
+  build-i386:
+    name: Build (i386)
+    needs: package-deb
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify package-deb succeeded
+        run: |
+          if [ "${{ needs.package-deb.result }}" != "success" ]; then
+            echo "::error::package-deb finished with status: ${{ needs.package-deb.result }}"
+            exit 1
+          fi
+
+  build-riscv64:
+    name: Build (riscv64)
+    needs: package-deb
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Verify package-deb succeeded
+        run: |
+          if [ "${{ needs.package-deb.result }}" != "success" ]; then
+            echo "::error::package-deb finished with status: ${{ needs.package-deb.result }}"
+            exit 1
+          fi
 
   build-arch-linux:
     name: Build Arch Linux (makepkg)

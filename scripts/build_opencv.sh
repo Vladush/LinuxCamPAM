@@ -162,7 +162,11 @@ if [[ -z "${SKIP_DEPS:-}" ]]; then
     elif command -v apt-get >/dev/null 2>&1; then
         $SUDO apt-get update
         if [[ "${OPENCV_PORTABLE:-0}" == "1" ]]; then
-            $SUDO apt-get install -y build-essential cmake git pkg-config unzip wget
+            apt_pkgs=(build-essential cmake git pkg-config unzip wget)
+            case "$(uname -m)" in
+                x86_64|i?86) apt_pkgs+=(nasm) ;;
+            esac
+            $SUDO apt-get install -y "${apt_pkgs[@]}"
         else
             # Note: libgtk-3-dev removed as we are building headless
             # libatlas-base-dev for linear algebra optimizations
@@ -208,6 +212,7 @@ echo "Configuring CMake..."
 cmake -D CMAKE_BUILD_TYPE=Release \
     -D CMAKE_INSTALL_PREFIX="$INSTALL_DIR" \
     -D CMAKE_INSTALL_LIBDIR=lib \
+    -D OPENCV_DOWNLOAD_PATH="$(pwd)/.cache" \
     -D BUILD_SHARED_LIBS=OFF \
     -D OPENCV_GENERATE_PKGCONFIG=ON \
     -D WITH_FFMPEG=OFF \
