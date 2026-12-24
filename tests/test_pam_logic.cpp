@@ -1,3 +1,4 @@
+#include "../src/pam/caller_identity.hpp"
 #include "../src/pam/pam_config.hpp"
 #include "../src/pam/remote_session.hpp"
 
@@ -281,4 +282,32 @@ TEST(RemoteSessionTest, LocalSessionsAreNotRemote) {
   EXPECT_FALSE(is_remote_session("su", "127.0.0.1", "mybox"));
   EXPECT_FALSE(is_remote_session("su", "::1", "mybox"));
   EXPECT_FALSE(is_remote_session("", "", ""));
+}
+
+TEST(CallerIdentityTest, TargetUserAndRootMayUseFace) {
+  using linuxcampam::pam::caller_may_use_face;
+  constexpr uid_t root = 0;
+  constexpr uid_t alice = 1000;
+  // A screen locker or sudo started by alice for alice.
+  EXPECT_TRUE(caller_may_use_face(alice, alice, std::nullopt));
+  EXPECT_TRUE(caller_may_use_face(alice, alice, alice));
+  // A display manager or login running as root, with or without PAM_RUSER.
+  EXPECT_TRUE(caller_may_use_face(root, alice, std::nullopt));
+  EXPECT_TRUE(caller_may_use_face(root, alice, root));
+  EXPECT_TRUE(caller_may_use_face(root, alice, alice));
+}
+
+TEST(CallerIdentityTest, OtherUserMayNotUseFace) {
+  using linuxcampam::pam::caller_may_use_face;
+  constexpr uid_t root = 0;
+  constexpr uid_t alice = 1000;
+  constexpr uid_t bob = 1001;
+  // `su alice` started by bob: the real UID stays bob.
+  EXPECT_FALSE(caller_may_use_face(bob, alice, std::nullopt));
+  EXPECT_FALSE(caller_may_use_face(bob, alice, bob));
+  // A helper that became root but still names bob in PAM_RUSER.
+  EXPECT_FALSE(caller_may_use_face(root, alice, bob));
+  // The real UID still decides when PAM_RUSER names the target or root.
+  EXPECT_FALSE(caller_may_use_face(bob, alice, alice));
+  EXPECT_FALSE(caller_may_use_face(bob, alice, root));
 }

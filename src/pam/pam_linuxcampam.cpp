@@ -5,6 +5,7 @@
 #include "pam_config.hpp"
 #include "kde_lockscreen.hpp"
 #include "remote_session.hpp"
+#include "caller_identity.hpp"
 
 #include <algorithm>
 #include <array>
@@ -182,6 +183,32 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
         syslog(LOG_INFO,
                "Skipping face auth for remote session: service=%s rhost=%s",
                service ? service : "unknown", rhost ? rhost : "");
+        return PAM_IGNORE;
+      }
+    }
+
+    // Only the user at the camera (or root) may ask for a face match. su and
+    // polkit helpers run with an effective UID of 0, so the daemon cannot tell
+    // that another user started them; the real UID and PAM_RUSER can.
+    {
+      const void *ruser_ptr = nullptr;
+      if (pam_get_item(pamh, PAM_RUSER, &ruser_ptr) != PAM_SUCCESS) {
+        ruser_ptr = nullptr;
+      }
+      const char *ruser = static_cast<const char *>(ruser_ptr);
+      const bool has_ruser = ruser != nullptr && ruser[0] != '\0';
+      std::optional<uid_t> ruser_uid;
+      if (has_ruser) {
+        ruser_uid = linuxcampam::getUidForUsername(ruser);
+      }
+      // A PAM_RUSER that cannot be resolved is treated as another user.
+      if ((has_ruser && !ruser_uid) ||
+          !linuxcampam::pam::caller_may_use_face(getuid(), *uid, ruser_uid)) {
+        pam_syslog(pamh, LOG_INFO,
+                   "Skipping face auth for %s: requested by another user "
+                   "(uid=%u ruser=%s)",
+                   user, static_cast<unsigned>(getuid()),
+                   has_ruser ? ruser : "");
         return PAM_IGNORE;
       }
     }

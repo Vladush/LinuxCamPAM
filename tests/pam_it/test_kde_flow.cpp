@@ -132,17 +132,23 @@ protected:
     etc << "auth required  pam_permit.so\n";
   }
 
-  int run_pam(ScriptedConversation &conv_data, const char *service = "kde") {
+  static std::string current_user() {
+    const struct passwd *pw = getpwuid(getuid());
+    return pw ? pw->pw_name : "testuser";
+  }
+
+  int run_pam(ScriptedConversation &conv_data, const char *service = "kde",
+              const char *ruser = nullptr) {
     pam_handle_t *pamh = nullptr;
     struct pam_conv conv = {ScriptedConversation::conv, &conv_data};
     std::string confdir = std::string(PAM_IT_DIR) + "/etc";
-    const char *user = "testuser";
-    const struct passwd *pw = getpwuid(getuid());
-    if (pw) {
-      user = pw->pw_name;
+    const std::string user = current_user();
+
+    if (pam_start_confdir(service, user.c_str(), &conv, confdir.c_str(), &pamh) != PAM_SUCCESS) {
+      return -1;
     }
-    
-    if (pam_start_confdir(service, user, &conv, confdir.c_str(), &pamh) != PAM_SUCCESS) {
+    if (ruser != nullptr && pam_set_item(pamh, PAM_RUSER, ruser) != PAM_SUCCESS) {
+      pam_end(pamh, PAM_SYSTEM_ERR);
       return -1;
     }
     int ret = pam_authenticate(pamh, 0);
@@ -244,4 +250,27 @@ TEST_F(PamIntegrationTest, ExplicitListWithKde) {
   ScriptedConversation c;
   EXPECT_EQ(run_pam(c), PAM_SUCCESS);
   EXPECT_EQ(last_kwallet_env, "empty");
+}
+
+TEST_F(PamIntegrationTest, RequestFromAnotherUserSkipsFace) {
+  write_config("single_enter");
+  FakeDaemon d;
+  // "nobody" stands for a different user who started su for the target. A
+  // name that does not resolve is treated the same way.
+  const char *other = current_user() == "nobody" ? "daemon" : "nobody";
+  // No confirmation prompt and no daemon request: only the password prompt.
+  ScriptedConversation c{{"secret"}};
+  EXPECT_EQ(run_pam(c, "kde", other), PAM_SUCCESS);
+  EXPECT_EQ(d.get_requests(), 0);
+  EXPECT_EQ(c.prompts, 1);
+  EXPECT_EQ(last_kwallet_env, "password");
+}
+
+TEST_F(PamIntegrationTest, RequestFromTheSameUserStillUsesFace) {
+  write_config("single_enter");
+  FakeDaemon d;
+  const std::string self = current_user();
+  ScriptedConversation c{{"", "secret"}};
+  EXPECT_EQ(run_pam(c, "kde", self.c_str()), PAM_SUCCESS);
+  EXPECT_EQ(d.get_requests(), 1);
 }
