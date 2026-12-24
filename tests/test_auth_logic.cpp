@@ -1159,7 +1159,10 @@ TEST_F(AuthEngineTest, StoredEmbeddingsRejectsInvalidAndSurvivesMatchException) 
   cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
                 cv::Scalar::all(kPixelVal));
 
-  // Case 1: Only invalid stored embeddings (empty, wrong size, non-numeric) -> fails closed
+  // Case 1: Only invalid stored embeddings (empty, wrong size, non-numeric,
+  // zero norm) -> fails closed. The zero vector has the right size, so only
+  // the validation of stored embeddings keeps it away from the recognizer,
+  // which would report a match for this frame.
   {
     AuthEngine engine;
     useModels(engine, cv::makePtr<PolicyDetector>(), cv::makePtr<PolicyRecognizer>());
@@ -1175,7 +1178,8 @@ TEST_F(AuthEngineTest, StoredEmbeddingsRejectsInvalidAndSurvivesMatchException) 
         {"embeddings_rgb", nlohmann::json::array({
             {{"label", "empty"}, {"data", nlohmann::json::array()}},
             {{"label", "short"}, {"data", std::vector<float>(kWrongDim, kValidVal)}},
-            {{"label", "bad_elem"}, {"data", nlohmann::json::array({"nan"})}}
+            {{"label", "bad_elem"}, {"data", nlohmann::json::array({"nan"})}},
+            {{"label", "zero"}, {"data", std::vector<float>(MOCK_EMBEDDING_SIZE, 0.0f)}}
         })}};
     {
       std::ofstream f("/tmp/linuxcampam_test_users/bad_stored.json");

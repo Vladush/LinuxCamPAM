@@ -71,8 +71,10 @@ TEST_F(PamConfigTest, InvalidNumbersAreRejected) {
 }
 
 TEST_F(PamConfigTest, DuplicateKeysAreRejected) {
+  // Both values are valid on their own, so only the duplicate can be the
+  // reason for the exception.
   EXPECT_THROW(loadConfig(R"(
-min_uid = abc
+min_uid = 1000
 min_uid = 500
 )"), std::invalid_argument);
 }
