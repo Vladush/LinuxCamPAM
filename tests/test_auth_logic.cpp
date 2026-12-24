@@ -1235,6 +1235,34 @@ TEST_F(AuthEngineTest, StoredEmbeddingsRejectsInvalidAndSurvivesMatchException) 
   }
 }
 
+TEST_F(AuthEngineTest, UpperCaseTypeKeysFromOlderProfilesAreStillFound) {
+  constexpr uchar kPixelVal = 100;
+  constexpr float kValidVal = 0.1f;
+  cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
+                cv::Scalar::all(kPixelVal));
+
+  AuthEngine engine;
+  useModels(engine, cv::makePtr<PolicyDetector>(), cv::makePtr<PolicyRecognizer>());
+  Configuration::CameraDefinition cam_def;
+  cam_def.id = "rgb";
+  cam_def.type = "rgb";
+  cam_def.mandatory = true;
+  auto mock = std::make_unique<NiceMock<MockCamera>>();
+  ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+  addActiveCamera(engine, std::move(mock), cam_def);
+
+  // Written by a daemon whose config still said `type = RGB`.
+  nlohmann::json user_data = {
+      {"embeddings_RGB", nlohmann::json::array({
+          {{"label", "valid"}, {"data", std::vector<float>(MOCK_EMBEDDING_SIZE, kValidVal)}}
+      })}};
+  {
+    std::ofstream f("/tmp/linuxcampam_test_users/upper_type.json");
+    f << user_data;
+  }
+  EXPECT_TRUE(engine.verifyUserWithDetails("upper_type").success);
+}
+
 TEST_F(AuthEngineTest, LegacyLabelCompatibilityAndNewLabelValidation) {
   constexpr uchar kPixelVal = 100;
   cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,

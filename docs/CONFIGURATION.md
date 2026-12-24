@@ -44,7 +44,7 @@ min_brightness = 40 ; Only participate if scene brightness > 40
 ```
 
 - **path**: Device path (e.g., `/dev/video0`, or persistent udev symlinks like `/dev/v4l/by-path/pci-...-video-index0` or `/dev/v4l/by-id/...`). Persistent `/dev/v4l/by-*` paths are recommended across reboots and suspend cycles because `/dev/video*` indices can change dynamically. LinuxCamPAM securely canonicalizes these symlinks to their underlying `/dev/video*` character devices.
-- **type**: Camera type tag (`ir`, `rgb`, or custom). Used for matching user profile data (`embedding_<type>`).
+- **type**: Camera type tag (`ir`, `rgb` or `generic`). Used for matching user profile data (`embeddings_<type>`). Upper case is accepted and stored in lower case; other values are rejected.
 - **min_brightness**: Minimum average pixel intensity (0-255). If a camera's image is darker than this, it is skipped (unless `mandatory=true`).
 - **mandatory**: `true` or `false` (default: `true` for `type = ir`, `false` otherwise). Only used in **Adaptive** policy.
   - If `true`, this camera's match is **required**. Failure to capture or match (or being too dark) will cause authentication failure. Under **Adaptive** policy, IR cameras (`type = ir`) are always required and setting `mandatory = false` is rejected at config load.
@@ -57,8 +57,8 @@ Control how cameras behave and set recognition thresholds in the `[Auth]` sectio
 ```ini
 [Auth]
 policy = adaptive
-threshold = 0.363           ; Similarity threshold (higher = stricter). Default ~0.36-0.4.
-detection_threshold = 0.9   ; Face detection confidence (0.0-1.0).
+threshold = 0.363           ; Similarity threshold, 0.2-1.0 (higher = stricter). Default ~0.36-0.4.
+detection_threshold = 0.9   ; Face detection confidence (0.1-1.0).
 timeout_ms = 3000           ; Verification deadline (1-60000 milliseconds).
 max_embeddings = 5          ; Max face profiles per user (0 = unlimited).
 ```

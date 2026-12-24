@@ -9,6 +9,7 @@
 #include "logger.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -97,6 +98,60 @@ static void saveDiagnosticImageSafe(const std::string &filepath,
   }
 }
 
+// The config loader stores camera types in lower case. A profile that was
+// written with `type = IR` holds "embeddings_IR": move such keys to the
+// lower-case name, so that the stored face data is still found.
+static void normalizeEmbeddingKeyCase(json &profile) {
+  static constexpr std::array<std::string_view, 3> kTypes = {"ir", "rgb",
+                                                             "generic"};
+  static constexpr std::array<std::string_view, 2> kDataPrefixes = {
+      "embeddings_", "embedding_"};
+  static constexpr std::string_view kPendingPrefix = "_pending_";
+
+  const auto lower = [](std::string text) {
+    std::transform(text.begin(), text.end(), text.begin(), [](char c) {
+      return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    });
+    return text;
+  };
+
+  std::vector<std::pair<std::string, std::string>> renames;
+  for (const std::string_view type : kTypes) {
+    // Face data under the lower-case type means that the user was enrolled
+    // again after the upgrade. Leave the old entries alone then.
+    bool has_lower_data = false;
+    for (const std::string_view prefix : kDataPrefixes) {
+      has_lower_data = has_lower_data ||
+                       profile.contains(std::string(prefix) + std::string(type));
+    }
+    for (auto it = profile.begin(); it != profile.end(); ++it) {
+      const std::string &key = it.key();
+      // True for the prefix followed by this type in another spelling.
+      const auto is_other_spelling = [&](std::string_view prefix) {
+        return key.size() == prefix.size() + type.size() &&
+               key.compare(0, prefix.size(), prefix) == 0 &&
+               key.compare(prefix.size(), type.size(), type) != 0 &&
+               lower(key.substr(prefix.size())) == type;
+      };
+      for (const std::string_view prefix : kDataPrefixes) {
+        if (!has_lower_data && is_other_spelling(prefix)) {
+          renames.emplace_back(key, std::string(prefix) + std::string(type));
+        }
+      }
+      if (is_other_spelling(kPendingPrefix)) {
+        renames.emplace_back(key,
+                             std::string(kPendingPrefix) + std::string(type));
+      }
+    }
+  }
+  for (const auto &[from, to] : renames) {
+    // emplace() never replaces an entry that is already there.
+    if (profile.emplace(to, profile.at(from)).second) {
+      profile.erase(from);
+    }
+  }
+}
+
 // Helper for loading user json safely
 static std::optional<json> loadUserJsonSafe(const fs::path &user_file) {
   linuxcampam::FileDescriptor fd(
@@ -130,6 +185,7 @@ static std::optional<json> loadUserJsonSafe(const fs::path &user_file) {
       log_error("User profile is not a JSON object: " + user_file.string());
       return std::nullopt;
     }
+    normalizeEmbeddingKeyCase(j);
     return j;
   } catch (const json::exception &e) {
     log_error("JSON parse error in " + user_file.string() + ": " + e.what());
