@@ -109,6 +109,30 @@ If the saved frame is nearly black, your IR lights are not turning on.
 
    Follow the interactive procedure — move your head in front of the camera while it tries different configurations. When the emitter blinks and you see `The infrared emitter has been successfully enabled!` you are done.
 
+### The Emitter Works for You but Not During Authentication
+
+Since version 7, `linux-enable-ir-emitter` saves its configuration in the home directory of the user who ran `configure`. The `linuxcampamd` service runs as root, so it only reads `/root/.config/linux-enable-ir-emitter.toml`. If you ran `configure` without `sudo`, that file is missing and the IR LEDs stay off during authentication.
+
+Check whether it exists:
+
+```bash
+sudo ls -l /root/.config/linux-enable-ir-emitter.toml
+```
+
+If it does not, either configure the emitter as root:
+
+```bash
+sudo linux-enable-ir-emitter configure
+```
+
+or copy the configuration you already have:
+
+```bash
+sudo install -Dm600 ~/.config/linux-enable-ir-emitter.toml /root/.config/linux-enable-ir-emitter.toml
+```
+
+`sudo linuxcampam-setup-config` also checks for this and offers both. It only copies a file whose entries are all for video devices, because the tool opens every path in it as root. Check that yourself if you copy it by hand. Repeat the copy whenever you change your own configuration.
+
 ---
 
 ## Finding the Correct IR Camera Device

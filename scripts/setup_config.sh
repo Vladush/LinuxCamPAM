@@ -3,6 +3,10 @@ set -e
 
 CONFIG_FILE="/etc/linuxcampam/config.ini"
 LINUXCAMPAM_CLI=$(command -v linuxcampam || echo /usr/bin/linuxcampam)
+# linuxcampamd runs as root, so the emitter tool (version 7 and later) reads this file.
+IRE_ROOT_CONFIG="/root/.config/linux-enable-ir-emitter.toml"
+# The lines that the tool writes, for video devices only.
+IRE_CONFIG_LINES='^[[:space:]]*(#.*|\[?\["(usb-[^"\\]+|/dev/video[0-9]+|/dev/v4l/by-(id|path)/[^"/\\]+)"(\.(savelist|blacklist))?\]\]?|(unit|selector) = [0-9]+|control = \[[0-9, ]*\])?[[:space:]]*$'
 
 configure_kde() (
     # A subshell scopes EXIT/signal traps to this operation, including set -e failures.
@@ -75,6 +79,76 @@ case "${1:-}" in
         exit $?
         ;;
 esac
+
+# Older versions keep their configuration in /etc, where root finds it.
+ir_emitter_needs_root_config() {
+    ! linux-enable-ir-emitter -V 2>/dev/null | grep -qE '(^|[^0-9.])[0-6]\.[0-9]' &&
+        ! sudo test -s "$IRE_ROOT_CONFIG"
+}
+
+copy_ir_emitter_config_for_root() {
+    local user=$1 user_config=$2 config
+    # Read it as the user: root would follow a link to a file the user cannot read.
+    config=$(sudo -u "$user" cat -- "$user_config") || return 1
+    # As root, the tool opens every path in this file for writing.
+    if [ -z "$config" ] || grep -qvE "$IRE_CONFIG_LINES" <<< "$config"; then
+        echo "[Setup] $user_config has entries that are not for a video device."
+        return 1
+    fi
+    sudo install -Dm600 /dev/null "$IRE_ROOT_CONFIG" &&
+        printf '%s\n' "$config" | sudo tee "$IRE_ROOT_CONFIG" > /dev/null
+}
+
+offer_ir_emitter_root_config() {
+    local user user_home user_config=""
+    echo ""
+    echo "====================================================================="
+    echo "[Setup] WARNING: linux-enable-ir-emitter is not configured for root!"
+    echo "        The LinuxCamPAM service runs as root and reads"
+    echo "        $IRE_ROOT_CONFIG,"
+    echo "        which does not exist. The IR LEDs may stay off."
+
+    user=${SUDO_USER:-$(id -un)}
+    if [ "$user" != "root" ]; then
+        user_home=$(getent passwd "$user" | cut -d: -f6) || user_home=""
+        if [ -n "$user_home" ] && [ -f "$user_home/.config/linux-enable-ir-emitter.toml" ]; then
+            user_config="$user_home/.config/linux-enable-ir-emitter.toml"
+        fi
+    fi
+
+    if [ -t 0 ]; then
+        if [ -n "$user_config" ]; then
+            read -p "[Setup] Copy $user_config for root? [Y/n] " -n 1 -r
+            echo
+            if [[ ! $REPLY =~ ^[Nn]$ ]]; then
+                if copy_ir_emitter_config_for_root "$user" "$user_config"; then
+                    echo "[Setup] Copied to $IRE_ROOT_CONFIG."
+                    echo "====================================================================="
+                    return 0
+                fi
+                echo "[Setup] Did not copy it."
+                user_config=""
+            fi
+        fi
+        read -p "[Setup] Would you like to configure the IR emitter as root now? [Y/n] " -n 1 -r
+        echo
+        if [[ ! $REPLY =~ ^[Nn]$ ]]; then
+            sudo linux-enable-ir-emitter configure ||
+                echo "[Setup] The IR emitter configuration did not finish."
+            # Restore the terminal in case the TUI crashed
+            stty sane || true
+            echo "====================================================================="
+            return 0
+        fi
+    fi
+
+    echo "[Setup] To configure it later, run: sudo linux-enable-ir-emitter configure"
+    if [ -n "$user_config" ]; then
+        echo "        Or copy your own configuration:"
+        echo "          sudo install -Dm600 $user_config $IRE_ROOT_CONFIG"
+    fi
+    echo "====================================================================="
+}
 
 FORCE_LOCK=false
 for arg in "$@"; do
@@ -198,6 +272,8 @@ if [ -n "$IR_CAM" ]; then
         fi
         echo "====================================================================="
         echo ""
+    elif ir_emitter_needs_root_config; then
+        offer_ir_emitter_root_config
     fi
 fi
 
