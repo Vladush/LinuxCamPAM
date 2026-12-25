@@ -70,6 +70,16 @@ if [ "$1" = "configure" ]; then
         fi
     fi
 
+    # Ask the new daemon whether it and the PAM module accept the installed
+    # config. If not, the service below does not start, or logins quietly fall
+    # back to the password, so the reason is shown at the end of this script.
+    config_check_status=0
+    config_check_output=""
+    if [ -x /usr/bin/linuxcampamd ]; then
+        config_check_output=$(timeout 20 /usr/bin/linuxcampamd --check-config \
+            /etc/linuxcampam/config.ini 2>&1) || config_check_status=$?
+    fi
+
     # Reload systemd and restart service if running
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
@@ -93,4 +103,17 @@ if [ "$1" = "configure" ]; then
     echo ""
     echo "NOTE: Face authentication is now ENABLED for login/sudo."
     echo "If you need to disable it, remove package or run 'sudo pam-auth-update' and uncheck it."
+
+    # Exit status 1 is the answer "refused". Anything else (a timeout, a
+    # daemon that could not run) is not reported as a refusal.
+    if [ "$config_check_status" -eq 1 ]; then
+        echo ""
+        echo "WARNING: this version of LinuxCamPAM refuses /etc/linuxcampam/config.ini:"
+        printf '%s\n' "$config_check_output"
+        echo "Face authentication is off until the file is corrected. Logins fall"
+        echo "back to the password."
+        echo "The 'Breaking' entries of the changelog list the settings that are"
+        echo "checked more strictly now. After the correction run:"
+        echo "  sudo systemctl restart linuxcampam.service"
+    fi
 fi

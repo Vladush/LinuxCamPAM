@@ -273,5 +273,8 @@ uses an independent timer and continues during verification, enrollment, or trai
 
 Malformed INI syntax, invalid recognized values, and configuration read errors reject
 the new configuration. A missing configuration file continues to use defaults.
+`sudo linuxcampamd --check-config` says whether the daemon and the PAM module accept the
+installed file, and why not; the packages run it after an upgrade and print a warning when
+it is refused.
 If an enforced proximity sensor disconnects or returns a read error, authentication
 is denied until presence is reported again (restart the service to reconnect a failed sensor).

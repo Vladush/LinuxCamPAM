@@ -27,4 +27,26 @@ post_upgrade() {
         echo "Restarting LinuxCamPAM if it is running..."
         systemctl try-restart linuxcampam.service || true
     fi
+
+    # Ask the new daemon whether it and the PAM module accept the installed
+    # config. If not, the service does not start, or logins quietly fall back
+    # to the password. Exit status 1 is the answer "refused".
+    local check_status=0
+    local check_output=""
+    if [ -x /usr/bin/linuxcampamd ]; then
+        check_output=$(timeout 20 /usr/bin/linuxcampamd --check-config \
+            /etc/linuxcampam/config.ini 2>&1) || check_status=$?
+    fi
+    if [ "$check_status" -eq 1 ]; then
+        echo "======================================================================"
+        echo " WARNING: this version of LinuxCamPAM refuses"
+        echo " /etc/linuxcampam/config.ini:"
+        printf '%s\n' "$check_output"
+        echo " Face authentication is off until the file is corrected. Logins"
+        echo " fall back to the password."
+        echo " The 'Breaking' entries of the changelog list the settings that are"
+        echo " checked more strictly now. After the correction run:"
+        echo "   sudo systemctl restart linuxcampam"
+        echo "======================================================================"
+    fi
 }

@@ -47,6 +47,34 @@ test "$(stat -c '%a' /etc/linuxcampam/users/lifecycle.json)" = 600
 grep -q 'pam_linuxcampam.so' /etc/pam.d/common-auth
 test "$(grep -c '^/etc/linuxcampam/config.ini$' /var/lib/dpkg/info/linuxcampam.conffiles)" -eq 1
 
+# A config that this version refuses: the upgrade must go through and must
+# say so. Without the warning, face login would stop without any message.
+refusal_warning='WARNING: this version of LinuxCamPAM refuses /etc/linuxcampam/config.ini'
+linuxcampamd --check-config /etc/linuxcampam/config.ini
+printf '\n[Auth]\npolicy = no_such_policy\n' >> /etc/linuxcampam/config.ini
+if linuxcampamd --check-config /etc/linuxcampam/config.ini; then
+    echo "The daemon accepts a config with an unknown policy." >&2
+    exit 1
+fi
+upgrade_log=$(dpkg --force-confold --install /tmp/upgrade.deb 2>&1) || {
+    printf 'The upgrade failed with a refused config:\n%s\n' "$upgrade_log" >&2
+    exit 1
+}
+if ! grep -Fq "$refusal_warning" <<< "$upgrade_log"; then
+    printf 'No warning for a refused config:\n%s\n' "$upgrade_log" >&2
+    exit 1
+fi
+# With the accepted config again, the upgrade prints no such warning.
+cp /tmp/expected.ini /etc/linuxcampam/config.ini
+upgrade_log=$(dpkg --force-confold --install /tmp/upgrade.deb 2>&1) || {
+    printf 'The upgrade failed with the accepted config:\n%s\n' "$upgrade_log" >&2
+    exit 1
+}
+if grep -Fq "$refusal_warning" <<< "$upgrade_log"; then
+    printf 'Warning for an accepted config:\n%s\n' "$upgrade_log" >&2
+    exit 1
+fi
+
 dpkg --remove linuxcampam
 cmp /tmp/expected.ini /etc/linuxcampam/config.ini
 test ! -e /usr/bin/linuxcampam

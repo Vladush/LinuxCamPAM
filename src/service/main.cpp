@@ -7,6 +7,7 @@
 #include "json.hpp"
 #include "logger.hpp"
 #include "request_handler.hpp"
+#include "../pam/pam_config.hpp"
 #include "HardwareManager.hpp"
 #include "SensorFactory.hpp"
 #include "PresenceTripwire.hpp"
@@ -19,6 +20,7 @@
 #include <csignal>
 #include <filesystem>
 #include <fcntl.h>
+#include <iostream>
 #include <mutex>
 #include <poll.h>
 #include <sys/prctl.h>
@@ -153,9 +155,54 @@ static int verification_worker(const char *config_path, std::string_view supervi
   }
 }
 
+// Loads the configuration as the daemon does at start, and as the PAM module
+// does at a login, and says whether both accept it; the reason for a refusal
+// goes to standard error. The package scripts call this after an upgrade.
+// Without it a refused configuration shows only as a service that does not
+// start, or as logins that quietly fall back to the password.
+static int check_config(const char *config_path) {
+  std::error_code ec;
+  const bool missing = !fs::exists(config_path, ec) && !ec;
+
+  Configuration config;
+  bool accepted = config.load(config_path);
+  // The PAM module has a loader of its own, and it refuses some values that
+  // the daemon never reads.
+  try {
+    (void)load_pam_config(config_path);
+  } catch (const std::exception &error) {
+    std::cerr << "Configuration error (PAM module): " << error.what() << '\n';
+    accepted = false;
+  }
+
+  if (!accepted) {
+    std::cerr << "Configuration refused: " << config_path << '\n';
+    return 1;
+  }
+  // Not a refusal, but worth a line: a screen locker runs the PAM module as
+  // the user, and that process must be able to read the file too.
+  struct stat st {};
+  if (!missing && ::stat(config_path, &st) == 0 &&
+      (st.st_mode & S_IROTH) == 0) {
+    std::cerr << "Warning: " << config_path
+              << " is not readable for other users. A screen locker that runs"
+                 " as the user cannot use face authentication then."
+              << '\n';
+  }
+  if (missing) {
+    std::cout << "Configuration not found: " << config_path
+              << " (the defaults are used)" << '\n';
+  } else {
+    std::cout << "Configuration accepted: " << config_path << '\n';
+  }
+  return 0;
+}
+
 int main(int argc, const char *const argv[]) {
   if (argc == 4 && std::string_view(argv[1]) == "--verification-worker")
     return verification_worker(argv[2], argv[3]);
+  if (argc >= 2 && std::string_view(argv[1]) == "--check-config")
+    return check_config(argc >= 3 ? argv[2] : linuxcampam::CONFIG_PATH);
   (void)signal(SIGINT, signal_handler);
   (void)signal(SIGTERM, signal_handler);
 

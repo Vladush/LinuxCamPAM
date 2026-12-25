@@ -215,6 +215,38 @@ TEST(UtilsTest, GetIrEmitterVersionRejectsUnsafeOrMissingPaths) {
           .empty());
 }
 
+#ifdef LINUXCAMPAMD_EXECUTABLE
+TEST(UtilsTest, DaemonCheckConfigReportsWhetherTheConfigIsAccepted) {
+  TempScriptDir tmp("linuxcampam-check-config");
+  ASSERT_FALSE(tmp.dir.empty());
+  const fs::path good = tmp.writeScript(
+      "good.ini",
+      "[Cameras]\nnames=cam\n[Camera.cam]\npath=/dev/video0\ntype=rgb\n");
+  // An IR camera must not be optional under the adaptive policy.
+  const fs::path bad = tmp.writeScript(
+      "bad.ini", "[Auth]\npolicy=adaptive\n[Cameras]\nnames=ir\n"
+                 "[Camera.ir]\npath=/dev/video0\ntype=ir\nmandatory=false\n");
+  // Only the PAM module reads this key, and it refuses the value. The
+  // daemon alone would start with this file, and every login would fall
+  // back to the password.
+  const fs::path pam_bad = tmp.writeScript(
+      "pam_bad.ini",
+      "[Security]\nrequire_confirmation=maybe\n"
+      "[Cameras]\nnames=cam\n[Camera.cam]\npath=/dev/video0\ntype=rgb\n");
+
+  // The real daemon binary, as the package scripts call it. It only loads
+  // the file and exits: no socket, no camera, no models.
+  const auto check = [](const fs::path &config) {
+    return linuxcampam::execute_command_spawn(
+        std::string("\"") + LINUXCAMPAMD_EXECUTABLE + "\" --check-config \"" +
+        config.string() + "\"");
+  };
+  EXPECT_EQ(check(good), 0);
+  EXPECT_EQ(check(bad), 1);
+  EXPECT_EQ(check(pam_bad), 1);
+}
+#endif
+
 TEST(UtilsTest, ExecutablePathSyntaxAllowsOnlyPlainCharacters) {
   EXPECT_TRUE(linuxcampam::hasSafeExecutablePathSyntax(
       "/usr/local/bin/linux-enable-ir-emitter"));
