@@ -235,18 +235,20 @@ void reapProcessGroup(pid_t pid) {
 
 } // namespace
 
-bool isSafeExecutablePath(std::string_view path) {
+bool hasSafeExecutablePathSyntax(std::string_view path) {
   if (path.empty() || path.front() != '/' ||
       path.find("..") != std::string_view::npos) {
     return false;
   }
-  const bool safe_chars =
-      std::all_of(path.begin(), path.end(), [](char c) {
-        const auto uc = static_cast<unsigned char>(c);
-        return std::isalnum(uc) != 0 || c == '/' || c == '.' || c == '_' ||
-               c == '-';
-      });
-  if (!safe_chars) {
+  return std::all_of(path.begin(), path.end(), [](char c) {
+    const auto uc = static_cast<unsigned char>(c);
+    return std::isalnum(uc) != 0 || c == '/' || c == '.' || c == '_' ||
+           c == '-';
+  });
+}
+
+bool isSafeExecutablePath(std::string_view path) {
+  if (!hasSafeExecutablePathSyntax(path)) {
     return false;
   }
   std::string path_str(path);

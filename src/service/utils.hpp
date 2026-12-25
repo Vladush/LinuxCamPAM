@@ -65,7 +65,12 @@ enumerateCameras();
     std::string_view path,
     int timeout_ms = linuxcampam::IR_EMITTER_VERSION_TIMEOUT_MS);
 
-// Validates an absolute regular executable path without shell metacharacters.
+// The form an executable path from the configuration must have: absolute,
+// without "..", and only letters, digits and / . _ - (no spaces, no shell
+// metacharacters). Does not look at the file system.
+[[nodiscard]] bool hasSafeExecutablePathSyntax(std::string_view path);
+
+// The syntax above, and the path is a regular executable file.
 [[nodiscard]] bool isSafeExecutablePath(std::string_view path);
 
 // Computes ms remaining until deadline.

@@ -290,6 +290,12 @@ void Configuration::parse_ini_into_self(
     if (!isAbsoluteSafePath(value)) {
       throw std::invalid_argument("Paths.ir_emitter_path must be absolute");
     }
+    // The camera refuses any other path before it starts the emitter. Report
+    // it here once, not as a log line at every capture.
+    if (!linuxcampam::hasSafeExecutablePathSyntax(value)) {
+      throw std::invalid_argument(
+          "Paths.ir_emitter_path may contain only letters, digits and / . _ -");
+    }
     ir_emitter_path = value;
   }
 

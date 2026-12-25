@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking (`config`)**: Duplicate INI keys are rejected; malformed PAM security keys fail closed; `Paths.*`, camera IDs/types, log levels, lockout bounds, and `min_uid` are strictly validated.
 - **Breaking (systemd sandbox)**: The generated unit runs with `ProtectSystem=strict` and `DevicePolicy=closed`. A custom `[Paths] users_dir` or a `log_file` outside `/etc/linuxcampam` and `/var/log/linuxcampam` needs a drop-in (`systemctl edit linuxcampam`) with `ReadWritePaths=<path>`. GPU nodes outside the DRM group (NVIDIA proprietary driver, AMD ROCm) need `DeviceAllow=<node> rw` lines in the same drop-in.
 - Re-enrollment note: If IR profiles were enrolled with frame averaging in bright ambient rooms, add a fresh profile (`sudo linuxcampam add <username>`). Use the label prompt to replace or supplement existing profiles. Note that ordinary training (`sudo linuxcampam train <username>`) blends new captures into existing embeddings rather than replacing them.
+- **Breaking (`ir_emitter_path`)**: The daemon refuses to start when `[Paths] ir_emitter_path` contains a character other than letters, digits and `/ . _ -`. Such a path was accepted before and then refused at every capture, with a log line only.
 
 ### Fixed
 

@@ -229,6 +229,23 @@ TEST_F(ConfigParsingTest, NegativeMinUidIsRejected) {
   EXPECT_FALSE(loadStream(input));
 }
 
+TEST_F(ConfigParsingTest, EmitterPathMustHaveExecutablePathSyntax) {
+  // The same rule that the camera applies before it starts the emitter. A
+  // path that fails it must stop the load, not every later capture.
+  for (const std::string value :
+       {"/opt/my tools/emitter", "/opt/c++/emitter", "/opt/$dir/emitter",
+        "\"/opt/emitter;id\""}) {
+    SCOPED_TRACE(value);
+    std::istringstream input("[Paths]\nir_emitter_path=" + value + "\n");
+    EXPECT_FALSE(loadStream(input));
+  }
+
+  // The file does not have to exist: the tool may be installed later.
+  loadConfig("[Paths]\nir_emitter_path=/opt/linuxcampam-test/no-such-emitter\n");
+  EXPECT_EQ(config.ir_emitter_path.string(),
+            "/opt/linuxcampam-test/no-such-emitter");
+}
+
 TEST_F(ConfigParsingTest, PerformanceSettings) {
   loadConfig(R"(
 [Performance]

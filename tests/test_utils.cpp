@@ -113,6 +113,43 @@ TEST(UtilsTest, GetIrEmitterVersionRejectsUnsafeOrMissingPaths) {
           .empty());
 }
 
+TEST(UtilsTest, ExecutablePathSyntaxAllowsOnlyPlainCharacters) {
+  EXPECT_TRUE(linuxcampam::hasSafeExecutablePathSyntax(
+      "/usr/local/bin/linux-enable-ir-emitter"));
+  EXPECT_TRUE(
+      linuxcampam::hasSafeExecutablePathSyntax("/opt/tool_1.2/bin/emitter"));
+
+  for (const std::string path :
+       {"", "relative/emitter", "/opt/../bin/emitter", "/opt/my tools/emitter",
+        "/opt/c++/emitter", "/bin/true;id", "/opt/$HOME/emitter",
+        "/opt/emitter\n", "/opt/'emitter'"}) {
+    SCOPED_TRACE(path);
+    EXPECT_FALSE(linuxcampam::hasSafeExecutablePathSyntax(path));
+  }
+}
+
+TEST(UtilsTest, SafeExecutablePathNeedsTheSyntaxAndAnExecutableFile) {
+  TempScriptDir tmp("linuxcampam-exec-path");
+  ASSERT_FALSE(tmp.dir.empty());
+
+  const fs::path good = tmp.writeScript("emitter", "#!/bin/sh\nexit 0\n");
+  EXPECT_TRUE(linuxcampam::isSafeExecutablePath(good.string()));
+
+  // These files exist and are executable, so only the character rule
+  // refuses them.
+  const fs::path plus = tmp.writeScript("emit+ter", "#!/bin/sh\nexit 0\n");
+  EXPECT_FALSE(linuxcampam::isSafeExecutablePath(plus.string()));
+  const fs::path spaced = tmp.writeScript("emit ter", "#!/bin/sh\nexit 0\n");
+  EXPECT_FALSE(linuxcampam::isSafeExecutablePath(spaced.string()));
+
+  const fs::path non_exec =
+      tmp.writeScript("plain", "#!/bin/sh\nexit 0\n", 0644);
+  EXPECT_FALSE(linuxcampam::isSafeExecutablePath(non_exec.string()));
+  EXPECT_FALSE(
+      linuxcampam::isSafeExecutablePath((tmp.dir / "missing").string()));
+  EXPECT_FALSE(linuxcampam::isSafeExecutablePath(tmp.dir.string()));
+}
+
 TEST(UtilsTest, GetIrEmitterVersionTimesOutAndReapsProcessGroup) {
   SubreaperGuard subreaper;
   if (!subreaper.active) {
