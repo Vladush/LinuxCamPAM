@@ -14,6 +14,7 @@
 #include <memory>
 #include <security/pam_ext.h>
 #include <security/pam_modules.h>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <strings.h>
@@ -213,6 +214,23 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
       }
     }
 
+    // Build the request before the user is asked anything. A name that the
+    // protocol cannot carry (a space, a control character) is left to the
+    // other PAM modules: the prompt would promise a face login that cannot
+    // happen.
+    std::string reqStr;
+    try {
+      const linuxcampam::protocol::Request req{
+          linuxcampam::protocol::Command::AUTH_REQUEST, {user}};
+      reqStr = req.serialize();
+    } catch (const std::invalid_argument &) {
+      pam_syslog(pamh, LOG_INFO,
+                 "Skipping face auth for %s: the name cannot be sent to "
+                 "linuxcampamd",
+                 user);
+      return PAM_IGNORE;
+    }
+
     // Create a socket to the authentication service
     if (flags & PAM_SILENT) {
       // If Silent, just debug log the version.
@@ -270,11 +288,6 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
                  errno_message(errno).c_str());
       return PAM_AUTHINFO_UNAVAIL;
     }
-
-    // Use protocol to serialize request
-    linuxcampam::protocol::Request req{
-        linuxcampam::protocol::Command::AUTH_REQUEST, {user}};
-    std::string reqStr = req.serialize();
 
     if (!linuxcampam::protocol::send_message(sock.get(), reqStr, response_timeout_ms)) {
       pam_syslog(pamh, LOG_ERR, "Failed to send auth request: %s",
