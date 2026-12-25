@@ -202,10 +202,13 @@ void Camera::triggerIrEmitter() {
     setup_err =
         linuxcampam::spawn::addCloseFrom(actions.get(), STDERR_FILENO + 1);
   }
-  if (setup_err == 0) {
+  // With a process group of its own the whole emitter can be killed at the
+  // timeout. Without one it stays in the group of this process, and whoever
+  // kills that group (the supervisor of the verification worker) ends it too.
+  if (setup_err == 0 && ir_emitter_own_process_group_) {
     setup_err = posix_spawnattr_setflags(attr.get(), POSIX_SPAWN_SETPGROUP);
   }
-  if (setup_err == 0) {
+  if (setup_err == 0 && ir_emitter_own_process_group_) {
     setup_err = posix_spawnattr_setpgroup(attr.get(), 0);
   }
   if (setup_err != 0) {
@@ -224,6 +227,8 @@ void Camera::triggerIrEmitter() {
 
   if (status == 0 && pid > 0) {
     const int ir_timeout_ms = ir_emitter_timeout_ms_;
+    // In the group of this process only the emitter itself may be killed.
+    const pid_t kill_target = ir_emitter_own_process_group_ ? -pid : pid;
     int wait_status = 0;
 
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
@@ -245,8 +250,8 @@ void Camera::triggerIrEmitter() {
         ret = poll(&pfd, 1, remaining);
       }
       if (ret == 0) {
-        log_error("[Camera] IR emitter timed out; killing process group.");
-        (void)kill(-pid, SIGKILL);
+        log_error("[Camera] IR emitter timed out; killing it.");
+        (void)kill(kill_target, SIGKILL);
       }
       while (waitpid(pid, &wait_status, 0) == -1 && errno == EINTR) {}
     } else {
@@ -275,8 +280,8 @@ void Camera::triggerIrEmitter() {
             std::chrono::milliseconds(std::min(remaining, POLL_INTERVAL_MS)));
       }
       if (!exited) {
-        log_error("[Camera] IR emitter timed out; killing process group.");
-        (void)kill(-pid, SIGKILL);
+        log_error("[Camera] IR emitter timed out; killing it.");
+        (void)kill(kill_target, SIGKILL);
         while (waitpid(pid, &wait_status, 0) == -1 && errno == EINTR) {}
       }
     }

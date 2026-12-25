@@ -78,6 +78,18 @@ public:
     }
   }
 
+  // False for the verification worker: the emitter then stays in the process
+  // group of the worker, so the supervisor, which kills that group at the
+  // deadline, also ends a hanging emitter. True (the default) gives the
+  // emitter a group of its own.
+  // Limit of false: when the emitter runs into its own timeout first (only
+  // with a verification deadline above that timeout), the emitter process
+  // alone is killed. Processes that it started stay until the supervisor
+  // next stops the worker.
+  void setIrEmitterOwnProcessGroup(bool own_group) {
+    ir_emitter_own_process_group_ = own_group;
+  }
+
 private:
   std::string raw_device_path_;
   std::string device_path;
@@ -85,6 +97,7 @@ private:
   bool is_ir_camera = false;
   bool supports_manual_exposure_ = false;
   int ir_emitter_timeout_ms_ = linuxcampam::IR_EMITTER_TRIGGER_TIMEOUT_MS;
+  bool ir_emitter_own_process_group_ = true;
   SessionFactory session_factory_;
   DeviceResolver device_resolver_;
 

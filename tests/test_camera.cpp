@@ -2,6 +2,7 @@
 #include "../src/service/camera_frames.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 using namespace linuxcampam;
@@ -171,6 +173,120 @@ TEST_F(CameraTest, TriggerIrEmitterGivesTheEmitterNoInheritedDescriptors) {
     in >> result;
   }
   EXPECT_EQ(result, "clean");
+}
+
+TEST_F(CameraTest, TriggerIrEmitterCanKeepTheEmitterInTheGroupOfTheCaller) {
+  std::string tmpl = "/tmp/linuxcampam-irgrp-XXXXXX";
+  char *created = mkdtemp(tmpl.data());
+  ASSERT_NE(created, nullptr);
+  const fs::path tmp_dir(created);
+  struct CleanupDir {
+    fs::path dir;
+    ~CleanupDir() {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+    }
+    CleanupDir(const CleanupDir &) = delete;
+    CleanupDir &operator=(const CleanupDir &) = delete;
+    CleanupDir(CleanupDir &&) = delete;
+    CleanupDir &operator=(CleanupDir &&) = delete;
+  } cleanup{tmp_dir};
+
+  // The script reports its process ID and its process group, the fifth field
+  // of /proc/<pid>/stat. Only shell builtins are used. A subshell reads the
+  // file: user-mode QEMU, which runs the tests of some architectures, gives a
+  // process a made-up stat file of itself, with 0 as the group.
+  const fs::path report = tmp_dir / "ids.txt";
+  const fs::path script = tmp_dir / "pgrp.sh";
+  {
+    std::ofstream f(script);
+    f << "#!/bin/sh\n"
+      << "(\n"
+      << "  read -r _pid _comm _state _ppid pgrp _rest < /proc/$$/stat\n"
+      << "  echo \"$$ $pgrp\" > '" << report.string() << "'\n"
+      << ")\n"
+      << ":\n";
+  }
+  ASSERT_EQ(chmod(script.c_str(), 0755), 0);
+
+  const auto run = [&](bool own_group) {
+    std::error_code ec;
+    fs::remove(report, ec);
+    Camera cam("/dev/video0", true, script);
+    cam.setIrEmitterOwnProcessGroup(own_group);
+    cam.triggerIrEmitter();
+    std::pair<pid_t, pid_t> ids{-1, -1};
+    std::ifstream in(report);
+    in >> ids.first >> ids.second;
+    return ids;
+  };
+
+  // The default: a group of its own, which the camera kills as a whole.
+  const auto own = run(true);
+  ASSERT_GT(own.first, 0);
+  EXPECT_EQ(own.second, own.first);
+
+  // For the verification worker: the group of the caller. The supervisor
+  // kills that group at the deadline, and with it a hanging emitter.
+  const auto shared = run(false);
+  ASSERT_GT(shared.first, 0);
+  EXPECT_EQ(shared.second, getpgrp());
+  EXPECT_NE(shared.second, shared.first);
+}
+
+TEST_F(CameraTest, TimeoutInTheGroupOfTheCallerKillsOnlyTheEmitter) {
+  std::string tmpl = "/tmp/linuxcampam-irgrpkill-XXXXXX";
+  char *created = mkdtemp(tmpl.data());
+  ASSERT_NE(created, nullptr);
+  const fs::path tmp_dir(created);
+  struct CleanupDir {
+    fs::path dir;
+    ~CleanupDir() {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+    }
+    CleanupDir(const CleanupDir &) = delete;
+    CleanupDir &operator=(const CleanupDir &) = delete;
+    CleanupDir(CleanupDir &&) = delete;
+    CleanupDir &operator=(CleanupDir &&) = delete;
+  } cleanup{tmp_dir};
+
+  const fs::path pid_file = tmp_dir / "emitter.pid";
+  const fs::path script = tmp_dir / "hang.sh";
+  {
+    std::ofstream f(script);
+    f << "#!/bin/sh\n"
+      << "echo $$ > '" << pid_file.string() << "'\n"
+      << "exec sleep 30\n";
+  }
+  ASSERT_EQ(chmod(script.c_str(), 0755), 0);
+
+  constexpr int kShortTriggerTimeoutMs = 150;
+  constexpr auto kMaxTriggerElapsed = std::chrono::milliseconds(800);
+
+  Camera cam("/dev/video0", true, script);
+  cam.setIrEmitterOwnProcessGroup(false);
+  cam.setIrEmitterTimeoutMs(kShortTriggerTimeoutMs);
+
+  // The emitter is in the group of this test. A kill of the group would end
+  // the test; a kill of a group named after the emitter would reach nobody,
+  // and the call would wait for the 30 seconds of the script.
+  const auto start = std::chrono::steady_clock::now();
+  cam.triggerIrEmitter();
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+  EXPECT_LT(elapsed, kMaxTriggerElapsed);
+
+  pid_t emitter = -1;
+  {
+    std::ifstream pf(pid_file);
+    pf >> emitter;
+  }
+  ASSERT_GT(emitter, 0);
+  // Killed and collected: it is no child of this process any more.
+  int status = 0;
+  errno = 0;
+  EXPECT_EQ(waitpid(emitter, &status, WNOHANG), -1);
+  EXPECT_EQ(errno, ECHILD);
 }
 
 namespace {

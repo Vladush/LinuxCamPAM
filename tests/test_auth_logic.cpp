@@ -3,10 +3,13 @@
 #include "service/icamera.hpp"
 
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
+#include <utility>
 #include "json.hpp"
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -153,6 +156,11 @@ public:
                               Configuration::CameraDefinition def) {
     engine.active_cameras.push_back({std::move(cam), std::move(def)});
   }
+  static ICamera *firstCamera(AuthEngine &engine) {
+    return engine.active_cameras.empty()
+               ? nullptr
+               : engine.active_cameras.front().cam.get();
+  }
 
   std::unique_ptr<AuthEngine> auth_engine;
 };
@@ -213,6 +221,95 @@ TEST_F(AuthEngineTest, HandlesEmptyFramesGracefully) {
 
   AuthResult res = auth_engine->verifyUserWithDetails("user_empty_frame");
   EXPECT_FALSE(res.success);
+}
+
+TEST_F(AuthEngineTest, EngineOfTheWorkerKeepsTheEmitterInTheGroupOfTheWorker) {
+  std::string tmpl = "/tmp/linuxcampam-engine-emitter-XXXXXX";
+  char *created = mkdtemp(tmpl.data());
+  ASSERT_NE(created, nullptr);
+  const fs::path tmp_dir(created);
+  struct CleanupDir {
+    fs::path dir;
+    ~CleanupDir() {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+    }
+    CleanupDir(const CleanupDir &) = delete;
+    CleanupDir &operator=(const CleanupDir &) = delete;
+    CleanupDir(CleanupDir &&) = delete;
+    CleanupDir &operator=(CleanupDir &&) = delete;
+  } cleanup{tmp_dir};
+
+  // Asked for its version, the script leaves a marker. Asked to run, it
+  // reports its process ID and its process group, the fifth field of
+  // /proc/<pid>/stat. A subshell reads the file: user-mode QEMU, which runs
+  // the tests of some architectures, gives a process a made-up stat file of
+  // itself, with 0 as the group.
+  const fs::path marker = tmp_dir / "version_asked";
+  const fs::path report = tmp_dir / "ids.txt";
+  const fs::path script = tmp_dir / "emitter.sh";
+  {
+    std::ofstream f(script);
+    f << "#!/bin/sh\n"
+      << "if [ \"$1\" = \"-V\" ]; then\n"
+      << "  echo asked > '" << marker.string() << "'\n"
+      << "  echo 6.1.2\n"
+      << "  exit 0\n"
+      << "fi\n"
+      << "(\n"
+      << "  read -r _pid _comm _state _ppid pgrp _rest < /proc/$$/stat\n"
+      << "  echo \"$$ $pgrp\" > '" << report.string() << "'\n"
+      << ")\n"
+      << ":\n";
+  }
+  ASSERT_EQ(chmod(script.c_str(), 0755), 0);
+
+  const std::string config_path = (tmp_dir / "config.ini").string();
+  {
+    std::ofstream cfg(config_path);
+    cfg << "[Paths]\n"
+        << "users_dir=/tmp/linuxcampam_test_users\n"
+        << "ir_emitter_path=" << script.string() << "\n\n"
+        << "[Cameras]\nnames=ir_cam\n\n"
+        << "[Camera.ir_cam]\npath=/dev/video0\ntype=ir\n";
+  }
+
+  const auto emitter_ids = [&](AuthEngine &engine) {
+    std::pair<pid_t, pid_t> ids{-1, -1};
+    ICamera *camera = firstCamera(engine);
+    if (camera != nullptr) {
+      camera->triggerIrEmitter();
+      std::ifstream in(report);
+      in >> ids.first >> ids.second;
+    }
+    return ids;
+  };
+
+  // The daemon: the version goes to its log, and the emitter gets a process
+  // group of its own.
+  {
+    AuthEngine daemon_engine;
+    ASSERT_TRUE(daemon_engine.init(config_path, false));
+    EXPECT_TRUE(fs::exists(marker));
+    const auto ids = emitter_ids(daemon_engine);
+    ASSERT_GT(ids.first, 0);
+    EXPECT_EQ(ids.second, ids.first);
+  }
+  fs::remove(marker);
+  fs::remove(report);
+
+  // The verification worker: no helper outside its process group. The
+  // supervisor kills that group at the deadline.
+  {
+    AuthEngine worker_engine;
+    worker_engine.setHelpersShareProcessGroup(true);
+    ASSERT_TRUE(worker_engine.init(config_path, false));
+    EXPECT_FALSE(fs::exists(marker));
+    const auto ids = emitter_ids(worker_engine);
+    ASSERT_GT(ids.first, 0);
+    EXPECT_EQ(ids.second, getpgrp());
+    EXPECT_NE(ids.second, ids.first);
+  }
 }
 
 TEST_F(AuthEngineTest, ResilientToBadModelPaths) {

@@ -236,8 +236,10 @@ inline std::string getModelVersion(const fs::path &model_path) {
 // Tests can override this later using setCameraFactory().
 AuthEngine::AuthEngine() {
   camera_factory_ = [this](const Configuration::CameraDefinition &def) {
-    return std::make_unique<Camera>(def.path, def.type == "ir",
-                                    config.ir_emitter_path.string());
+    auto camera = std::make_unique<Camera>(def.path, def.type == "ir",
+                                           config.ir_emitter_path.string());
+    camera->setIrEmitterOwnProcessGroup(!helpers_share_process_group_);
+    return camera;
   };
 }
 void AuthEngine::setCameraFactory(CameraFactory factory) {
@@ -294,7 +296,9 @@ void AuthEngine::initializeActiveCameras() {
           ac.config = def; // Copy config
           log_info("Initializing Camera: " + def.id + " (" + def.type +
                    ") at " + def.path);
-          if (def.type == "ir") {
+          // The version is for the log only, and the daemon logs it. In the
+          // worker it would be a helper that the supervisor cannot end.
+          if (def.type == "ir" && !helpers_share_process_group_) {
             std::string ir_ver = linuxcampam::getIREmitterVersion(
                 config.ir_emitter_path.string());
             if (!ir_ver.empty()) {

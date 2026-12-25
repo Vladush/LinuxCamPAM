@@ -47,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Auth Integrity**: Credential lockouts reset after expiry, hardware/timeout failures no longer trip credential lockout, zero-norm embeddings are rejected, and partial enrollment state is validated before promotion.
 - **PAM and IPC**: Exact `AUTH_SUCCESS` matching, `EINTR`/timeout handling, frame-size caps, and async-signal-safe shutdown.
 - **Systemd and CI**: Added a sandboxed generated unit, ASan/UBSan and clang-tidy jobs, and checksummed release assets.
+- **Hanging IR emitter**: In the verification worker the IR emitter now stays in the process group of the worker, so the daemon ends it together with a timed-out worker. Before, the emitter had a group of its own with a timeout of five seconds, longer than the default deadline of three, and a hanging emitter stayed behind. The worker also no longer asks the emitter for its version.
 
 ### Docs
 

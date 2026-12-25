@@ -117,6 +117,9 @@ static int verification_worker(const char *config_path, std::string_view supervi
       std::to_string(getppid()) != supervisor) return 1;
   if (fcntl(DeadlineWorker::CHANNEL_FD, F_SETFD, FD_CLOEXEC) < 0) return 1;
   AuthEngine engine;
+  // The supervisor ends this process by its process group. Keep the IR
+  // emitter in that group, so it cannot outlive a timed-out verification.
+  engine.setHelpersShareProcessGroup(true);
   if (!engine.init(config_path, false)) return 1;
   configure_logging(engine.getConfig());
   for (;;) {

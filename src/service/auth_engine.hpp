@@ -40,6 +40,11 @@ public:
   using VerificationRunner = std::function<AuthResult(std::string_view, bool)>;
   void setVerificationRunner(VerificationRunner runner) { verification_runner_ = std::move(runner); }
 
+  // For the verification worker; call it before init(). The IR emitter then
+  // stays in the process group of this process, so the supervisor, which
+  // kills that group at the deadline, also ends a hanging emitter.
+  void setHelpersShareProcessGroup(bool share) { helpers_share_process_group_ = share; }
+
   // Operations
   [[nodiscard]] bool verifyUser(std::string_view username);
   // diagnostic selects the CLI-style log lines and image names only; the
@@ -94,6 +99,7 @@ private:
   Configuration config;
   CameraFactory camera_factory_;
   VerificationRunner verification_runner_;
+  bool helpers_share_process_group_ = false;
   AuthResult verifyAndLog(std::string_view username, bool diagnostic);
 
   cv::Ptr<cv::FaceDetectorYN> detector;
