@@ -3,6 +3,7 @@
 #include "ipc_protocol.hpp"
 #include "logger.hpp"
 
+#include <algorithm>
 #include <exception>
 #include <string_view>
 #include <vector>
@@ -22,7 +23,55 @@ std::string joinTailArgs(const std::vector<std::string> &args, size_t start_idx,
   }
   return joined;
 }
+
+const char *const kPausedReason = "Paused after failed captures";
+
+// Keeps the pause of a user in step with a verification that has just ended.
+void noteVerificationResult(RequestContext &context, const std::string &user,
+                            const AuthResult &result) {
+  switch (classifyAuthFailure(result)) {
+  case AuthFailureKind::Capture:
+    context.capture_backoff.recordFailure(user, context.now());
+    break;
+  case AuthFailureKind::None:
+  case AuthFailureKind::Credential:
+    context.capture_backoff.clear(user);
+    break;
+  case AuthFailureKind::NotAttempted:
+    break;
+  }
+}
 } // namespace
+
+bool CaptureFailureBackoff::paused(const std::string &user,
+                                   Clock::time_point when) {
+  std::scoped_lock lock(mutex_);
+  const auto it = states_.find(user);
+  return it != states_.end() && when < it->second.until;
+}
+
+void CaptureFailureBackoff::recordFailure(const std::string &user,
+                                          Clock::time_point when) {
+  std::scoped_lock lock(mutex_);
+  // Forget every user whose last pause ended long ago. This also keeps the
+  // map small.
+  for (auto it = states_.begin(); it != states_.end();) {
+    if (when - it->second.until >= kForgetAfter) {
+      it = states_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  State &state = states_[user];
+  state.until = when + state.next_pause;
+  state.next_pause =
+      std::min<Clock::duration>(state.next_pause * 2, kMaxPause);
+}
+
+void CaptureFailureBackoff::clear(const std::string &user) {
+  std::scoped_lock lock(mutex_);
+  states_.erase(user);
+}
 
 bool RequestRateLimiter::allow(uid_t uid, Clock::time_point when) {
   if (uid == 0) return true;
@@ -95,8 +144,15 @@ std::string handleRequest(const std::string &request, uid_t caller_uid,
         break;
       }
 
-      bool success = engine.verifyUser(req.args.front());
-      response = success ? "AUTH_SUCCESS" : "AUTH_FAIL";
+      const std::string &user = req.args.front();
+      if (context.capture_backoff.paused(user, context.now())) {
+        response = std::string("AUTH_FAIL: ") + kPausedReason;
+        log_warn("Authentication refused: pause after failed captures.");
+        break;
+      }
+      const AuthResult result = engine.verifyUserWithDetails(user, false);
+      noteVerificationResult(context, user, result);
+      response = result.success ? "AUTH_SUCCESS" : "AUTH_FAIL";
       break;
     }
     case Command::ADD_USER: {
@@ -147,8 +203,13 @@ std::string handleRequest(const std::string &request, uid_t caller_uid,
           response = "ERROR Permission Denied";
           break;
         }
+        if (context.capture_backoff.paused(user, context.now())) {
+          response = std::string("HW_OK | AUTH_FAIL: ") + kPausedReason;
+          break;
+        }
         log_info("Testing Auth for user: " + user);
         AuthResult result = engine.verifyUserWithDetails(user);
+        noteVerificationResult(context, user, result);
         std::string hw_status = "HW_OK";
         std::string auth_status =
             result.success ? "AUTH_SUCCESS" : ("AUTH_FAIL: " + result.reason);

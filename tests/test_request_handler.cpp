@@ -18,8 +18,13 @@ constexpr uid_t kAlice = 1000;
 constexpr uid_t kBob = 1001;
 constexpr auto kOneMillisecond = std::chrono::milliseconds(1);
 constexpr auto kGap = linuxcampam::RequestRateLimiter::kMinRequestGap;
+constexpr auto kFirstPause = linuxcampam::CaptureFailureBackoff::kFirstPause;
+constexpr auto kMaxPause = linuxcampam::CaptureFailureBackoff::kMaxPause;
 const char *const kDenied = "ERROR Permission Denied";
 const char *const kRateLimited = "ERROR Rate limited";
+const char *const kPaused = "AUTH_FAIL: Paused after failed captures";
+const char *const kTestPaused =
+    "HW_OK | AUTH_FAIL: Paused after failed captures";
 
 // Removes the file again, also when an ASSERT ends the test early.
 struct TempFile {
@@ -48,9 +53,13 @@ protected:
     context.now = [this] { return fake_now; };
     engine.setVerificationRunner([this](std::string_view, bool) {
       ++verifications;
-      return AuthResult{true, "", 1.0F};
+      return next_result;
     });
   }
+
+  // The next verifications end without a comparison of a face.
+  void failCaptures() { next_result = {false, "Verification timeout", 0.0F}; }
+  void succeed() { next_result = {true, "", 1.0F}; }
 
   // Sends at the current fake time.
   std::string sendNow(const std::string &request, uid_t caller) {
@@ -69,6 +78,8 @@ protected:
   linuxcampam::RequestRateLimiter::Clock::time_point fake_now{
       std::chrono::hours(1)};
   int verifications = 0;
+  // What the runner answers.
+  AuthResult next_result{true, "", 1.0F};
 };
 
 TEST_F(RequestHandlerTest, SecondRequestInsideTheGapIsRefusedAndNotExecuted) {
@@ -191,4 +202,194 @@ TEST_F(RequestHandlerTest, SetLogLevelIsRootOnly) {
       before == LogLevel::DEBUG ? "SET_LOG_LEVEL INFO" : "SET_LOG_LEVEL DEBUG";
   EXPECT_EQ(send(other, kAlice), kDenied);
   EXPECT_EQ(Logger::getLevel(), before);
+}
+
+// --- Pause after failed captures ---
+// The requests come from root, as those of sudo and of login managers do, so
+// the rate limit does not take part.
+
+TEST_F(RequestHandlerTest, CaptureFailurePausesTheUserAndThePauseGrows) {
+  failCaptures();
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  EXPECT_EQ(verifications, 1);
+
+  // First pause: refused without a verification until it is over.
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), kPaused);
+  fake_now += kFirstPause - kOneMillisecond;
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), kPaused);
+  EXPECT_EQ(verifications, 1);
+  fake_now += kOneMillisecond;
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  EXPECT_EQ(verifications, 2);
+
+  // The second failure in a row doubles it.
+  fake_now += 2 * kFirstPause - kOneMillisecond;
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), kPaused);
+  EXPECT_EQ(verifications, 2);
+  fake_now += kOneMillisecond;
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  EXPECT_EQ(verifications, 3);
+}
+
+TEST_F(RequestHandlerTest, ThePauseStopsGrowingAtItsMaximum) {
+  constexpr int kManyFailures = 10;
+  failCaptures();
+  for (int i = 0; i < kManyFailures; ++i) {
+    EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+    // Every pause is over after this time.
+    fake_now += kMaxPause;
+  }
+  EXPECT_EQ(verifications, kManyFailures);
+
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  fake_now += kMaxPause - kOneMillisecond;
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), kPaused);
+  fake_now += kOneMillisecond;
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  EXPECT_EQ(verifications, kManyFailures + 2);
+}
+
+TEST_F(RequestHandlerTest, ThePauseIsPerUserAndEndsWithASuccess) {
+  failCaptures();
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), kPaused);
+  // Another user is not held up.
+  EXPECT_EQ(sendNow("AUTH_REQUEST bob", kRoot), "AUTH_FAIL");
+  EXPECT_EQ(verifications, 2);
+
+  // A second failure: the next pause of alice would be the doubled one.
+  fake_now += kFirstPause;
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  fake_now += 2 * kFirstPause;
+  succeed();
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_SUCCESS");
+
+  // After the success a failure starts with the first pause again.
+  failCaptures();
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  fake_now += kFirstPause;
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  EXPECT_EQ(verifications, 6);
+}
+
+TEST_F(RequestHandlerTest, OnlyCaptureFailuresStartAPause) {
+  // A frame without a face counts toward the lockout instead.
+  next_result = {false, "No face detected", 0.0F};
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  EXPECT_EQ(verifications, 2);
+
+  // No camera was used.
+  next_result = {false, "User not enrolled or corrupt data", 0.0F};
+  EXPECT_EQ(sendNow("AUTH_REQUEST bob", kRoot), "AUTH_FAIL");
+  EXPECT_EQ(sendNow("AUTH_REQUEST bob", kRoot), "AUTH_FAIL");
+  EXPECT_EQ(verifications, 4);
+
+  // The client went away, for example Ctrl-C at sudo: not a failed capture.
+  next_result = {false, "Client disconnected", 0.0F};
+  EXPECT_EQ(sendNow("AUTH_REQUEST bob", kRoot), "AUTH_FAIL");
+  EXPECT_EQ(sendNow("AUTH_REQUEST bob", kRoot), "AUTH_FAIL");
+  EXPECT_EQ(verifications, 6);
+}
+
+TEST_F(RequestHandlerTest, AComparedFaceEndsTheRowOfCaptureFailures) {
+  failCaptures();
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  fake_now += kFirstPause;
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  fake_now += 2 * kFirstPause;
+
+  // The camera gave a frame, although the face did not match.
+  next_result = {false, "Face mismatch (score: 0.100000)", 0.1F};
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+
+  failCaptures();
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  fake_now += kFirstPause;
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  EXPECT_EQ(verifications, 5);
+}
+
+TEST_F(RequestHandlerTest, ARowOfFailuresIsForgottenAfterAQuietTime) {
+  failCaptures();
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  fake_now += kFirstPause;
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+
+  // The doubled pause has ended, and then nothing happened for a long time.
+  fake_now +=
+      2 * kFirstPause + linuxcampam::CaptureFailureBackoff::kForgetAfter;
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  // The first pause again, not four times as long.
+  fake_now += kFirstPause;
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), "AUTH_FAIL");
+  EXPECT_EQ(verifications, 4);
+}
+
+TEST_F(RequestHandlerTest, TestAuthSharesThePauseAndNamesIt) {
+  failCaptures();
+  EXPECT_EQ(sendNow("TEST_AUTH alice", kRoot),
+            "HW_OK | AUTH_FAIL: Verification timeout");
+  EXPECT_EQ(sendNow("TEST_AUTH alice", kRoot), kTestPaused);
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kRoot), kPaused);
+  EXPECT_EQ(verifications, 1);
+}
+
+TEST_F(RequestHandlerTest, ThePauseAlsoHoldsForRequestsOfTheUserThemself) {
+  static_assert(kGap < kFirstPause,
+                "the second request must pass the rate limit inside the pause");
+  failCaptures();
+  EXPECT_EQ(send("AUTH_REQUEST alice", kAlice), "AUTH_FAIL");
+  EXPECT_EQ(send("AUTH_REQUEST alice", kAlice), kPaused);
+  EXPECT_EQ(verifications, 1);
+}
+
+TEST(ClassifyAuthFailureTest, SortsTheReasonsOfAVerification) {
+  EXPECT_EQ(classifyAuthFailure({true, "", 1.0F}), AuthFailureKind::None);
+
+  // These count toward the lockout.
+  for (const char *reason :
+       {"Face mismatch (score: 0.100000)", "No face detected",
+        "Authentication failed"}) {
+    EXPECT_EQ(classifyAuthFailure({false, reason, 0.0F}),
+              AuthFailureKind::Credential)
+        << reason;
+  }
+  // Says nothing about the camera.
+  for (const char *reason :
+       {"Invalid username", "User locked out",
+        "User not enrolled or corrupt data", "Client disconnected"}) {
+    EXPECT_EQ(classifyAuthFailure({false, reason, 0.0F}),
+              AuthFailureKind::NotAttempted)
+        << reason;
+  }
+  // Everything else starts a pause.
+  for (const char *reason :
+       {"Verification timeout", "Verification timeout or worker failure",
+        "Camera ir failed to capture", "Mandatory Camera ir too dark",
+        "No cameras participated", "Failed to load models",
+        "Proximity sensor reports no human present",
+        "Client disconnected late"}) {
+    EXPECT_EQ(classifyAuthFailure({false, reason, 0.0F}),
+              AuthFailureKind::Capture)
+        << reason;
+  }
+}
+
+TEST(ClassifyAuthFailureTest, AHangUpCountsOnlyLateInTheDeadline) {
+  using std::chrono::milliseconds;
+  constexpr milliseconds kDeadline{3000};
+  constexpr milliseconds kHalf{1500};
+  const auto kind = [&](milliseconds elapsed) {
+    return classifyAuthFailure(
+        {false, clientGoneReason(elapsed, kDeadline), 0.0F});
+  };
+
+  // Early, for example Ctrl-C at sudo: it says nothing about the camera.
+  EXPECT_EQ(kind(milliseconds{0}), AuthFailureKind::NotAttempted);
+  EXPECT_EQ(kind(kHalf - kOneMillisecond), AuthFailureKind::NotAttempted);
+  // From the middle of the deadline on it counts like a timeout. Otherwise a
+  // caller could hold the camera and hang up shortly before each deadline.
+  EXPECT_EQ(kind(kHalf), AuthFailureKind::Capture);
+  EXPECT_EQ(kind(kDeadline), AuthFailureKind::Capture);
 }

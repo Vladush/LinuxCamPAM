@@ -938,6 +938,30 @@ AuthResult AuthEngine::verifyUserWithDetails(std::string_view username,
   return verifyAndLog(username, diagnostic);
 }
 
+AuthFailureKind classifyAuthFailure(const AuthResult &result) {
+  if (result.success) {
+    return AuthFailureKind::None;
+  }
+  const std::string &reason = result.reason;
+  if (reason.find("Face mismatch") == 0 || reason == "No face detected" ||
+      reason == "Authentication failed") {
+    return AuthFailureKind::Credential;
+  }
+  if (reason == "Invalid username" || reason == "User locked out" ||
+      reason == "User not enrolled or corrupt data" ||
+      reason == "Client disconnected") {
+    return AuthFailureKind::NotAttempted;
+  }
+  return AuthFailureKind::Capture;
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+const char *clientGoneReason(std::chrono::milliseconds elapsed,
+                             std::chrono::milliseconds deadline) {
+  return elapsed * 2 < deadline ? "Client disconnected"
+                                : "Client disconnected late";
+}
+
 AuthResult AuthEngine::verifyAndLog(std::string_view username, bool diagnostic) {
   if (!linuxcampam::isValidUsername(username)) return {false, "Invalid username", 0.0f};
   if (isUserLockedOut(username)) return {false, "User locked out", 0.0f};
@@ -960,12 +984,9 @@ AuthResult AuthEngine::verifyAndLog(std::string_view username, bool diagnostic) 
     });
   }
   // Credential failures count toward lockout; hardware/timeouts/policy failures
-  // are handled by the per-UID request rate limiter in the daemon.
+  // are slowed down by CaptureFailureBackoff in the request handler.
   const bool credential_failure =
-      !result.success &&
-      (result.reason.find("Face mismatch") == 0 ||
-       result.reason == "No face detected" ||
-       result.reason == "Authentication failed");
+      classifyAuthFailure(result) == AuthFailureKind::Credential;
   if (result.success) {
     recordAuthAttempt(username, true);
   } else if (credential_failure) {

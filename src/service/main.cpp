@@ -246,10 +246,23 @@ int main(int argc, const char *const argv[]) {
   engine.setVerificationRunner([&](std::string_view user, bool diagnostic) -> AuthResult {
     json request = {{"user", user}, {"diagnostic", diagnostic},
                     {"log_level", static_cast<int>(Logger::getLevel())}};
-    auto response = verification.request(request.dump(),
-                                         std::chrono::milliseconds(cfg.timeout_ms),
+    const auto deadline = std::chrono::milliseconds(cfg.timeout_ms);
+    const auto started = std::chrono::steady_clock::now();
+    auto response = verification.request(request.dump(), deadline,
                                          active_client.load());
-    if (!response) return {false, "Verification timeout or worker failure", 0.0f};
+    if (!response) {
+      // A client that went away gets a reason of its own. Early (Ctrl-C at
+      // sudo) it is not a failed capture and starts no pause for the user;
+      // late in the deadline it counts like a timeout.
+      pollfd client{active_client.load(), POLLRDHUP, 0};
+      if (client.fd >= 0 && poll(&client, 1, 0) > 0 && client.revents != 0) {
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started);
+        return {false, clientGoneReason(elapsed, deadline), 0.0f};
+      }
+      return {false, "Verification timeout or worker failure", 0.0f};
+    }
     auto result = json::parse(*response);
     // Recheck enforcement: a sensor failure during capture must revoke success too.
     if (cfg.proximity_enforce && !g_proximity_present.load())

@@ -4,6 +4,7 @@
 #include "icamera.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -22,6 +23,29 @@ struct AuthResult {
                       // detected", etc.
   float best_score = 0.0f;
 };
+
+// What the result of a verification means for the next request of the user.
+enum class AuthFailureKind : std::uint8_t {
+  None,         // The verification succeeded.
+  Credential,   // A usable frame did not show the enrolled face: no match, no
+                // face, or nothing enrolled for the camera. Counts toward the
+                // lockout.
+  NotAttempted, // Says nothing about the camera: invalid, locked out or not
+                // enrolled user, or the client went away early.
+  Capture,      // All other failures: timeout, camera or model failure, dark
+                // frame, camera policy, proximity re-check, a client that
+                // went away late (see clientGoneReason()).
+};
+[[nodiscard]] AuthFailureKind classifyAuthFailure(const AuthResult &result);
+
+// The reason for a verification that ended because its client went away,
+// `elapsed` after it started. In the first half of the deadline this says
+// nothing about the camera (Ctrl-C at sudo) and counts as NotAttempted. Later
+// it counts as Capture: otherwise a caller could hold the camera again and
+// again and hang up shortly before each deadline.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+[[nodiscard]] const char *clientGoneReason(std::chrono::milliseconds elapsed,
+                                           std::chrono::milliseconds deadline);
 
 class AuthEngine {
 public:
