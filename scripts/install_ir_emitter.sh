@@ -6,10 +6,33 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
-# Pin the upstream release tag; callers may supply an exact commit SHA.
-DEFAULT_VERSION="6.1.2"
-TARGET_VERSION="${1:-$DEFAULT_VERSION}"
+# linux-enable-ir-emitter 6.1.2. The commit is pinned, not the tag: a tag can
+# be moved, and what is fetched here is built and installed as root. A caller
+# may pass another full commit SHA of the same repository.
+DEFAULT_COMMIT="676a65bca12dc84af83679afd2470cf0a345c91f"
+TARGET_COMMIT="${1:-$DEFAULT_COMMIT}"
 UPSTREAM_URL="https://github.com/EmixamPP/linux-enable-ir-emitter.git"
+
+if ! [[ "$TARGET_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "Error: the version must be a full commit SHA (40 lowercase hex digits)."
+    echo "A tag or a branch name can be moved and is not accepted: $TARGET_COMMIT"
+    exit 1
+fi
+
+# Fetches exactly one commit into a new directory and refuses anything else.
+fetch_pinned_source() {
+    local url="$1" commit="$2" dir="$3"
+    local fetched
+    git init --quiet "$dir"
+    git -C "$dir" remote add origin "$url"
+    git -C "$dir" fetch --quiet --depth 1 origin "$commit"
+    git -C "$dir" checkout --quiet --detach FETCH_HEAD
+    fetched=$(git -C "$dir" rev-parse HEAD)
+    if [ "$fetched" != "$commit" ]; then
+        echo "Error: fetched commit $fetched is not the pinned commit $commit" >&2
+        return 1
+    fi
+}
 
 # All build state lives in a private, root-owned directory. Fixed /tmp paths
 # would let another local user plant files or binaries that root then runs.
@@ -24,7 +47,7 @@ apt-get install -y git pkg-config libssl-dev libclang-dev libv4l-dev \
     libargparse-dev cargo
 
 cd "$WORK_DIR"
-git clone --depth 1 --branch "$TARGET_VERSION" "$UPSTREAM_URL" src
+fetch_pinned_source "$UPSTREAM_URL" "$TARGET_COMMIT" src
 cd src
 
 if [ -f Cargo.toml ]; then
