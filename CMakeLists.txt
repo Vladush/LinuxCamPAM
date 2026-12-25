@@ -336,8 +336,11 @@ if(TARGET gtest)
     target_link_libraries(pam_fake_unix PRIVATE ${PAM_LIBRARY})
 
     add_executable(pam_integration_tests tests/pam_it/test_kde_flow.cpp)
+    # The test program defines getpwnam_r() for the PAM module that is loaded
+    # into it, so its symbols must be exported to that module.
+    set_target_properties(pam_integration_tests PROPERTIES ENABLE_EXPORTS ON)
     target_link_libraries(pam_integration_tests PRIVATE
-        gtest gtest_main ${PAM_LIBRARY} Threads::Threads)
+        gtest gtest_main ${PAM_LIBRARY} Threads::Threads ${CMAKE_DL_LIBS})
     target_compile_definitions(pam_integration_tests PRIVATE
         PAM_IT_DIR="${PAM_IT_DIR}")
     add_dependencies(pam_integration_tests

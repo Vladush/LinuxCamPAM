@@ -5,15 +5,64 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <pwd.h>
+#include <dlfcn.h>
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
 #include <thread>
 #include <atomic>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifndef PAM_IT_DIR
 #error "PAM_IT_DIR must be defined"
 #endif
+
+namespace {
+// Two users that exist only through the lookup below. The daemon can take the
+// name of the first. It cannot take the name of the second.
+constexpr const char *kLookupUser = "linuxcampam_it_user";
+constexpr const char *kSpaceUser = "john smith";
+} // namespace
+
+// The PAM module asks getpwnam_r() whether the user exists. The PAM library
+// loads the module into this process, and this program is searched first for
+// the function (it is linked with exported symbols), so the module calls the
+// one below. It knows the two names above, with the IDs of the user who runs
+// the tests, and passes every other name on to the C library.
+extern "C" int getpwnam_r(const char *name, struct passwd *pwd, char *buf,
+                          size_t buflen, struct passwd **result) {
+  using Lookup = int (*)(const char *, struct passwd *, char *, size_t,
+                         struct passwd **);
+  static const auto next_lookup =
+      reinterpret_cast<Lookup>(dlsym(RTLD_NEXT, "getpwnam_r")); // NOLINT
+  const std::string_view wanted(name);
+  if (wanted != kLookupUser && wanted != kSpaceUser) {
+    if (next_lookup == nullptr) {
+      *result = nullptr;
+      return ENOENT;
+    }
+    return next_lookup(name, pwd, buf, buflen, result);
+  }
+  if (wanted.size() + 1 > buflen) {
+    *result = nullptr;
+    return ERANGE;
+  }
+  static char empty[1] = {'\0'};
+  std::memcpy(buf, name, wanted.size() + 1);
+  *pwd = passwd{};
+  pwd->pw_name = buf;
+  pwd->pw_passwd = static_cast<char *>(empty);
+  pwd->pw_uid = getuid();
+  pwd->pw_gid = getgid();
+  pwd->pw_gecos = static_cast<char *>(empty);
+  pwd->pw_dir = static_cast<char *>(empty);
+  pwd->pw_shell = static_cast<char *>(empty);
+  *result = pwd;
+  return 0;
+}
 
 // We define our own start_confdir for Linux-PAM 1.4+
 extern "C" int pam_start_confdir(const char *service_name, const char *user,
@@ -24,6 +73,16 @@ struct ScriptedConversation {
   std::vector<std::string> responses;
   size_t index = 0;
   int prompts = 0;
+  // The text of every prompt, in order.
+  std::vector<std::string> prompt_texts{};
+
+  // True when one of the prompts contained this text.
+  bool saw_prompt(std::string_view part) const {
+    return std::any_of(prompt_texts.begin(), prompt_texts.end(),
+                       [part](const std::string &text) {
+                         return text.find(part) != std::string::npos;
+                       });
+  }
 
   static int conv(int num_msg, const struct pam_message **msg,
                   struct pam_response **resp, void *appdata_ptr) {
@@ -32,6 +91,7 @@ struct ScriptedConversation {
     for (int i = 0; i < num_msg; ++i) {
       if (msg[i]->msg_style == PAM_PROMPT_ECHO_OFF || msg[i]->msg_style == PAM_PROMPT_ECHO_ON) {
         self->prompts++;
+        self->prompt_texts.emplace_back(msg[i]->msg != nullptr ? msg[i]->msg : "");
         if (self->index < self->responses.size()) {
           const auto &r = self->responses.at(self->index++);
           if (r == "ABORT") {
@@ -137,12 +197,13 @@ protected:
     return pw ? pw->pw_name : "testuser";
   }
 
+  // user_name: the user to authenticate; empty for the user who runs the test.
   int run_pam(ScriptedConversation &conv_data, const char *service = "kde",
-              const char *ruser = nullptr) {
+              const char *ruser = nullptr, const std::string &user_name = "") {
     pam_handle_t *pamh = nullptr;
     struct pam_conv conv = {ScriptedConversation::conv, &conv_data};
     std::string confdir = std::string(PAM_IT_DIR) + "/etc";
-    const std::string user = current_user();
+    const std::string user = user_name.empty() ? current_user() : user_name;
 
     if (pam_start_confdir(service, user.c_str(), &conv, confdir.c_str(), &pamh) != PAM_SUCCESS) {
       return -1;
@@ -273,4 +334,32 @@ TEST_F(PamIntegrationTest, RequestFromTheSameUserStillUsesFace) {
   ScriptedConversation c{{"", "secret"}};
   EXPECT_EQ(run_pam(c, "kde", self.c_str()), PAM_SUCCESS);
   EXPECT_EQ(d.get_requests(), 1);
+}
+
+// --- A user name that the daemon cannot take ---
+
+TEST_F(PamIntegrationTest, UserOfTheTestLookupUsesFace) {
+  // The control for the next test. This user exists only in the lookup of
+  // this program. If the module did not use that lookup, it would not know
+  // the user and would never ask the daemon, and the next test would pass
+  // for the wrong reason.
+  write_config("single_enter");
+  FakeDaemon d;
+  ScriptedConversation c{{"", "secret"}};
+  EXPECT_EQ(run_pam(c, "kde", nullptr, kLookupUser), PAM_SUCCESS);
+  EXPECT_EQ(d.get_requests(), 1);
+  EXPECT_TRUE(c.saw_prompt("Press <Enter>"));
+}
+
+TEST_F(PamIntegrationTest, NameWithASpaceIsSkippedBeforeThePrompt) {
+  write_config("single_enter");
+  FakeDaemon d;
+  // The daemon cannot take this name. Only the password module asks: no
+  // prompt for a face login that cannot happen, and no request to the daemon.
+  ScriptedConversation c{{"secret"}};
+  EXPECT_EQ(run_pam(c, "kde", nullptr, kSpaceUser), PAM_SUCCESS);
+  EXPECT_EQ(d.get_requests(), 0);
+  EXPECT_EQ(c.prompts, 1);
+  EXPECT_FALSE(c.saw_prompt("Press <Enter>"));
+  EXPECT_EQ(last_kwallet_env, "password");
 }
