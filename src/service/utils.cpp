@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <linux/videodev2.h>
+#include <mutex>
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
@@ -233,6 +234,53 @@ void reapProcessGroup(pid_t pid) {
   while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
 }
 
+// The commands of execute_command_spawn() that were still running at their
+// deadline, oldest first. Each entry is a child that nobody has collected yet,
+// so its process ID cannot belong to another process.
+class RunningCommands {
+public:
+  // Forgets the commands that have ended since the last call.
+  void collectEnded() {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    forgetEnded();
+  }
+
+  // Keeps pid and returns true. Returns false when too many commands are
+  // still running: the caller then ends the new command. An older one is
+  // never ended here, because it may be the locker that holds the screen.
+  [[nodiscard]] bool tryAdd(pid_t pid) {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    forgetEnded();
+    if (pids_.size() >= linuxcampam::MAX_RUNNING_COMMANDS) {
+      return false;
+    }
+    pids_.push_back(pid);
+    return true;
+  }
+
+private:
+  void forgetEnded() {
+    pids_.erase(std::remove_if(pids_.begin(), pids_.end(), hasEnded),
+                pids_.end());
+  }
+
+  // Collects pid if it has ended. Also true when it is no child any more.
+  static bool hasEnded(pid_t pid) {
+    int status = 0;
+    pid_t waited = 0;
+    while ((waited = waitpid(pid, &status, WNOHANG)) < 0 && errno == EINTR) {}
+    return waited != 0;
+  }
+
+  std::mutex mutex_;
+  std::vector<pid_t> pids_;
+};
+
+RunningCommands &runningCommands() {
+  static RunningCommands commands;
+  return commands;
+}
+
 } // namespace
 
 bool hasSafeExecutablePathSyntax(std::string_view path) {
@@ -448,6 +496,8 @@ int execute_command_spawn(const std::string &command_line, int timeout_ms) {
   }
   if (args.empty()) return -1;
 
+  runningCommands().collectEnded();
+
   linuxcampam::spawn::SpawnFileActionsGuard actions;
   linuxcampam::spawn::SpawnAttrGuard attr;
   if (!actions.init() || !attr.init()) return -1;
@@ -492,8 +542,22 @@ int execute_command_spawn(const std::string &command_line, int timeout_ms) {
                         std::chrono::milliseconds(timeout_ms);
   int wait_status = 0;
   if (!waitForChildWithDeadline(pid, deadline, wait_status)) {
-    reapProcessGroup(pid);
-    return -1;
+    pid_t waited = 0;
+    while ((waited = waitpid(pid, &wait_status, WNOHANG)) < 0 &&
+           errno == EINTR) {}
+    if (waited == 0) {
+      // Still running. It is not killed: a screen locker that stays in the
+      // foreground would unlock the screen. A later call collects it.
+      if (runningCommands().tryAdd(pid)) {
+        return COMMAND_STILL_RUNNING;
+      }
+      // Too many are running already. Only this newest one is ended.
+      reapProcessGroup(pid);
+      return -1;
+    }
+    if (waited != pid) {
+      return -1;
+    }
   }
   return WIFEXITED(wait_status) ? WEXITSTATUS(wait_status) : -1;
 }

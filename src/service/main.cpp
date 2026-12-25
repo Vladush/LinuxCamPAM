@@ -273,7 +273,11 @@ int main(int argc, const char *const argv[]) {
   }, [&] {
     log_info("Walk-away deadline reached, locking screen...");
     const int status = linuxcampam::execute_command_spawn(cfg.lock_command);
-    if (status != 0) log_warn("Lock command failed: " + std::to_string(status));
+    if (status == linuxcampam::COMMAND_STILL_RUNNING) {
+      log_info("Lock command is still running; it is left running.");
+    } else if (status != 0) {
+      log_warn("Lock command failed: " + std::to_string(status));
+    }
   });
   std::optional<HardwareManager> hw_manager;
   SensorFactory sensor_factory;

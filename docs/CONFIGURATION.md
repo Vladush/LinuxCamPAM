@@ -134,7 +134,7 @@ lock_command = loginctl lock-sessions
 - **always_wake_on_presence_detected**: If `true` (default), automatically emits a wake event whenever the user's presence is newly detected. **Security Warning:** Enabling this allows "zero-interaction" unlocking, which is vulnerable to unintended walk-by unlocks. Note that physical coercion is an inherent risk to all biometrics regardless of this setting. See the [Threat Model](THREAT_MODEL_AND_RISK_ASSESSMENT.md) for details.
 - **wake_confidence_threshold / lock_confidence_threshold**: Confidence thresholds (0-100) to trigger wake or lock. Decoupling these prevents rapid toggling.
 - **lock_timeout_seconds**: Time in seconds the user must be absent before the `lock_command` is executed.
-- **lock_command**: The executable to run when locking.
+- **lock_command**: The executable to run when locking. The daemon waits up to 10 seconds for it. A command that is still running then is left running, so a screen locker that stays in the foreground keeps the screen locked; it ends when the service stops or restarts. At most eight such commands run at the same time; a further one is ended after its 10 seconds.
 
 > [!WARNING]
 > **Secure Execution:** For security reasons, the `lock_command` is executed directly via `posix_spawnp` (bypassing `/bin/sh`). Shell features such as pipes (`|`), redirects (`>`), `&&`, and variable expansion are **not supported**. Ensure your command is a simple binary path with standard arguments (e.g., `swaylock -f -c 000000`).

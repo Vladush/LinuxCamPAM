@@ -1,6 +1,7 @@
 #include "service/utils.hpp"
 #include "../src/common/spawn_guards.hpp"
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <fcntl.h>
 #include <filesystem>
@@ -74,6 +75,77 @@ struct SubreaperGuard {
   SubreaperGuard(SubreaperGuard &&) = delete;
   SubreaperGuard &operator=(SubreaperGuard &&) = delete;
 };
+
+// Kills the process groups of commands that a test left running.
+struct ProcessGroupKiller {
+  std::vector<pid_t> leaders;
+  ProcessGroupKiller() = default;
+  ~ProcessGroupKiller() {
+    for (const pid_t leader : leaders) {
+      if (leader > 0) {
+        (void)kill(-leader, SIGKILL);
+      }
+    }
+  }
+  ProcessGroupKiller(const ProcessGroupKiller &) = delete;
+  ProcessGroupKiller &operator=(const ProcessGroupKiller &) = delete;
+  ProcessGroupKiller(ProcessGroupKiller &&) = delete;
+  ProcessGroupKiller &operator=(ProcessGroupKiller &&) = delete;
+};
+
+constexpr auto kChildWait = std::chrono::seconds(2);
+
+// Reads the process IDs that a script wrote to path. Waits for them, because
+// the script may start later than the deadline of the command.
+std::vector<pid_t> waitForPids(const fs::path &path, size_t count) {
+  const auto until = std::chrono::steady_clock::now() + kChildWait;
+  std::vector<pid_t> pids;
+  while (true) {
+    pids.clear();
+    std::ifstream in(path);
+    pid_t pid = 0;
+    while (in >> pid) {
+      pids.push_back(pid);
+    }
+    if (pids.size() >= count || std::chrono::steady_clock::now() >= until) {
+      return pids;
+    }
+    std::this_thread::sleep_for(kPollStep);
+  }
+}
+
+// True while pid is a child of this process that has not ended. Does not
+// collect it.
+bool childStillRuns(pid_t pid) {
+  siginfo_t info{};
+  return waitid(P_PID, static_cast<id_t>(pid), &info,
+                WEXITED | WNOHANG | WNOWAIT) == 0 &&
+         info.si_pid == 0;
+}
+
+// Waits until the child pid has ended. Does not collect it.
+bool waitUntilEnded(pid_t pid) {
+  const auto until = std::chrono::steady_clock::now() + kChildWait;
+  while (std::chrono::steady_clock::now() < until) {
+    siginfo_t info{};
+    if (waitid(P_PID, static_cast<id_t>(pid), &info,
+               WEXITED | WNOHANG | WNOWAIT) != 0) {
+      return false;
+    }
+    if (info.si_pid == pid) {
+      return true;
+    }
+    std::this_thread::sleep_for(kPollStep);
+  }
+  return false;
+}
+
+// True when pid is no child of this process any more: it was collected.
+bool isCollected(pid_t pid) {
+  int status = 0;
+  errno = 0;
+  return waitpid(pid, &status, WNOHANG) == -1 && errno == ECHILD;
+}
 
 } // namespace
 
@@ -345,7 +417,7 @@ TEST(UtilsTest, ExecuteCommandSpawnRejectsMalformedCommandLines) {
   EXPECT_EQ(linuxcampam::execute_command_spawn("true", -1), -1);
 }
 
-TEST(UtilsTest, ExecuteCommandSpawnKillsTheProcessGroupAtTheDeadline) {
+TEST(UtilsTest, ExecuteCommandSpawnLeavesACommandRunningAtTheDeadline) {
   SubreaperGuard subreaper;
   if (!subreaper.active) {
     GTEST_SKIP() << "PR_SET_CHILD_SUBREAPER unavailable in this environment";
@@ -353,48 +425,121 @@ TEST(UtilsTest, ExecuteCommandSpawnKillsTheProcessGroupAtTheDeadline) {
 
   TempScriptDir tmp("linuxcampam-spawn-hang");
   ASSERT_FALSE(tmp.dir.empty());
-  const fs::path pid_file = tmp.dir / "grandchild.pid";
+  const fs::path pid_file = tmp.dir / "pids";
+  // Like a screen locker that stays in the foreground, with a child.
   const fs::path hang_script = tmp.writeScript(
       "hang_command",
       "#!/bin/sh\n"
       "sleep 30 &\n"
-      "echo $! > '" +
+      "echo \"$$ $!\" > '" +
           pid_file.string() +
           "'\n"
           "wait\n");
 
+  ProcessGroupKiller killer;
   const auto start = std::chrono::steady_clock::now();
   const int result = linuxcampam::execute_command_spawn(hang_script.string(),
                                                         kShortTimeoutMs);
   const auto elapsed = std::chrono::steady_clock::now() - start;
 
-  EXPECT_EQ(result, -1);
+  // The caller is not kept waiting, and it can tell this from a failure.
+  EXPECT_EQ(result, linuxcampam::COMMAND_STILL_RUNNING);
   EXPECT_LT(elapsed, kMaxTimeoutDuration);
 
-  pid_t grandchild = -1;
-  {
-    std::ifstream pf(pid_file);
-    pf >> grandchild;
-  }
-  ASSERT_GT(grandchild, 0);
+  const std::vector<pid_t> pids = waitForPids(pid_file, 2);
+  ASSERT_EQ(pids.size(), 2U);
+  const pid_t leader = pids.at(0);
+  const pid_t child = pids.at(1);
+  ASSERT_GT(leader, 0);
+  ASSERT_GT(child, 0);
+  killer.leaders.push_back(leader);
 
+  // Nothing was killed: a kill of the process group would end both.
+  EXPECT_TRUE(childStillRuns(leader));
+  EXPECT_EQ(kill(child, 0), 0);
+
+  // The command ends later (here the test ends it). The next command
+  // collects it, so no dead process stays behind.
+  ASSERT_EQ(kill(-leader, SIGKILL), 0);
+  ASSERT_TRUE(waitUntilEnded(leader));
+  // Once it is collected, its ID may belong to another process.
+  killer.leaders.clear();
+  EXPECT_EQ(linuxcampam::execute_command_spawn("true"), 0);
+  EXPECT_TRUE(isCollected(leader));
+
+  // The child of the command now belongs to this process.
   int status = 0;
   pid_t reaped = 0;
-  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  const auto until = std::chrono::steady_clock::now() + kChildWait;
   while (std::chrono::steady_clock::now() < until) {
-    reaped = waitpid(grandchild, &status, WNOHANG);
+    reaped = waitpid(child, &status, WNOHANG);
     if (reaped != 0) {
       break;
     }
     std::this_thread::sleep_for(kPollStep);
   }
-  EXPECT_EQ(reaped, grandchild);
-  if (reaped == 0) {
-    (void)kill(grandchild, SIGKILL);
-    (void)waitpid(grandchild, &status, 0);
+  EXPECT_EQ(reaped, child);
+}
+
+TEST(UtilsTest, ExecuteCommandSpawnEndsOnlyTheNewestOfTooManyCommands) {
+  constexpr int kTinyTimeoutMs = 20;
+  TempScriptDir tmp("linuxcampam-spawn-many");
+  ASSERT_FALSE(tmp.dir.empty());
+
+  // Writes its process ID and then stays, like a locker in the foreground.
+  const auto hang_script = [&tmp](const std::string &name,
+                                  const fs::path &pid_file) {
+    return tmp.writeScript(name, "#!/bin/sh\n"
+                                 "echo $$ > '" +
+                                     pid_file.string() +
+                                     "'\n"
+                                     "exec sleep 30\n");
+  };
+
+  ProcessGroupKiller killer;
+  for (size_t i = 0; i < linuxcampam::MAX_RUNNING_COMMANDS; ++i) {
+    const fs::path pid_file = tmp.dir / ("pid" + std::to_string(i));
+    const fs::path script = hang_script("hang" + std::to_string(i), pid_file);
+    ASSERT_EQ(
+        linuxcampam::execute_command_spawn(script.string(), kTinyTimeoutMs),
+        linuxcampam::COMMAND_STILL_RUNNING);
+    const std::vector<pid_t> written = waitForPids(pid_file, 1);
+    ASSERT_EQ(written.size(), 1U);
+    ASSERT_GT(written.front(), 0);
+    killer.leaders.push_back(written.front());
   }
-  EXPECT_TRUE(WIFSIGNALED(status));
-  EXPECT_EQ(WTERMSIG(status), SIGKILL);
+  const std::vector<pid_t> pids = killer.leaders;
+
+  // One more than allowed. It gets its deadline and is then ended, as every
+  // command was before. The deadline is long enough for it to write its ID.
+  const fs::path extra_pid_file = tmp.dir / "pid_extra";
+  const fs::path extra = hang_script("hang_extra", extra_pid_file);
+  EXPECT_EQ(linuxcampam::execute_command_spawn(extra.string(), kShortTimeoutMs),
+            -1);
+  const std::vector<pid_t> extra_pid = waitForPids(extra_pid_file, 1);
+  // Without an ID it was ended before it could write one.
+  if (!extra_pid.empty()) {
+    EXPECT_TRUE(isCollected(extra_pid.front()));
+  }
+
+  // None of the older ones was touched: one of them may hold the screen.
+  for (size_t i = 0; i < pids.size(); ++i) {
+    EXPECT_TRUE(childStillRuns(pids.at(i))) << "command " << i;
+  }
+
+  // The test ends them. The next command collects them all.
+  for (const pid_t pid : pids) {
+    (void)kill(-pid, SIGKILL);
+  }
+  for (size_t i = 0; i < pids.size(); ++i) {
+    EXPECT_TRUE(waitUntilEnded(pids.at(i))) << "command " << i;
+  }
+  // Once they are collected, their IDs may belong to other processes.
+  killer.leaders.clear();
+  EXPECT_EQ(linuxcampam::execute_command_spawn("true"), 0);
+  for (size_t i = 0; i < pids.size(); ++i) {
+    EXPECT_TRUE(isCollected(pids.at(i))) << "command " << i;
+  }
 }
 
 TEST(UtilsTest, ExecuteCommandSpawnGivesTheCommandNoInheritedDescriptors) {

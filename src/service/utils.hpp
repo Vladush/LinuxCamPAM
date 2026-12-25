@@ -79,7 +79,19 @@ enumerateCameras();
 poll_remaining_ms(std::chrono::steady_clock::time_point deadline,
                   std::chrono::steady_clock::time_point now);
 
-// Execute a shell-free command using posix_spawnp with a hard deadline.
+// execute_command_spawn() returns this for a command that was still running
+// at the deadline.
+inline constexpr int COMMAND_STILL_RUNNING = -2;
+// So many such commands may run at the same time. One more is killed at its
+// own deadline, and the older ones are left alone.
+inline constexpr size_t MAX_RUNNING_COMMANDS = 8;
+
+// Execute a shell-free command using posix_spawnp and wait for it up to the
+// deadline. Returns its exit status, the error number of the spawn when it
+// could not start, or -1 when the command line is not valid or the command
+// did not exit by itself. A command that is still running at the deadline is
+// not killed: a screen locker that stays in the foreground would unlock the
+// screen. It is collected when a later call finds that it has ended.
 [[nodiscard]] int execute_command_spawn(
     const std::string &command_line,
     int timeout_ms = linuxcampam::LOCK_COMMAND_TIMEOUT_MS);
