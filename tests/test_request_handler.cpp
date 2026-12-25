@@ -134,6 +134,14 @@ TEST_F(RequestHandlerTest, AuthRequestForAnotherUserNeverStartsAVerification) {
   EXPECT_EQ(verifications, 2);
 }
 
+TEST_F(RequestHandlerTest, AuthRequestWithMoreThanOneArgumentIsRefused) {
+  // A name with a space arrives as two arguments. Verifying only the first
+  // word would let the face of alice open the account "alice smith".
+  EXPECT_EQ(send("AUTH_REQUEST alice smith", kAlice), "AUTH_FAIL");
+  EXPECT_EQ(send("AUTH_REQUEST alice smith", kRoot), "AUTH_FAIL");
+  EXPECT_EQ(verifications, 0);
+}
+
 TEST_F(RequestHandlerTest, ProximityEnforcementRefusesWhenNobodyIsPresent) {
   const TempFile config("/tmp/linuxcampam_request_handler_proximity.ini");
   {

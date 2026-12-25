@@ -28,6 +28,16 @@ TEST(ProtocolTest, SerializeRequest) {
   EXPECT_EQ(req3.serialize(), "GET_VERSION");
 }
 
+TEST(ProtocolTest, SerializeRejectsASpaceInAnArgument) {
+  // The space separates the arguments, so "john smith" would arrive as two
+  // and the daemon would act on "john".
+  const Request one{Command::AUTH_REQUEST, {"john smith"}};
+  EXPECT_THROW((void)one.serialize(), std::invalid_argument);
+
+  const Request two{Command::TRAIN_USER, {"john", "work"}};
+  EXPECT_EQ(two.serialize(), "TRAIN_USER john work");
+}
+
 TEST(ProtocolTest, DeserializeRequest) {
   Request req = Request::deserialize("AUTH_REQUEST user1");
   EXPECT_EQ(req.cmd, Command::AUTH_REQUEST);

@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Enrollment requires root**: The daemon now rejects `ADD_USER`, `SET_LABEL`, `TRAIN_USER` and `TRAIN_NEW` from non-root callers. Previously only the CLI enforced this for `add`, and any user could enroll or refine a face on their own account through the socket. `linuxcampam train` now needs `sudo`.
 - **Release workflow**: Releases are only created from tag pushes in this repository, and the tag must point at the commit CI built. Previously a fork pull request from a branch named `v*` could publish its own build artifacts as a release.
 - **Installer temp files**: `linuxcampam-setup-config` and `install_ir_emitter.sh` no longer stage scripts or the Rust toolchain at fixed `/tmp` paths, which another local user could pre-create to run code as root.
+- **User names with a space**: The PAM module no longer sends a user name that contains a space, and the daemon refuses an `AUTH_REQUEST` with more than one argument. Previously only the first word was verified, so with a PAM service that runs as root (for example `sudo` or a login manager) the face of `john` could authenticate an account named `john smith`. Such an account now falls back to the password.
 
 ### Added
 

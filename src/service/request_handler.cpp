@@ -75,6 +75,13 @@ std::string handleRequest(const std::string &request, uid_t caller_uid,
     case Command::AUTH_REQUEST: {
       if (req.args.empty())
         break;
+      if (req.args.size() != 1) {
+        // The protocol splits on spaces, so a name with a space arrives as
+        // several arguments. Never verify only its first word.
+        response = "AUTH_FAIL";
+        log_warn("AUTH_REQUEST with more than one argument refused.");
+        break;
+      }
       if (!check_permission(req.args.front())) {
         // Enforce SO_PEERCRED validation. Unprivileged cross-user requests are dropped
         // to prevent local DoS attacks from tying up the camera hardware.

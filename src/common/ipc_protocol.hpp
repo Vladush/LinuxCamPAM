@@ -108,6 +108,11 @@ struct Request {
           })) {
         throw std::invalid_argument("IPC argument contains control characters");
       }
+      // The space separates the arguments: "john smith" would arrive as two,
+      // and the daemon would act on "john".
+      if (arg.find(' ') != std::string::npos) {
+        throw std::invalid_argument("IPC argument contains a space");
+      }
       out += " " + arg;
     }
     return out;
