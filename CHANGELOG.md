@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **KDE lock screen**: New `kde_lockscreen` setting (`auto`, `single_enter`, `legacy`). In `single_enter`, press Enter to scan; a recognized face unlocks without a second Enter. `auto` enables this when the KDE PAM stack contains a `pam_kwallet5.so` auth rule.
+- **Plasma 6.8 face service**: `kde-face`, the PAM service that Plasma 6.8 and later run next to the password prompt, is in the default `confirmation_exempt_services`. The configuration guide explains how to set it up (#89).
 - **`linuxcampam check-kde`**: Read-only report of the effective KDE lock-screen behavior; also available as `linuxcampam-setup-config --check-kde`.
 - **IR Camera Pipeline Fixes**: Adaptive bimodal clustering to separate strobed IR_ON and IR_OFF frames, preventing ambient frame contamination during averaging in supported bursts and failing closed on ambiguous bursts.
 - **Dynamic Device Validation**: Enforced character-device validation at open time; camera construction is now free of hardware device opens and ioctl queries.

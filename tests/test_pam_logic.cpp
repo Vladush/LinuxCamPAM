@@ -142,7 +142,7 @@ welcome_message = "Security"
 TEST_F(PamConfigTest, RequireConfirmationDefaults) {
   auto config = loadConfig("");
   EXPECT_TRUE(config.require_confirmation);
-  EXPECT_EQ(config.confirmation_exempt_services.size(), 10);
+  EXPECT_EQ(config.confirmation_exempt_services.size(), 11);
   EXPECT_EQ(config.confirmation_exempt_services.at(0), "gdm-password");
 }
 
@@ -230,7 +230,7 @@ kde_lockscreen = single_enter
 TEST_F(PamConfigTest, DefaultExemptListContents) {
   auto config = loadConfig("");
   const auto& list = config.confirmation_exempt_services;
-  ASSERT_EQ(list.size(), 10);
+  ASSERT_EQ(list.size(), 11);
   EXPECT_EQ(list.at(0), "gdm-password");
   EXPECT_EQ(list.at(1), "sddm");
   EXPECT_EQ(list.at(2), "lightdm");
@@ -240,7 +240,8 @@ TEST_F(PamConfigTest, DefaultExemptListContents) {
   EXPECT_EQ(list.at(6), "xscreensaver");
   EXPECT_EQ(list.at(7), "kscreenlocker");
   EXPECT_EQ(list.at(8), "kde");
-  EXPECT_EQ(list.at(9), "systemd-user");
+  EXPECT_EQ(list.at(9), "kde-face");
+  EXPECT_EQ(list.at(10), "systemd-user");
 }
 
 TEST_F(PamConfigTest, RejectsMalformedSyntax) {

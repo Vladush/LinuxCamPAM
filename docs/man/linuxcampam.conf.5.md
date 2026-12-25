@@ -81,7 +81,7 @@ The file is in standard INI format. Sections and keys are case-insensitive.
 
 **confirmation_exempt_services** = *LIST*
 :   Comma-separated list of PAM services that are exempt from the confirmation prompt. Typically, these are login managers and screen lockers where the user explicitly initiated the login process.
-    (Default: `gdm-password,sddm,lightdm,login,swaylock,i3lock,xscreensaver,kscreenlocker,kde,systemd-user`).
+    (Default: `gdm-password,sddm,lightdm,login,swaylock,i3lock,xscreensaver,kscreenlocker,kde,kde-face,systemd-user`).
 
 **kde_lockscreen** = *MODE*
 :   Controls how LinuxCamPAM bypasses KDE Plasma's secondary password prompt upon successful face authentication. Values: `auto` (detects if KWallet is present in the PAM stack and uses single_enter), `single_enter` (forces bypassing the KWallet prompt by injecting an empty password), `legacy` (KDE asks for a password normally).
