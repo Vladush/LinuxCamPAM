@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include "../src/common/device_validator.hpp"
+#include "../src/service/logger.hpp"
 #include "../src/service/utils.hpp"
 using json = nlohmann::json;
 
@@ -531,4 +532,26 @@ TEST(RateLimitingTest, ConfigParsing) {
 
   EXPECT_EQ(lockout_test::getLockoutAttempts(), kExpectedAttempts);
   EXPECT_EQ(lockout_test::getLockoutDuration(), kExpectedDuration);
+}
+
+// ============================================================================
+// LOG OUTPUT TESTS
+// ============================================================================
+
+TEST(LogSanitizationTest, ControlCharactersAreReplacedInLogOutput) {
+  // An escape sequence, a carriage return, a backspace or a tab in a logged
+  // name could hide or rewrite a line on a terminal.
+  const std::string message = std::string("login of ") + '\x1b' + "[2K" + '\r' +
+                              "root" + '\b' + '\t' + " ok";
+
+  // ERROR is never filtered by the log level and goes to stderr.
+  testing::internal::CaptureStderr();
+  Logger::log(LogLevel::ERROR, message);
+  const std::string output = testing::internal::GetCapturedStderr();
+
+  EXPECT_NE(output.find("login of ?[2K?root?? ok"), std::string::npos)
+      << "Output was: " << output;
+  for (const char c : {'\x1b', '\r', '\b', '\t'}) {
+    EXPECT_EQ(output.find(c), std::string::npos);
+  }
 }

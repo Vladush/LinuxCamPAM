@@ -55,6 +55,22 @@ TEST(ProtocolTest, DeserializeEdgeCases) {
   EXPECT_EQ(req2.cmd, Command::UNKNOWN);
 }
 
+TEST(ProtocolTest, SerializeRejectsControlCharacters) {
+  // A tab, a newline, a carriage return, an escape, a delete and a NUL: each
+  // could split the request or forge a line in a log.
+  const std::vector<std::string> arguments = {
+      "user\tname",
+      "user\nADD_USER evil",
+      "user\r",
+      std::string("user") + '\x1b' + "[2K",
+      std::string("user") + '\x7f',
+      std::string("user\0name", 9)};
+  for (const auto &argument : arguments) {
+    const Request req{Command::AUTH_REQUEST, {argument}};
+    EXPECT_THROW((void)req.serialize(), std::invalid_argument);
+  }
+}
+
 // The CLI derives its messages and its exit code from these checks.
 TEST(CliResultTest, OnlyExactSuccessRepliesCount) {
   using namespace linuxcampam::cli;

@@ -292,6 +292,23 @@ TEST_F(ConfigParsingTest, AuthenticationDeadlineMustBeBounded) {
   }
 }
 
+TEST_F(ConfigParsingTest, ThresholdsBelowTheMinimumAreRejected) {
+  for (const std::string text : {"[Auth]\nthreshold=0.19", "[Auth]\nthreshold=0",
+                                 "[General]\nthreshold=0.19",
+                                 "[Auth]\ndetection_threshold=0.09",
+                                 "[Auth]\ndetection_threshold=0",
+                                 "[General]\ndetection_threshold=0.09"}) {
+    SCOPED_TRACE(text);
+    std::istringstream input(text);
+    EXPECT_FALSE(loadStream(input));
+  }
+  // The minimum itself is still accepted.
+  loadConfig("[Auth]\nthreshold=0.2\ndetection_threshold=0.1\n");
+  EXPECT_FLOAT_EQ(config.threshold, linuxcampam::MIN_AUTH_THRESHOLD);
+  EXPECT_FLOAT_EQ(config.detection_threshold,
+                  linuxcampam::MIN_DETECTION_THRESHOLD);
+}
+
 TEST_F(ConfigParsingTest, AverageFramesMustBeBounded) {
   for (const std::string value : {"0", "-1", "16", "1000"}) {
     std::istringstream input_enroll("[Capture]\nenroll_average_frames=" + value);

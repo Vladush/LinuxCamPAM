@@ -283,6 +283,26 @@ TEST_F(AuthEngineTest, SetLabelReturnsFalseWithoutPendingData) {
   EXPECT_FALSE(auth_engine->setLabel("test_user", "new_label"));
 }
 
+TEST_F(AuthEngineTest, SetLabelIgnoresInvalidPendingEmbedding) {
+  ASSERT_TRUE(auth_engine->init("test_auth_config.ini", false));
+
+  // Right size but zero norm: only the validation of the pending data keeps
+  // it from becoming a stored embedding.
+  {
+    nlohmann::json user_data = {
+        {"_pending_rgb", std::vector<float>(MOCK_EMBEDDING_SIZE, 0.0f)}};
+    std::ofstream user_file("/tmp/linuxcampam_test_users/pending_user.json");
+    user_file << user_data;
+  }
+
+  EXPECT_FALSE(auth_engine->setLabel("pending_user", "my_label"));
+
+  std::ifstream verify_file("/tmp/linuxcampam_test_users/pending_user.json");
+  nlohmann::json j;
+  verify_file >> j;
+  EXPECT_FALSE(j.contains("embeddings_rgb"));
+}
+
 // --- removeEmbedding tests ---
 
 TEST_F(AuthEngineTest, RemoveEmbeddingDeletesCorrectLabel) {
@@ -762,6 +782,48 @@ TEST_F(AuthEngineTest, WorkerFaceMismatchesTripSupervisorLockout) {
   EXPECT_EQ(auth_engine->verifyUserWithDetails("worker_user").reason,
             "User locked out");
   EXPECT_EQ(calls, 3);
+}
+
+TEST_F(AuthEngineTest, StoredEmbeddingOfAnotherModelVersionIsSkipped) {
+  constexpr uchar kPixelVal = 100;
+  constexpr float kValidVal = 0.1f;
+  cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
+                cv::Scalar::all(kPixelVal));
+
+  AuthEngine engine;
+  useModels(engine, cv::makePtr<PolicyDetector>(), cv::makePtr<PolicyRecognizer>());
+  Configuration::CameraDefinition cam_def;
+  cam_def.id = "rgb";
+  cam_def.type = "rgb";
+  cam_def.mandatory = true;
+  auto mock = std::make_unique<NiceMock<MockCamera>>();
+  ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+  addActiveCamera(engine, std::move(mock), cam_def);
+
+  const std::vector<float> valid(MOCK_EMBEDDING_SIZE, kValidVal);
+
+  // The only stored embedding was made with another recognition model. The
+  // mock recognizer would report a match for this frame.
+  {
+    nlohmann::json user_data = {
+        {"embeddings_rgb", nlohmann::json::array({
+            {{"label", "old"}, {"data", valid}, {"model_version", "another_model"}}
+        })}};
+    std::ofstream f("/tmp/linuxcampam_test_users/model_version_user.json");
+    f << user_data;
+  }
+  EXPECT_FALSE(engine.verifyUserWithDetails("model_version_user").success);
+
+  // The same data without a version is used, so the version was the reason.
+  {
+    nlohmann::json user_data = {
+        {"embeddings_rgb", nlohmann::json::array({
+            {{"label", "old"}, {"data", valid}}
+        })}};
+    std::ofstream f("/tmp/linuxcampam_test_users/model_version_user.json");
+    f << user_data;
+  }
+  EXPECT_TRUE(engine.verifyUserWithDetails("model_version_user").success);
 }
 
 TEST_F(AuthEngineTest, DetectFacesNormalizesChannelsAndSetsInputSize) {
