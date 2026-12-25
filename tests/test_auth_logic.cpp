@@ -1426,6 +1426,109 @@ TEST_F(AuthEngineTest, UpperCaseTypeKeysFromOlderProfilesAreStillFound) {
   EXPECT_TRUE(engine.verifyUserWithDetails("upper_type").success);
 }
 
+// --- Face data of a camera type that is no longer accepted ---
+// An older daemon took any type name. The admin now has to change such a
+// camera to `generic`; the stored face data must still be found then.
+
+TEST_F(AuthEngineTest, DataOfOneCustomTypeIsReadAsGeneric) {
+  constexpr uchar kPixelVal = 100;
+  constexpr float kValidVal = 0.1f;
+  cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
+                cv::Scalar::all(kPixelVal));
+
+  AuthEngine engine;
+  useModels(engine, cv::makePtr<PolicyDetector>(), cv::makePtr<PolicyRecognizer>());
+  Configuration::CameraDefinition cam_def;
+  cam_def.id = "cam";
+  cam_def.type = "generic";
+  cam_def.mandatory = true;
+  auto mock = std::make_unique<NiceMock<MockCamera>>();
+  ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+  addActiveCamera(engine, std::move(mock), cam_def);
+
+  const std::vector<float> valid(MOCK_EMBEDDING_SIZE, kValidVal);
+  // Written while the config said `type = webcam`. The IR data of another
+  // camera is a known type and does not make the choice unclear.
+  nlohmann::json user_data = {
+      {"embeddings_webcam", nlohmann::json::array({
+          {{"label", "keep"}, {"data", valid}},
+          {{"label", "drop"}, {"data", valid}}
+      })},
+      {"embeddings_ir", nlohmann::json::array({
+          {{"label", "ir_label"}, {"data", valid}}
+      })},
+      // A capture of that camera that was not labelled yet moves along.
+      {"_pending_webcam", valid}};
+  const std::string path = "/tmp/linuxcampam_test_users/custom_type.json";
+  {
+    std::ofstream f(path);
+    f << user_data;
+  }
+  EXPECT_TRUE(engine.verifyUserWithDetails("custom_type").success);
+
+  // The next change of the profile saves the data under the new name.
+  EXPECT_TRUE(engine.removeEmbedding("custom_type", "drop"));
+  nlohmann::json saved;
+  {
+    std::ifstream f(path);
+    f >> saved;
+  }
+  EXPECT_FALSE(saved.contains("embeddings_webcam"));
+  ASSERT_TRUE(saved.contains("embeddings_generic"));
+  ASSERT_EQ(saved.at("embeddings_generic").size(), 1U);
+  EXPECT_EQ(saved.at("embeddings_generic").at(0).at("label"), "keep");
+  EXPECT_TRUE(saved.contains("embeddings_ir"));
+  EXPECT_FALSE(saved.contains("_pending_webcam"));
+  EXPECT_TRUE(saved.contains("_pending_generic"));
+}
+
+TEST_F(AuthEngineTest, CustomTypeDataIsNotGuessedWhenTheChoiceIsNotClear) {
+  constexpr uchar kPixelVal = 100;
+  constexpr float kValidVal = 0.1f;
+  cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
+                cv::Scalar::all(kPixelVal));
+
+  AuthEngine engine;
+  useModels(engine, cv::makePtr<PolicyDetector>(), cv::makePtr<PolicyRecognizer>());
+  Configuration::CameraDefinition cam_def;
+  cam_def.id = "cam";
+  cam_def.type = "generic";
+  cam_def.mandatory = true;
+  auto mock = std::make_unique<NiceMock<MockCamera>>();
+  ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+  addActiveCamera(engine, std::move(mock), cam_def);
+
+  const std::vector<float> valid(MOCK_EMBEDDING_SIZE, kValidVal);
+  const auto entry = [&](const char *label) {
+    return nlohmann::json::array({{{"label", label}, {"data", valid}}});
+  };
+  const auto write_profile = [](const std::string &user,
+                                const nlohmann::json &data) {
+    std::ofstream f("/tmp/linuxcampam_test_users/" + user + ".json");
+    f << data;
+  };
+
+  // Two old type names: either could be the camera that is `generic` now.
+  write_profile("two_custom", {{"embeddings_webcam", entry("a")},
+                               {"embeddings_depth", entry("b")}});
+  EXPECT_FALSE(engine.verifyUserWithDetails("two_custom").success);
+  EXPECT_TRUE(engine.listEmbeddings("two_custom").empty());
+
+  // An upper-case entry that was left next to newer lower-case data is the
+  // known type `rgb` in an old spelling, not a type of its own.
+  write_profile("stale_upper", {{"embeddings_rgb", entry("new")},
+                                {"embeddings_RGB", entry("old")}});
+  EXPECT_FALSE(engine.verifyUserWithDetails("stale_upper").success);
+  EXPECT_TRUE(engine.listEmbeddings("stale_upper").empty());
+
+  // The user was enrolled again for `generic`: that data stays the only data
+  // of the camera, and the old entry is not mixed into it.
+  write_profile("enrolled_again", {{"embeddings_generic", entry("new")},
+                                   {"embeddings_webcam", entry("old")}});
+  EXPECT_EQ(engine.listEmbeddings("enrolled_again"),
+            std::vector<std::string>{"new"});
+}
+
 TEST_F(AuthEngineTest, LegacyLabelCompatibilityAndNewLabelValidation) {
   constexpr uchar kPixelVal = 100;
   cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,

@@ -152,6 +152,74 @@ static void normalizeEmbeddingKeyCase(json &profile) {
   }
 }
 
+// A camera type other than ir, rgb or generic is refused now, and a camera
+// with such a type has to be changed to `generic`. Face data that was stored
+// under the old type name would then not be found. When the profile has no
+// data for `generic` and has data under exactly one other type name, that data
+// is read as `generic`. With several other names the choice is not clear, and
+// nothing is changed. Call it after normalizeEmbeddingKeyCase().
+static void adoptCustomTypeAsGeneric(json &profile) {
+  static constexpr std::array<std::string_view, 3> kKnownTypes = {"ir", "rgb",
+                                                                  "generic"};
+  static constexpr std::array<std::string_view, 2> kDataPrefixes = {
+      "embeddings_", "embedding_"};
+  static constexpr std::string_view kPendingPrefix = "_pending_";
+  static constexpr std::string_view kGeneric = "generic";
+
+  // A known type in any spelling. An upper-case entry can be left over next
+  // to newer lower-case data; it is not a type of its own.
+  const auto is_known = [](std::string type) {
+    std::transform(type.begin(), type.end(), type.begin(), [](char c) {
+      return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    });
+    return std::find(kKnownTypes.begin(), kKnownTypes.end(), type) !=
+           kKnownTypes.end();
+  };
+
+  std::optional<std::string> custom;
+  for (auto it = profile.begin(); it != profile.end(); ++it) {
+    const std::string &key = it.key();
+    for (const std::string_view prefix : kDataPrefixes) {
+      if (key.size() <= prefix.size() ||
+          key.compare(0, prefix.size(), prefix) != 0) {
+        continue;
+      }
+      const std::string type = key.substr(prefix.size());
+      if (type == kGeneric) {
+        return; // The user has data for generic already.
+      }
+      if (is_known(type)) {
+        continue;
+      }
+      if (custom && *custom != type) {
+        return; // Several other types: which one is meant is not clear.
+      }
+      custom = type;
+    }
+  }
+  if (!custom) {
+    return;
+  }
+
+  const auto move_to_generic = [&](std::string_view prefix) {
+    const std::string from = std::string(prefix) + *custom;
+    if (!profile.contains(from)) {
+      return;
+    }
+    // emplace() never replaces an entry that is already there.
+    if (profile
+            .emplace(std::string(prefix) + std::string(kGeneric),
+                     profile.at(from))
+            .second) {
+      profile.erase(from);
+    }
+  };
+  for (const std::string_view prefix : kDataPrefixes) {
+    move_to_generic(prefix);
+  }
+  move_to_generic(kPendingPrefix);
+}
+
 // Helper for loading user json safely
 static std::optional<json> loadUserJsonSafe(const fs::path &user_file) {
   linuxcampam::FileDescriptor fd(
@@ -186,6 +254,7 @@ static std::optional<json> loadUserJsonSafe(const fs::path &user_file) {
       return std::nullopt;
     }
     normalizeEmbeddingKeyCase(j);
+    adoptCustomTypeAsGeneric(j);
     return j;
   } catch (const json::exception &e) {
     log_error("JSON parse error in " + user_file.string() + ": " + e.what());

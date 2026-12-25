@@ -44,7 +44,7 @@ min_brightness = 40 ; Only participate if scene brightness > 40
 ```
 
 - **path**: Device path (e.g., `/dev/video0`, or persistent udev symlinks like `/dev/v4l/by-path/pci-...-video-index0` or `/dev/v4l/by-id/...`). Persistent `/dev/v4l/by-*` paths are recommended across reboots and suspend cycles because `/dev/video*` indices can change dynamically. LinuxCamPAM securely canonicalizes these symlinks to their underlying `/dev/video*` character devices.
-- **type**: Camera type tag (`ir`, `rgb` or `generic`). Used for matching user profile data (`embeddings_<type>`). Upper case is accepted and stored in lower case; other values are rejected.
+- **type**: Camera type tag (`ir`, `rgb` or `generic`). Used for matching user profile data (`embeddings_<type>`). Upper case is accepted and stored in lower case; other values are rejected. A camera that had another type name in an older version must be changed to `generic`: face data that a profile holds under one such name is then read as `generic`. If a profile holds data under several such names, or already has `generic` data, enroll the face again.
 - **min_brightness**: Minimum average pixel intensity (0-255). If a camera's image is darker than this, it is skipped (unless `mandatory=true`).
 - **mandatory**: `true` or `false` (default: `true` for `type = ir`, `false` otherwise). Only used in **Adaptive** policy.
   - If `true`, this camera's match is **required**. Failure to capture or match (or being too dark) will cause authentication failure. Under **Adaptive** policy, IR cameras (`type = ir`) are always required and setting `mandatory = false` is rejected at config load.
