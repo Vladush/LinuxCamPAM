@@ -2,24 +2,59 @@ cmake_minimum_required(VERSION 3.14)
 project(LinuxCamPAM VERSION 0.9.7.5 LANGUAGES C CXX)
 
 # --- Automatic Git Hook Installation ---
-# Installs/Updates the pre-push hook to prevent accidental pushes to master
+# Installs/Updates the pre-push hook to prevent accidental pushes to master.
+# Only for a checkout of this repository itself: the source directory must be
+# the top level of its git work tree, and git must use the hooks directory of
+# that repository. A tarball or a copy inside another repository, or a shared
+# core.hooksPath, would otherwise get somebody else's hook replaced.
 if(EXISTS "${CMAKE_SOURCE_DIR}/scripts/hooks/pre-push")
+    execute_process(
+        COMMAND git rev-parse --show-toplevel
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        OUTPUT_VARIABLE GIT_TOPLEVEL
+        RESULT_VARIABLE GIT_HOOK_RESULT
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    execute_process(
+        COMMAND git config --get core.hooksPath
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        OUTPUT_VARIABLE GIT_CUSTOM_HOOKS_PATH
+        RESULT_VARIABLE GIT_HOOK_RESULT
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
     execute_process(
         COMMAND git rev-parse --git-path hooks
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
         OUTPUT_VARIABLE GIT_HOOKS_DIR
+        RESULT_VARIABLE GIT_HOOK_RESULT
         OUTPUT_STRIP_TRAILING_WHITESPACE
         ERROR_QUIET
     )
-    if(GIT_HOOKS_DIR)
+    set(GIT_HOOK_OWN_CHECKOUT FALSE)
+    if(NOT "${GIT_TOPLEVEL}" STREQUAL "" AND NOT "${GIT_HOOKS_DIR}" STREQUAL ""
+       AND "${GIT_CUSTOM_HOOKS_PATH}" STREQUAL "")
+        get_filename_component(GIT_TOPLEVEL_REAL "${GIT_TOPLEVEL}" REALPATH)
+        get_filename_component(GIT_SOURCE_DIR_REAL "${CMAKE_SOURCE_DIR}" REALPATH)
+        if("${GIT_TOPLEVEL_REAL}" STREQUAL "${GIT_SOURCE_DIR_REAL}")
+            set(GIT_HOOK_OWN_CHECKOUT TRUE)
+        endif()
+    endif()
+    if(GIT_HOOK_OWN_CHECKOUT)
+        # git answers with a path relative to the source directory, or with an
+        # absolute one in a linked worktree.
+        if(NOT IS_ABSOLUTE "${GIT_HOOKS_DIR}")
+            set(GIT_HOOKS_DIR "${CMAKE_SOURCE_DIR}/${GIT_HOOKS_DIR}")
+        endif()
         message(STATUS "Installing git pre-push hook...")
         execute_process(
             COMMAND ${CMAKE_COMMAND} -E copy
             "${CMAKE_SOURCE_DIR}/scripts/hooks/pre-push"
-            "${CMAKE_SOURCE_DIR}/${GIT_HOOKS_DIR}/pre-push"
+            "${GIT_HOOKS_DIR}/pre-push"
         )
         execute_process(
-            COMMAND chmod +x "${CMAKE_SOURCE_DIR}/${GIT_HOOKS_DIR}/pre-push"
+            COMMAND chmod +x "${GIT_HOOKS_DIR}/pre-push"
         )
     endif()
 endif()
