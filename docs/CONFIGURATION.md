@@ -167,7 +167,7 @@ lockout_attempts = 5
 lockout_duration_sec = 300
 require_confirmation = true
 allow_remote_sessions = false
-confirmation_exempt_services = gdm-password, sddm, lightdm, login, swaylock, i3lock, xscreensaver, kscreenlocker, kde, systemd-user
+confirmation_exempt_services = gdm-password, sddm, lightdm, login, swaylock, i3lock, xscreensaver, kscreenlocker, kde, kde-face, systemd-user
 ```
 
 - **lockout_attempts**: Number of failed attempts before temporary lockout.
@@ -195,6 +195,47 @@ kde_lockscreen = auto
 *Upgrade Note:* If you relied on the `kde` service being exempt from confirmation in older versions (where the camera activated immediately on lock), and your stack automatically resolves to `single_enter`, you will now need to press Enter to scan. You can opt out by setting `kde_lockscreen = legacy`.
 
 *Manual Fallback:* If your distribution's PAM stack isn't auto-detected, you can manually remove the `auth optional pam_kwallet5.so` line from `/etc/pam.d/kde`.
+
+##### Plasma 6.8 and Later: the `kde-face` Service
+
+Plasma 6.8 can run face authentication as a PAM service of its own, `kde-face`. The lock screen then shows a button for each method. With **Password** selected, the camera is not used, so typing never waits for it. With **Face** selected, the camera scans. Plasma starts with the method that last unlocked the screen. `kde_lockscreen` is not involved.
+
+> [!IMPORTANT]
+> **No confirmation:** With **Face** selected, moving the mouse or pressing any key on the lock screen starts a scan, and a match unlocks at once. Nothing asks for Enter first. If you lock the screen but stay in view of the camera, someone else can unlock it by moving the mouse. If you also use a proximity sensor, set `wake_enabled = false` under `[Proximity]`, because its wake event is a key press too. To decide each time, select **Password** before you leave, or do not turn on this service. See section 3.8 of the [threat model](THREAT_MODEL_AND_RISK_ASSESSMENT.md).
+
+1. Create `/etc/pam.d/kde-face`, unless your distribution already ships it.
+
+   On Arch Linux:
+
+   ```text
+   #%PAM-1.0
+   auth        required      pam_linuxcampam.so
+   account     include       system-auth
+   password    required      pam_deny.so
+   session     include       system-auth
+   ```
+
+   On Debian and Ubuntu:
+
+   ```text
+   #%PAM-1.0
+   auth        required      pam_linuxcampam.so
+   @include common-account
+   password    required      pam_deny.so
+   @include common-session
+   ```
+
+2. If `/etc/pam.d/kde` has a `pam_linuxcampam.so` line, back the file up and remove that line. Keep the lines that check your password. If the module comes from a shared file such as `system-auth` or `common-auth` instead, the password prompt still starts the camera too.
+3. If you set `confirmation_exempt_services` yourself, add `kde-face` to it. It is in the default list. Without it, the module asks for Enter, which the lock screen has no field for.
+4. Turn it on for your user:
+
+   ```bash
+   kwriteconfig6 --file kscreenlockerrc --group Authenticators --key Face true
+   ```
+
+Keep a second session open (for example, a text console) while you test. Lock the screen, then try your password first and your face second.
+
+If the face does not match, or the camera or the service is not available, the screen stays locked and **Password** still works. While the lock screen is visible, Plasma tries again about every second, so `lockout_attempts` is reached quickly. After several quick failures, Plasma turns the **Face** button off until the next lock.
 
 ### Advanced Configuration Security
 

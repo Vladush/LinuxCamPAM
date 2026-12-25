@@ -237,6 +237,41 @@ TEST_F(PamIntegrationTest, NonKdeServiceUntouched) {
   EXPECT_EQ(last_kwallet_env, "prompted");
 }
 
+TEST_F(PamIntegrationTest, KdeFaceServiceScansWithoutAPrompt) {
+  write_config("auto");
+  std::ofstream etc(std::string(PAM_IT_DIR) + "/etc/kde-face");
+  etc << "auth required " << PAM_IT_DIR << "/modules/pam_linuxcampam_it.so\n";
+  etc.close();
+
+  FakeDaemon d;
+  ScriptedConversation c;
+  EXPECT_EQ(run_pam(c, "kde-face"), PAM_SUCCESS);
+  EXPECT_EQ(d.get_requests(), 1);
+  d.set_response("AUTH_FAIL");
+  EXPECT_NE(run_pam(c, "kde-face"), PAM_SUCCESS);
+  EXPECT_EQ(d.get_requests(), 2);
+  EXPECT_EQ(c.prompts, 0);
+}
+
+TEST_F(PamIntegrationTest, KdeFaceServiceStaysLockedWithoutAScan) {
+  std::ofstream etc(std::string(PAM_IT_DIR) + "/etc/kde-face");
+  etc << "auth required " << PAM_IT_DIR << "/modules/pam_linuxcampam_it.so\n";
+  etc.close();
+  ScriptedConversation c;
+
+  // The daemon is not running.
+  write_config("auto");
+  EXPECT_NE(run_pam(c, "kde-face"), PAM_SUCCESS);
+
+  // The module returns PAM_IGNORE, and nothing else in the service decides.
+  std::ofstream cfg(std::string(PAM_IT_DIR) + "/config.ini");
+  cfg << "[Security]\nmin_uid=4294967\n";
+  cfg.close();
+  FakeDaemon d;
+  EXPECT_NE(run_pam(c, "kde-face"), PAM_SUCCESS);
+  EXPECT_EQ(d.get_requests(), 0);
+}
+
 TEST_F(PamIntegrationTest, ExplicitListWithKde) {
   write_config("single_enter", "confirmation_exempt_services=kde\n");
   FakeDaemon d;

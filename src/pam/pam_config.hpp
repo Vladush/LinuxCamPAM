@@ -21,9 +21,9 @@ struct PamConfig {
   bool require_confirmation = true;
   bool allow_remote_sessions = false;
   std::vector<std::string> confirmation_exempt_services = {
-      "gdm-password", "sddm", "lightdm", "login", 
-      "swaylock", "i3lock", "xscreensaver", "kscreenlocker", "kde", "systemd-user"
-  };
+      "gdm-password", "sddm",     "lightdm",      "login",
+      "swaylock",     "i3lock",   "xscreensaver", "kscreenlocker",
+      "kde",          "kde-face", "systemd-user"};
   bool exempt_services_explicit = false;
   KdeLockscreenMode kde_lockscreen = KdeLockscreenMode::Auto;
   bool kde_lockscreen_invalid = false;
