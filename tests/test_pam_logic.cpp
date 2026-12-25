@@ -1,3 +1,4 @@
+#include "../src/pam/caller_identity.hpp"
 #include "../src/pam/pam_config.hpp"
 #include "../src/pam/remote_session.hpp"
 
@@ -65,18 +66,17 @@ TEST_F(PamConfigTest, WhitespaceHandling) {
   EXPECT_EQ(config.min_uid, 1234);
 }
 
-TEST_F(PamConfigTest, InvalidNumbersIgnored) {
-  auto config = loadConfig("min_uid = abc");
-  EXPECT_EQ(config.min_uid, linuxcampam::DEFAULT_MIN_UID);
+TEST_F(PamConfigTest, InvalidNumbersAreRejected) {
+  EXPECT_THROW(loadConfig("min_uid = abc"), std::invalid_argument);
 }
 
-TEST_F(PamConfigTest, InvalidNumbersFallbackToFirstValid) {
-  // Skip invalid 'abc', use the valid 500
-  auto config = loadConfig(R"(
-min_uid = abc
+TEST_F(PamConfigTest, DuplicateKeysAreRejected) {
+  // Both values are valid on their own, so only the duplicate can be the
+  // reason for the exception.
+  EXPECT_THROW(loadConfig(R"(
+min_uid = 1000
 min_uid = 500
-)");
-  EXPECT_EQ(config.min_uid, 500);
+)"), std::invalid_argument);
 }
 
 TEST_F(PamConfigTest, CommentsIgnored) {
@@ -88,16 +88,14 @@ min_uid = 1000
   EXPECT_EQ(config.min_uid, 1000);
 }
 
-TEST_F(PamConfigTest, NegativeNumbersIgnored) {
-  // Negative values are invalid for UID
-  auto config = loadConfig("min_uid = -5");
-  EXPECT_EQ(config.min_uid, linuxcampam::DEFAULT_MIN_UID);
+TEST_F(PamConfigTest, NegativeNumbersAreRejected) {
+  EXPECT_THROW(loadConfig("min_uid = -5"), std::invalid_argument);
 }
 
 TEST_F(PamConfigTest, ExplicitZeroAllowed) {
   // 0 explicitly disables the check
   auto config = loadConfig("min_uid = 0");
-  EXPECT_EQ(config.min_uid, 0);
+  EXPECT_EQ(config.min_uid, 0U);
 }
 
 #ifndef DISABLE_WELCOME_MESSAGE
@@ -286,4 +284,32 @@ TEST(RemoteSessionTest, LocalSessionsAreNotRemote) {
   EXPECT_FALSE(is_remote_session("su", "127.0.0.1", "mybox"));
   EXPECT_FALSE(is_remote_session("su", "::1", "mybox"));
   EXPECT_FALSE(is_remote_session("", "", ""));
+}
+
+TEST(CallerIdentityTest, TargetUserAndRootMayUseFace) {
+  using linuxcampam::pam::caller_may_use_face;
+  constexpr uid_t root = 0;
+  constexpr uid_t alice = 1000;
+  // A screen locker or sudo started by alice for alice.
+  EXPECT_TRUE(caller_may_use_face(alice, alice, std::nullopt));
+  EXPECT_TRUE(caller_may_use_face(alice, alice, alice));
+  // A display manager or login running as root, with or without PAM_RUSER.
+  EXPECT_TRUE(caller_may_use_face(root, alice, std::nullopt));
+  EXPECT_TRUE(caller_may_use_face(root, alice, root));
+  EXPECT_TRUE(caller_may_use_face(root, alice, alice));
+}
+
+TEST(CallerIdentityTest, OtherUserMayNotUseFace) {
+  using linuxcampam::pam::caller_may_use_face;
+  constexpr uid_t root = 0;
+  constexpr uid_t alice = 1000;
+  constexpr uid_t bob = 1001;
+  // `su alice` started by bob: the real UID stays bob.
+  EXPECT_FALSE(caller_may_use_face(bob, alice, std::nullopt));
+  EXPECT_FALSE(caller_may_use_face(bob, alice, bob));
+  // A helper that became root but still names bob in PAM_RUSER.
+  EXPECT_FALSE(caller_may_use_face(root, alice, bob));
+  // The real UID still decides when PAM_RUSER names the target or root.
+  EXPECT_FALSE(caller_may_use_face(bob, alice, alice));
+  EXPECT_FALSE(caller_may_use_face(bob, alice, root));
 }

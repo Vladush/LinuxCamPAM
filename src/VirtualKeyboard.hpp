@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/resources.hpp"
+
 #include <mutex>
 
 class VirtualKeyboard {
@@ -19,5 +21,5 @@ private:
     [[nodiscard]] bool init_locked(); // requires fd_mtx_ held by caller
 
     std::mutex fd_mtx_;
-    int uinput_fd_{-1};
+    linuxcampam::FileDescriptor uinput_fd_;
 };

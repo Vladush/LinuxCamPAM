@@ -5,20 +5,63 @@
 #include "../common/config_parser.hpp"
 #include "../common/device_validator.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <fcntl.h>
 #include <fstream>
-#include <iostream>
+#include <limits>
 #include <optional>
 #include <sstream>
-#include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
+
+namespace fs = std::filesystem;
 
 namespace {
 
 constexpr int kMaxBrightness = 255;
 constexpr int kMaxConfidence = 100;
+
+[[nodiscard]] bool isAbsoluteSafePath(std::string_view path) {
+  return !path.empty() && path.front() == '/' &&
+         path.find("..") == std::string_view::npos &&
+         path.find('\0') == std::string_view::npos;
+}
+
+[[nodiscard]] bool isSafeCameraId(std::string_view id) {
+  constexpr size_t kMaxIdLength = 32;
+  if (id.empty() || id.size() > kMaxIdLength) return false;
+  return std::all_of(id.begin(), id.end(), [](char c) {
+    const auto uc = static_cast<unsigned char>(c);
+    return std::isalnum(uc) != 0 || c == '_' || c == '-';
+  });
+}
+
+[[nodiscard]] std::string normalizeCameraType(std::string_view value) {
+  std::string type(value);
+  std::transform(type.begin(), type.end(), type.begin(), [](char c) {
+    return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  });
+  if (type != "ir" && type != "rgb" && type != "generic") {
+    throw std::invalid_argument("Invalid camera type: " + std::string(value));
+  }
+  return type;
+}
+
+[[nodiscard]] bool isSafeLogLevel(std::string_view level) {
+  return level == "debug" || level == "info" || level == "warn" ||
+         level == "warning" || level == "error";
+}
+
+[[nodiscard]] bool isSafeSensorId(std::string_view id) {
+  constexpr size_t kMaxIdLength = 32;
+  if (id.empty() || id.size() > kMaxIdLength) return false;
+  return std::all_of(id.begin(), id.end(), [](char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0;
+  });
+}
 
 // Helper to parse INI stream
 std::unordered_map<std::string, std::string>
@@ -60,6 +103,35 @@ inline std::optional<bool> parse_bool(std::string_view str) {
   return config_parser::parse_bool_strict(str);
 }
 
+std::string normalize_hdr_mode(std::string_view key, std::string_view val) {
+  if (val == "on" || val == "auto" || val == "off") {
+    return std::string(val);
+  }
+  if (auto b = config_parser::parse_bool_strict(val)) {
+    return *b ? "on" : "off";
+  }
+  throw std::invalid_argument("Invalid value for " + std::string(key) + ": " +
+                              std::string(val) + " (expected: on, auto, off)");
+}
+
+void reject_deferred_ambient_setting(std::string_view key, std::string_view val,
+                                     bool is_deprecated) {
+  auto b = config_parser::parse_bool_strict(val);
+  if (!b) {
+    throw std::invalid_argument("Invalid boolean for " + std::string(key) +
+                                ": " + std::string(val));
+  }
+  if (*b) {
+    throw std::invalid_argument(
+        std::string(key) +
+        " is deferred and not supported in this release; must be false or omitted");
+  }
+  if (is_deprecated) {
+    log_warn("[Config] " + std::string(key) +
+             " is deprecated; use Capture.ir_ambient_subtraction");
+  }
+}
+
 } // namespace
 
 bool Configuration::load(const fs::path &config_path,
@@ -75,12 +147,38 @@ bool Configuration::load(const fs::path &config_path,
     log_error("Configuration is not a readable regular file: " + config_path.string());
     return false;
   }
-  std::ifstream file(config_path);
-  if (!file.is_open()) {
+  struct stat st {};
+  if (::stat(config_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    log_error("Configuration is not a regular file: " + config_path.string());
+    return false;
+  }
+  if (geteuid() == 0 && (st.st_uid != 0 || (st.st_mode & S_IWOTH) != 0)) {
+    log_error("Configuration ownership is unsafe: " + config_path.string());
+    return false;
+  }
+  linuxcampam::FileDescriptor fd(
+      open(config_path.c_str(), O_RDONLY | O_CLOEXEC));
+  if (!fd.isValid()) {
     log_error("Failed to open configuration file: " + config_path.string());
     return false;
   }
-  return load(file, backend);
+  std::string contents;
+  contents.resize(linuxcampam::MAX_CONFIG_BYTES);
+  size_t total = 0;
+  while (total < contents.size()) {
+    const ssize_t n =
+        read(fd.get(), contents.data() + total, contents.size() - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      log_error("Failed to read configuration file: " + config_path.string());
+      return false;
+    }
+    if (n == 0) break;
+    total += static_cast<size_t>(n);
+  }
+  contents.resize(total);
+  std::istringstream input(contents);
+  return load(input, backend);
 }
 
 bool Configuration::load(std::istream &input,
@@ -95,6 +193,9 @@ bool Configuration::load(std::istream &input,
     return false;
   } catch (const std::invalid_argument &e) {
     log_error("Configuration error: " + std::string(e.what()));
+    return false;
+  } catch (const std::filesystem::filesystem_error &e) {
+    log_error("Configuration filesystem error: " + std::string(e.what()));
     return false;
   }
 }
@@ -126,21 +227,29 @@ void Configuration::parse_ini_into_self(
   // Logic ported from AuthEngine::init
   // General & Auth (Support both for backward compatibility, prefer [Auth])
   // General.threshold (Legacy) vs Auth.threshold
-  threshold = get_float("Auth.threshold",
-                        get("General.threshold", std::to_string(DEFAULT_THRESHOLD)),
-                        0.0f, 1.0f);
+  threshold = get_float(
+      "Auth.threshold",
+      get("General.threshold", std::to_string(DEFAULT_THRESHOLD)),
+      linuxcampam::MIN_AUTH_THRESHOLD, 1.0f);
 
   detection_threshold = get_float(
       "Auth.detection_threshold",
-      get("General.detection_threshold", std::to_string(DEFAULT_DETECTION_THRESHOLD)),
-      0.0f, 1.0f);
+      get("General.detection_threshold",
+          std::to_string(DEFAULT_DETECTION_THRESHOLD)),
+      linuxcampam::MIN_DETECTION_THRESHOLD, 1.0f);
 
   timeout_ms = get_int("Auth.timeout_ms",
                        get("General.timeout_ms", std::to_string(DEFAULT_TIMEOUT_MS)),
                        1, linuxcampam::MAX_AUTH_TIMEOUT_MS);
 
   log_level = get("General.log_level", "info");
+  if (!isSafeLogLevel(log_level)) {
+    throw std::invalid_argument("Invalid log level: " + log_level);
+  }
   log_file = get("General.log_file", "");
+  if (!log_file.empty() && !isAbsoluteSafePath(log_file)) {
+    throw std::invalid_argument("log_file must be an absolute path");
+  }
 
   // Auth Policy
   std::string method = get("Auth.policy");
@@ -161,13 +270,34 @@ void Configuration::parse_ini_into_self(
     throw std::invalid_argument("Invalid auth policy: " + method);
 
 
-  // Paths
-  if (ini.count("Paths.users_dir"))
-    users_dir = get("Paths.users_dir");
-  if (ini.count("Paths.models_dir"))
-    models_dir = get("Paths.models_dir");
-  if (ini.count("Paths.ir_emitter_path"))
-    ir_emitter_path = get("Paths.ir_emitter_path");
+  // Paths must be absolute and free of traversal.
+  if (ini.count("Paths.users_dir")) {
+    const std::string value = get("Paths.users_dir");
+    if (!isAbsoluteSafePath(value)) {
+      throw std::invalid_argument("Paths.users_dir must be absolute");
+    }
+    users_dir = value;
+  }
+  if (ini.count("Paths.models_dir")) {
+    const std::string value = get("Paths.models_dir");
+    if (!isAbsoluteSafePath(value)) {
+      throw std::invalid_argument("Paths.models_dir must be absolute");
+    }
+    models_dir = value;
+  }
+  if (ini.count("Paths.ir_emitter_path")) {
+    const std::string value = get("Paths.ir_emitter_path");
+    if (!isAbsoluteSafePath(value)) {
+      throw std::invalid_argument("Paths.ir_emitter_path must be absolute");
+    }
+    // The camera refuses any other path before it starts the emitter. Report
+    // it here once, not as a log line at every capture.
+    if (!linuxcampam::hasSafeExecutablePathSyntax(value)) {
+      throw std::invalid_argument(
+          "Paths.ir_emitter_path may contain only letters, digits and / . _ -");
+    }
+    ir_emitter_path = value;
+  }
 
   // Limits
   // Can be in Auth or General
@@ -177,14 +307,7 @@ void Configuration::parse_ini_into_self(
 
   // Capture Settings (Global)
   if (ini.count("Capture.enroll_hdr")) {
-    std::string val = get("Capture.enroll_hdr");
-    if (val == "on" || val == "auto" || val == "off") {
-      enroll_hdr = val;
-    } else if (auto b = config_parser::parse_bool_strict(val)) {
-      enroll_hdr = *b ? "on" : "off";
-    } else {
-      throw std::invalid_argument("Invalid value for Capture.enroll_hdr: " + val + " (expected: on, auto, off)");
-    }
+    enroll_hdr = normalize_hdr_mode("Capture.enroll_hdr", get("Capture.enroll_hdr"));
   }
   if (ini.count("Capture.enroll_averaging"))
     enroll_averaging = get_bool("Capture.enroll_averaging", "false");
@@ -200,11 +323,7 @@ void Configuration::parse_ini_into_self(
                                   linuxcampam::MIN_AVERAGE_FRAMES,
                                   linuxcampam::MAX_AVERAGE_FRAMES);
 
-  // Validate all recognized aliases for ir_ambient_subtraction.
   // Ambient subtraction is deferred in this release; requests to enable it are rejected.
-  std::optional<bool> parsed_ambient_subtraction;
-  std::string primary_key_found;
-
   const std::array<std::pair<const char *, bool>, 3> ambient_aliases = {{
       {"Capture.ir_ambient_subtraction", false},
       {"Hardware.ir_ambient_subtraction", true},
@@ -213,35 +332,17 @@ void Configuration::parse_ini_into_self(
 
   for (const auto &[key, is_deprecated] : ambient_aliases) {
     if (ini.count(key)) {
-      std::string val = get(key);
-      auto b = config_parser::parse_bool_strict(val);
-      if (!b) {
-        throw std::invalid_argument("Invalid boolean for " + std::string(key) + ": " + val);
-      }
-      if (*b) {
-        throw std::invalid_argument(std::string(key) +
-            " is deferred and not supported in this release; must be false or omitted");
-      }
-      if (is_deprecated) {
-        log_warn("[Config] " + std::string(key) +
-                 " is deprecated; use Capture.ir_ambient_subtraction");
-      }
-      if (parsed_ambient_subtraction && *parsed_ambient_subtraction != *b) {
-        throw std::invalid_argument("Conflicting settings for " + primary_key_found +
-                                    " and " + std::string(key));
-      }
-      parsed_ambient_subtraction = b;
-      if (primary_key_found.empty()) {
-        primary_key_found = key;
-      }
+      reject_deferred_ambient_setting(key, get(key), is_deprecated);
     }
   }
-  ir_ambient_subtraction = parsed_ambient_subtraction.value_or(false);
 
   // Cameras
   std::string cam_names = get("Cameras.names", "");
   if (!cam_names.empty()) {
     for (const auto &id : config_parser::split_trimmed(cam_names)) {
+      if (!isSafeCameraId(id)) {
+        throw std::invalid_argument("Invalid camera id: " + id);
+      }
       CameraDefinition def;
       def.id = id;
       std::string path_str = get("Camera." + id + ".path", "/dev/video0");
@@ -253,21 +354,16 @@ void Configuration::parse_ini_into_self(
         throw std::invalid_argument(msg);
       }
       def.path = path_str;
-      def.type = get("Camera." + id + ".type", "generic");
+      def.type = normalizeCameraType(get("Camera." + id + ".type", "generic"));
       def.min_brightness = get_int("Camera." + id + ".min_brightness", "0", 0, kMaxBrightness);
-      def.mandatory = get_bool("Camera." + id + ".mandatory", "false");
+      def.mandatory = get_bool("Camera." + id + ".mandatory",
+                               def.type == "ir" ? "true" : "false");
+      if (policy == AuthPolicy::ADAPTIVE && def.type == "ir" && !def.mandatory) {
+        throw std::invalid_argument("Adaptive policy requires IR camera " + id);
+      }
       if (ini.count("Camera." + id + ".enroll_hdr")) {
-        std::string raw = get("Camera." + id + ".enroll_hdr");
-        if (raw == "on" || raw == "auto" || raw == "off" || raw == "true" || raw == "false") {
-          def.enroll_hdr = raw;
-        } else {
-          std::string msg = "Invalid value for Camera.";
-          msg += id;
-          msg += ".enroll_hdr: ";
-          msg += raw;
-          msg += " (expected: on, auto, off)";
-          throw std::invalid_argument(msg);
-        }
+        const std::string key = "Camera." + id + ".enroll_hdr";
+        def.enroll_hdr = normalize_hdr_mode(key, get(key));
       }
       if (ini.count("Camera." + id + ".enroll_averaging")) {
         std::string raw = get("Camera." + id + ".enroll_averaging");
@@ -288,22 +384,8 @@ void Configuration::parse_ini_into_self(
             linuxcampam::MIN_AVERAGE_FRAMES, linuxcampam::MAX_AVERAGE_FRAMES);
       }
       if (ini.count("Camera." + id + ".ambient_subtraction")) {
-        std::string raw = get("Camera." + id + ".ambient_subtraction");
-        if (auto b = config_parser::parse_bool_strict(raw)) {
-          if (*b) {
-            std::string msg = "Camera.";
-            msg += id;
-            msg += ".ambient_subtraction is deferred and not supported in this release; must be false or omitted";
-            throw std::invalid_argument(msg);
-          }
-          def.ambient_subtraction = false;
-        } else {
-          std::string msg = "Invalid boolean for Camera.";
-          msg += id;
-          msg += ".ambient_subtraction: ";
-          msg += raw;
-          throw std::invalid_argument(msg);
-        }
+        const std::string key = "Camera." + id + ".ambient_subtraction";
+        reject_deferred_ambient_setting(key, get(key), false);
       }
 
       camera_defs.push_back(def);
@@ -388,6 +470,9 @@ void Configuration::parse_ini_into_self(
     throw std::invalid_argument("Invalid proximity_sensor mode: " + prox_str);
   }
   proximity_sensor_id = get("Hardware.proximity_sensor_id", "ITE8353");
+  if (!isSafeSensorId(proximity_sensor_id)) {
+    throw std::invalid_argument("Invalid proximity_sensor_id");
+  }
   proximity_enforce = get_bool("Hardware.proximity_enforce", "false");
 
   // Proximity Wake/Lock
@@ -406,30 +491,33 @@ void Configuration::parse_ini_into_self(
   if (ini.count("Security.lockout_attempts") || ini.count("General.lockout_attempts")) {
     std::string val_str = get("Security.lockout_attempts", get("General.lockout_attempts"));
     auto val = parse_int(val_str);
-    if (!val) {
+    if (!val || *val < 1) {
       throw std::invalid_argument("Invalid integer for lockout_attempts: " + val_str);
     }
-    lockout_attempts = (*val < 1) ? DEFAULT_LOCKOUT_ATTEMPTS : *val;
+    lockout_attempts = *val;
   }
 
   if (ini.count("Security.lockout_duration_sec") || ini.count("General.lockout_duration_sec")) {
     std::string val_str = get("Security.lockout_duration_sec", get("General.lockout_duration_sec"));
     auto val = parse_int(val_str);
-    if (!val) {
+    if (!val || *val < linuxcampam::MIN_LOCKOUT_DURATION_SEC) {
       throw std::invalid_argument("Invalid integer for lockout_duration_sec: " + val_str);
     }
-    lockout_duration_sec = (*val < 1) ? DEFAULT_LOCKOUT_DURATION_SEC : *val;
+    lockout_duration_sec = *val;
   }
 
   // Minimal UID (shared with PAM module)
   // Int is used for parsing, then cast to uid_t
   if (ini.count("Security.min_uid") || ini.count("General.min_uid")) {
-    std::string uid_str = get("Security.min_uid", get("General.min_uid"));
-    auto val = parse_int(uid_str);
+    const std::string uid_str =
+        get("Security.min_uid", get("General.min_uid"));
+    const auto val = config_parser::parse_uint32_strict(
+        uid_str, 0,
+        static_cast<uint32_t>(std::numeric_limits<uid_t>::max() - 1));
     if (!val) {
       throw std::invalid_argument("Invalid integer for min_uid: " + uid_str);
     }
-    min_uid = (*val < 0) ? linuxcampam::DEFAULT_MIN_UID : static_cast<uid_t>(*val);
+    min_uid = static_cast<uid_t>(*val);
   }
 
   gpu_flush = get_bool("Performance.gpu_flush", "true");
@@ -488,11 +576,8 @@ std::string Configuration::toString() const {
     if (!cam.enroll_hdr.empty()) {
       ss << "    Enroll HDR: " << cam.enroll_hdr << "\n";
     }
-    if (cam.type == "ir" || cam.ambient_subtraction.has_value()) {
-      bool amb = cam.ambient_subtraction.value_or(ir_ambient_subtraction);
-      ss << "    Ambient Subtraction: " << (amb ? "Enabled" : "Disabled (deferred)") << "\n";
-    }
     if (cam.type == "ir") {
+      ss << "    Ambient Subtraction: Disabled (deferred)\n";
       std::string ir_ver =
           linuxcampam::getIREmitterVersion(ir_emitter_path.string());
       if (!ir_ver.empty()) {

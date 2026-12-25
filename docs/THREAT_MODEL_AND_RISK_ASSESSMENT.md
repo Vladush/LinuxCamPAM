@@ -129,6 +129,12 @@ We use the STRIDE framework to analyze potential threats to the authentication p
 * **Mitigation:** The PAM module returns `PAM_IGNORE` (falling through to the password) for remote-only services (`sshd`, `remote`, `cockpit`, `xrdp-sesman`) and whenever `PAM_RHOST` names a host other than this machine. This is controlled by `allow_remote_sessions` (default `false`).
 * **Residual Risk:** Low. Remote services that use a different PAM service name and do not set `PAM_RHOST` are not detected; restrict the module to specific services in that case. Separately, with sudoers `pam_rhost` and `fqdn` enabled, `sudo` can pass a canonical hostname that differs from `gethostname()`, so local `sudo` falls back to the password. This fails safe and doesn't affect default `sudo` configurations; `Defaults !pam_rhost` restores face authentication. Hostnames are matched exactly on purpose, because accepting any name with the same first label would also accept other hosts.
 
+### 3.11 Cross-User Requests
+
+* **Threat:** A different local user asks for the face of the person at the camera. `su alice` started by another user (also from that user's own SSH login) or a polkit prompt that offers an administrator's identity would start the camera, and the person sitting at the machine would authenticate the other user's request without knowing it. The confirmation prompt does not help, because it goes to the user who started the request. The daemon cannot detect this: `su` and the polkit helper are setuid root, so `SO_PEERCRED` reports UID 0.
+* **Mitigation:** The PAM module returns `PAM_IGNORE` (falling through to the password) unless the real UID of the calling process is root or the target user, and unless `PAM_RUSER`, when the application sets it, names root or the target user.
+* **Residual Risk:** A root service that authenticates on behalf of another user without setting `PAM_RUSER` (for example a polkit helper that is started by systemd instead of being setuid) is not detected. Display managers and `login` run as root by design: the person at the login screen chooses the account, and the face match still has to be theirs.
+
 ## 4. Risk Assessment Matrix
 
 ### 4.1 Methodology

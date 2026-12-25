@@ -1,15 +1,20 @@
 #pragma once
 
+#include "../common/resources.hpp"
+
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <chrono>
 #include <ctime>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <mutex>
-#include <string>
 #include <memory>
+#include <fcntl.h>
+#include <mutex>
+#include <unistd.h>
+#include <sstream>
+#include <string>
 #include <syslog.h>
 
 enum class LogLevel : std::uint8_t { DEBUG, INFO, WARN, ERROR };
@@ -45,6 +50,7 @@ public:
             case LogLevel::INFO:  priority = LOG_INFO; break;
             case LogLevel::WARN:  priority = LOG_WARNING; break;
             case LogLevel::ERROR: priority = LOG_ERR; break;
+            default: priority = LOG_INFO; break;
         }
         syslog(priority, "%s", msg.c_str());
     }
@@ -62,13 +68,21 @@ public:
 
     static void setLogFile(const std::string& path) {
         std::scoped_lock lock(mutex_);
-        if (log_file_.is_open()) {
-            log_file_.close();
-        }
-        log_file_.open(path, std::ios::app);
-        if (!log_file_.is_open()) {
+        log_file_.reset();
+        const int fd = open(path.c_str(),
+                            O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (fd < 0) {
             std::cerr << "[Logger] Failed to open log file: " << path << '\n';
+            return;
         }
+        // cppcheck-suppress constVariablePointer
+        FILE *const file = fdopen(fd, "a");
+        if (file == nullptr) {
+            close(fd);
+            std::cerr << "[Logger] Failed to open log file: " << path << '\n';
+            return;
+        }
+        log_file_.reset(file);
     }
 
     static void enableSyslog(const std::string& ident) {
@@ -82,8 +96,15 @@ public:
             return;
         }
 
+        std::string safe_msg;
+        safe_msg.reserve(msg.size());
+        for (char c : msg) {
+            const auto uc = static_cast<unsigned char>(c);
+            safe_msg += (std::iscntrl(uc) != 0 && c != '\n') ? '?' : c;
+        }
+
         if (syslog_logger_) {
-            syslog_logger_->log(level, msg);
+            syslog_logger_->log(level, safe_msg);
         }
 
         auto now = std::chrono::system_clock::now();
@@ -101,7 +122,7 @@ public:
             case LogLevel::ERROR: levelStr = "[ERROR]"; break;
         }
 
-        std::string fullMsg = ss.str() + " " + levelStr + " " + msg;
+        std::string fullMsg = ss.str() + " " + levelStr + " " + safe_msg;
 
         if (level >= LogLevel::ERROR) {
             std::cerr << fullMsg << '\n';
@@ -109,42 +130,48 @@ public:
             std::cout << fullMsg << '\n';
         }
 
-        if (log_file_.is_open()) {
-            log_file_ << fullMsg << '\n';
+        if (log_file_) {
+            (void)std::fwrite(fullMsg.data(), 1, fullMsg.size(),
+                              log_file_.get());
+            (void)std::fputc('\n', log_file_.get());
         }
     }
 
 private:
     static inline std::mutex mutex_;
     static inline std::atomic<LogLevel> current_level_{LogLevel::INFO};
-    static inline std::ofstream log_file_;
+    static inline linuxcampam::FileHandle log_file_;
     static inline std::unique_ptr<ILogger> syslog_logger_;
 };
 
 template <typename T>
-constexpr void log_debug(const T& msg) {
+inline void log_debug(const T& msg) {
     if (Logger::getLevel() <= LogLevel::DEBUG) {
-        Logger::log(LogLevel::DEBUG, msg);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-array-to-pointer-decay)
+        Logger::log(LogLevel::DEBUG, std::string(msg));
     }
 }
 
 template <typename T>
-constexpr void log_info(const T& msg) {
+inline void log_info(const T& msg) {
     if (Logger::getLevel() <= LogLevel::INFO) {
-        Logger::log(LogLevel::INFO, msg);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-array-to-pointer-decay)
+        Logger::log(LogLevel::INFO, std::string(msg));
     }
 }
 
 template <typename T>
-constexpr void log_warn(const T& msg) {
+inline void log_warn(const T& msg) {
     if (Logger::getLevel() <= LogLevel::WARN) {
-        Logger::log(LogLevel::WARN, msg);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-array-to-pointer-decay)
+        Logger::log(LogLevel::WARN, std::string(msg));
     }
 }
 
 template <typename T>
-constexpr void log_error(const T& msg) {
+inline void log_error(const T& msg) {
     if (Logger::getLevel() <= LogLevel::ERROR) {
-        Logger::log(LogLevel::ERROR, msg);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-array-to-pointer-decay)
+        Logger::log(LogLevel::ERROR, std::string(msg));
     }
 }

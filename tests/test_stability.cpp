@@ -70,9 +70,10 @@ TEST(StabilityTest, IrEmitterInvalidPath) {
   // On some platforms/emulators, posix_spawn returns 0 even if exec fails
   // later.
   bool spawn_failed = output.find("posix_spawn failed") != std::string::npos;
+  bool rejected = output.find("not a safe executable") != std::string::npos;
   bool exec_failed =
       output.find("IR emitter exited with code: 127") != std::string::npos;
-  EXPECT_TRUE(spawn_failed || exec_failed) << "Output was: " << output;
+  EXPECT_TRUE(spawn_failed || rejected || exec_failed) << "Output was: " << output;
 }
 
 TEST(StabilityTest, IrEmitterNonExecutable) {
@@ -99,7 +100,24 @@ TEST(StabilityTest, IrEmitterNonExecutable) {
   // posix_spawn might fail with EACCES (13) or return 0 and child exits with
   // 126/127
   bool spawn_failed = output.find("posix_spawn failed") != std::string::npos;
+  bool rejected = output.find("not a safe executable") != std::string::npos;
   bool exec_failed =
       output.find("IR emitter exited with code:") != std::string::npos;
-  EXPECT_TRUE(spawn_failed || exec_failed) << "Output was: " << output;
+  EXPECT_TRUE(spawn_failed || rejected || exec_failed) << "Output was: " << output;
+}
+
+TEST(StabilityTest, IrEmitterPathIsRefusedBeforeAnyProcessStarts) {
+  // No process is started for this path, so the test also runs in Docker.
+  Camera cam("/dev/null", true, "/tmp/linuxcampam emitter+test");
+
+  testing::internal::CaptureStderr();
+  EXPECT_NO_THROW(cam.triggerIrEmitter());
+  const std::string output = testing::internal::GetCapturedStderr();
+
+  EXPECT_NE(output.find("not a safe executable"), std::string::npos)
+      << "Output was: " << output;
+  EXPECT_EQ(output.find("posix_spawn"), std::string::npos)
+      << "Output was: " << output;
+  EXPECT_EQ(output.find("IR emitter exited"), std::string::npos)
+      << "Output was: " << output;
 }

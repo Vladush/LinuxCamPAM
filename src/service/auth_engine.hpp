@@ -4,6 +4,7 @@
 #include "icamera.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -15,18 +16,6 @@
 #include <utility>
 #include <vector>
 
-namespace fs = std::filesystem;
-
-// Constants moved to AuthEngine class to avoid anonymous namespace in header
-
-// Helper: Cosine similarity between two feature vectors.
-// NOTE: With extreme values (>1e30), overflow to inf/inf produces NaN.
-// This is acceptable since real embeddings are normalized to [-1, 1] range.
-// If hardening is needed, use double precision or pre-normalize inputs.
-inline float cosine_similarity(const cv::Mat &a, const cv::Mat &b) {
-  return static_cast<float>(a.dot(b) / (cv::norm(a) * cv::norm(b)));
-}
-
 // Detailed auth result for diagnostics
 struct AuthResult {
   bool success = false;
@@ -35,10 +24,33 @@ struct AuthResult {
   float best_score = 0.0f;
 };
 
+// What the result of a verification means for the next request of the user.
+enum class AuthFailureKind : std::uint8_t {
+  None,         // The verification succeeded.
+  Credential,   // A usable frame did not show the enrolled face: no match, no
+                // face, or nothing enrolled for the camera. Counts toward the
+                // lockout.
+  NotAttempted, // Says nothing about the camera: invalid, locked out or not
+                // enrolled user, or the client went away early.
+  Capture,      // All other failures: timeout, camera or model failure, dark
+                // frame, camera policy, proximity re-check, a client that
+                // went away late (see clientGoneReason()).
+};
+[[nodiscard]] AuthFailureKind classifyAuthFailure(const AuthResult &result);
+
+// The reason for a verification that ended because its client went away,
+// `elapsed` after it started. In the first half of the deadline this says
+// nothing about the camera (Ctrl-C at sudo) and counts as NotAttempted. Later
+// it counts as Capture: otherwise a caller could hold the camera again and
+// again and hang up shortly before each deadline.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+[[nodiscard]] const char *clientGoneReason(std::chrono::milliseconds elapsed,
+                                           std::chrono::milliseconds deadline);
+
 class AuthEngine {
 public:
   AuthEngine();
-  ~AuthEngine();
+  ~AuthEngine() = default;
 
   // Rule of 5: Resource management (OpenCV pointers, mutexes) requires explicit
   // handling
@@ -47,19 +59,27 @@ public:
   AuthEngine(AuthEngine &&) = delete;
   AuthEngine &operator=(AuthEngine &&) = delete;
 
-  [[nodiscard]] bool init(const fs::path &config_path, bool preload_models = true);
+  [[nodiscard]] bool init(const std::filesystem::path &config_path, bool preload_models = true);
 
   using VerificationRunner = std::function<AuthResult(std::string_view, bool)>;
   void setVerificationRunner(VerificationRunner runner) { verification_runner_ = std::move(runner); }
 
+  // For the verification worker; call it before init(). The IR emitter then
+  // stays in the process group of this process, so the supervisor, which
+  // kills that group at the deadline, also ends a hanging emitter.
+  void setHelpersShareProcessGroup(bool share) { helpers_share_process_group_ = share; }
+
   // Operations
   [[nodiscard]] bool verifyUser(std::string_view username);
-  [[nodiscard]] AuthResult verifyUserWithDetails(std::string_view username);
+  // diagnostic selects the CLI-style log lines and image names only; the
+  // returned reason is the same for both kinds of request.
+  [[nodiscard]] AuthResult verifyUserWithDetails(std::string_view username,
+                                                 bool diagnostic = true);
   [[nodiscard]] std::pair<bool, std::string>
   enrollUser(std::string_view username);
   // NOLINTBEGIN(bugprone-easily-swappable-parameters)
   // Risk of swapping username and label is low since they are strictly validated
-  // by the IPC protocol parser in main.cpp. Strong types are overkill here.
+  // by the request handler in request_handler.cpp. Strong types are overkill here.
   [[nodiscard]] bool setLabel(std::string_view username,
                               std::string_view label);
   [[nodiscard]] bool trainUser(std::string_view username,
@@ -79,7 +99,7 @@ public:
   // Config visibility
   [[nodiscard]] std::string getConfigString() const;
   [[nodiscard]] const Configuration &getConfig() const { return config; }
-  [[nodiscard]] std::string getActiveProvider() const;
+  [[nodiscard]] const std::string &getActiveProvider() const;
 
   // Face detection with dynamic resolution, channel normalization, and OpenCL fallback
   [[nodiscard]] cv::Mat detectFaces(const cv::Mat &frame, cv::Mat &out_faces);
@@ -103,13 +123,14 @@ private:
   Configuration config;
   CameraFactory camera_factory_;
   VerificationRunner verification_runner_;
+  bool helpers_share_process_group_ = false;
   AuthResult verifyAndLog(std::string_view username, bool diagnostic);
 
   cv::Ptr<cv::FaceDetectorYN> detector;
   cv::Ptr<cv::FaceRecognizerSF> recognizer;
 
-  fs::path detection_model_path;
-  fs::path recognition_model_path;
+  std::filesystem::path detection_model_path;
+  std::filesystem::path recognition_model_path;
 
   // Helper struct to hold a running camera and its config
   struct ActiveCamera {
@@ -140,11 +161,6 @@ private:
   verifyUserCore(std::string_view username,
                  const PerCameraCallback &callback = nullptr);
 
-  // Helper to match a face in a frame against a stored embedding
-  // Returns score (0.0 - 1.0)
-  [[nodiscard]] float matchFace(const cv::Mat &frame, const cv::Mat &stored_emb,
-                                cv::Mat &out_face);
-
   // Helper to calculate brightness
   [[nodiscard]] static double calculateBrightness(const cv::Mat &frame);
   void fallbackToCPU();
@@ -155,6 +171,7 @@ private:
   void unloadModels();
 
   std::chrono::steady_clock::time_point last_activity_;
+  std::string active_provider_ = "CPU (Default)";
 
   // Lockout state
   struct LockoutState {

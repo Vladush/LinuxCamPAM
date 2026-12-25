@@ -1,0 +1,45 @@
+[Unit]
+Description=LinuxCamPAM Facial Authentication Service
+# Device groups in DeviceAllow= are resolved when the unit starts, so the
+# modules that register them must be loaded first.
+Wants=modprobe@videodev.service modprobe@drm.service
+After=local-fs.target modprobe@videodev.service modprobe@drm.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=root
+Group=root
+RuntimeDirectory=linuxcampam
+RuntimeDirectoryMode=0755
+LogsDirectory=linuxcampam
+ExecStartPre=-/usr/bin/env linux-enable-ir-emitter run
+ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/detect_opencl.sh @CMAKE_INSTALL_FULL_BINDIR@/linuxcampamd
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+# A users_dir or log_file outside these paths needs a drop-in with its own
+# ReadWritePaths= line.
+ReadWritePaths=/etc/linuxcampam -/root/.cache/opencv
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectKernelModules=yes
+ProtectKernelTunables=no
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+DevicePolicy=closed
+DeviceAllow=char-video4linux rw
+DeviceAllow=char-hidraw rw
+DeviceAllow=/dev/uinput rw
+# GPU render nodes. Nodes outside the DRM group (NVIDIA proprietary driver,
+# AMD ROCm) need a drop-in with their own DeviceAllow= lines.
+DeviceAllow=char-drm rw
+
+[Install]
+WantedBy=multi-user.target

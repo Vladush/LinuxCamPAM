@@ -3,11 +3,14 @@
 #include "../common/ipc_protocol.hpp"
 #include "kde_lockscreen.hpp"
 #include "pam_config.hpp"
+#include "../service/utils.hpp"
+#include "cli_result.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <ctime>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
@@ -136,15 +139,29 @@ int run_check_kde(bool brief) {
 
 
 std::string get_current_user() {
-  const char *sudo_user = std::getenv("SUDO_USER");
-  if (sudo_user && strlen(sudo_user) > 0) {
-    return sudo_user;
+  if (getuid() == 0) {
+    const char *sudo_user = std::getenv("SUDO_USER");
+    if (sudo_user != nullptr && sudo_user[0] != '\0') {
+      return sudo_user;
+    }
   }
   const char *user = std::getenv("USER");
-  if (user && strlen(user) > 0) {
+  if (user != nullptr && user[0] != '\0') {
     return user;
   }
   return "";
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+bool response_has_label(const std::string &response, const std::string &label) {
+  std::istringstream stream(response);
+  std::string token;
+  while (stream >> token) {
+    if (token == label) {
+      return true;
+    }
+  }
+  return false;
 }
 
 constexpr int kDefaultCmdTimeoutMs = 5000;
@@ -176,6 +193,12 @@ void print_response(const std::string &resp) {
     std::cerr << "Error: Connection closed by service (empty response)."
               << '\n';
   }
+}
+
+// Prints the reply and gives the exit code for it.
+int report(const std::string &resp, bool succeeded) {
+  print_response(resp);
+  return succeeded ? 0 : 1;
 }
 
 void print_help() {
@@ -221,40 +244,68 @@ int main(int argc, char *argv[]) {
       return 1;
     }
     std::string user = argv[2];
+    if (!linuxcampam::isValidUsername(user)) {
+      std::cerr << "Error: Invalid username." << '\n';
+      return 1;
+    }
 
     // First enroll the user
     std::string resp = send_cmd("ADD_USER " + user, kLongCmdTimeoutMs);
     print_response(resp);
 
     // If successful, prompt for label
-    if (resp.find("ENROLL_SUCCESS") != std::string::npos) {
+    if (linuxcampam::cli::enroll_succeeded(resp)) {
       // Get existing labels
       std::string existing = send_cmd("LIST_EMBEDDINGS " + user);
 
-      std::cout << "Label (default): ";
+      // Ask until the label is one the daemon accepts, so a capture is not
+      // lost to a label with a space or another character that is not allowed.
       std::string label;
-      std::getline(std::cin, label);
-      if (label.empty()) {
-        label = "default";
+      bool first_prompt = true;
+      for (;;) {
+        std::cout << "Label (default): ";
+        if (!std::getline(std::cin, label)) {
+          if (!first_prompt) {
+            std::cerr << "Error: Embedding not saved." << '\n';
+            return 1;
+          }
+          label.clear();
+        }
+        first_prompt = false;
+        if (label.empty()) {
+          label = "default";
+        }
+        if (linuxcampam::isValidLabel(label)) {
+          break;
+        }
+        std::cerr << "Error: A label has 1-32 characters from [a-zA-Z0-9_.-] "
+                     "and does not start with a dot."
+                  << '\n';
       }
 
       // Check if label exists and confirm overwrite
-      if (existing.find(label) != std::string::npos) {
+      if (response_has_label(existing, label)) {
         std::cout << "Label '" << label
                   << "' already exists. Overwrite? [y/N]: ";
         std::string confirm;
         std::getline(std::cin, confirm);
         if (confirm != "y" && confirm != "Y") {
-          std::cout << "Cancelled. Embedding discarded." << '\n';
+          std::cout << "Cancelled. Nothing was saved under this label." << '\n';
           return 0;
         }
       }
 
       std::string label_resp = send_cmd("SET_LABEL " + user + " " + label);
-      if (!label_resp.empty() &&
-          label_resp.find("ERROR") == std::string::npos) {
-        std::cout << "Embedding saved with label: " << label << '\n';
+      if (!linuxcampam::cli::label_saved(label_resp)) {
+        std::cerr << "Error: Embedding not saved ("
+                  << (label_resp.empty() ? "no reply from the service"
+                                         : label_resp.c_str())
+                  << ")." << '\n';
+        return 1;
       }
+      std::cout << "Embedding saved with label: " << label << '\n';
+    } else {
+      return 1;
     }
 
   } else if (op == "train") {
@@ -265,12 +316,20 @@ int main(int argc, char *argv[]) {
     // Parse arguments
     for (int i = 2; i < argc; i++) {
       std::string arg = argv[i];
-      if (arg == "--label" && i + 1 < argc) {
+      if (arg == "--label") {
+        if (i + 1 >= argc) {
+          std::cerr << "Error: --label needs a value." << '\n';
+          return 1;
+        }
         label = argv[++i];
       } else if (arg == "--new") {
         is_new = true;
-      } else if (!arg.empty() && arg.front() != '-') {
+      } else if (!arg.empty() && arg.front() != '-' && user.empty()) {
         user = arg;
+      } else {
+        std::cerr << "Error: Unknown argument '" << arg
+                  << "'. Try 'linuxcampam help'." << '\n';
+        return 1;
       }
     }
 
@@ -285,24 +344,35 @@ int main(int argc, char *argv[]) {
     }
 
     if (getuid() != 0) {
-      std::cerr << "Error: Training face data requires root privileges (sudo)." << '\n';
+      std::cerr << "Error: Training face data requires root privileges (sudo)."
+                << '\n';
+      return 1;
+    }
+    if (!may_access_user(user)) return 1;
+    if (!linuxcampam::isValidUsername(user)) {
+      std::cerr << "Error: Invalid username." << '\n';
       return 1;
     }
 
     if (is_new) {
-      // Prompt for new label
-      std::cout << "New label: ";
-      std::getline(std::cin, label);
+      // Prompt for a new label unless --label already gave one
+      if (label.empty()) {
+        std::cout << "New label: ";
+        std::getline(std::cin, label);
+      }
       if (label.empty()) {
         label = "trained_" + std::to_string(std::time(nullptr));
       }
-      print_response(send_cmd("TRAIN_NEW " + user + " " + label, kLongCmdTimeoutMs));
-    } else {
-      if (label.empty()) {
-        label = "default";
-      }
-      print_response(send_cmd("TRAIN_USER " + user + " " + label, kLongCmdTimeoutMs));
+      const std::string resp =
+          send_cmd("TRAIN_NEW " + user + " " + label, kLongCmdTimeoutMs);
+      return report(resp, linuxcampam::cli::train_succeeded(resp));
     }
+    if (label.empty()) {
+      label = "default";
+    }
+    const std::string resp =
+        send_cmd("TRAIN_USER " + user + " " + label, kLongCmdTimeoutMs);
+    return report(resp, linuxcampam::cli::train_succeeded(resp));
 
   } else if (op == "test") {
     std::string current_user = get_current_user();
@@ -315,12 +385,20 @@ int main(int argc, char *argv[]) {
     } else {
       user = current_user;
     }
-
-    if (!user.empty()) {
-      print_response(send_cmd("TEST_AUTH " + user, linuxcampam::MAX_AUTH_TIMEOUT_MS + linuxcampam::AUTH_IPC_MARGIN_MS));
-    } else {
-      print_response(send_cmd("TEST_AUTH", linuxcampam::MAX_AUTH_TIMEOUT_MS + linuxcampam::AUTH_IPC_MARGIN_MS));
+    // The daemon refuses a name with a space. Say so here, with a clear
+    // message, before a request is sent.
+    if (!user.empty() && !linuxcampam::isValidUsername(user)) {
+      std::cerr << "Error: Invalid username." << '\n';
+      return 1;
     }
+
+    std::string resp;
+    if (!user.empty()) {
+      resp = send_cmd("TEST_AUTH " + user, linuxcampam::MAX_AUTH_TIMEOUT_MS + linuxcampam::AUTH_IPC_MARGIN_MS);
+    } else {
+      resp = send_cmd("TEST_AUTH", linuxcampam::MAX_AUTH_TIMEOUT_MS + linuxcampam::AUTH_IPC_MARGIN_MS);
+    }
+    return report(resp, linuxcampam::cli::test_succeeded(resp));
 
   } else if (op == "list") {
     if (argc < 3) {
@@ -329,7 +407,12 @@ int main(int argc, char *argv[]) {
     }
     std::string user = argv[2];
     if (!may_access_user(user)) return 1;
-    print_response(send_cmd("LIST_EMBEDDINGS " + user));
+    if (!linuxcampam::isValidUsername(user)) {
+      std::cerr << "Error: Invalid username." << '\n';
+      return 1;
+    }
+    const std::string resp = send_cmd("LIST_EMBEDDINGS " + user);
+    return report(resp, !linuxcampam::cli::is_error_reply(resp));
 
   } else if (op == "remove") {
     if (argc < 4) {
@@ -339,6 +422,10 @@ int main(int argc, char *argv[]) {
     }
     std::string user = argv[2];
     if (!may_access_user(user)) return 1;
+    if (!linuxcampam::isValidUsername(user)) {
+      std::cerr << "Error: Invalid username." << '\n';
+      return 1;
+    }
     std::string label;
     for (int i = 3; i < argc; i++) {
       if (std::string(argv[i]) == "--label" && i + 1 < argc) {
@@ -350,34 +437,43 @@ int main(int argc, char *argv[]) {
       std::cout << "Error: --label is required" << '\n';
       return 1;
     }
-    print_response(send_cmd("REMOVE_EMBEDDING " + user + " " + label));
+    const std::string resp = send_cmd("REMOVE_EMBEDDING " + user + " " + label);
+    return report(resp, linuxcampam::cli::remove_succeeded(resp));
 
   } else if (op == "show-config") {
     std::string cfg = send_cmd("GET_CONFIG");
-    if (!cfg.empty()) {
-      std::cout << cfg << '\n';
-    } else {
-      std::cerr << "Error: Could not get config from service." << '\n';
+    if (linuxcampam::cli::is_error_reply(cfg)) {
+      std::cerr << "Error: Could not get config from service";
+      if (!cfg.empty()) {
+        std::cerr << " (" << cfg << ")";
+      }
+      std::cerr << "." << '\n';
+      return 1;
     }
+    std::cout << cfg << '\n';
 
   } else if (op == "debug") {
     if (argc < 3) {
       // No arg: get current level
       std::string lvl = send_cmd("GET_LOG_LEVEL");
-      if (!lvl.empty()) {
-        std::cout << "Current Log Level: " << lvl << '\n';
-      } else {
-        std::cerr << "Error: Could not query log level." << '\n';
+      if (!linuxcampam::cli::is_log_level(lvl)) {
+        std::cerr << "Error: Could not query log level";
+        if (!lvl.empty()) {
+          std::cerr << " (" << lvl << ")";
+        }
+        std::cerr << "." << '\n';
+        return 1;
       }
+      std::cout << "Current Log Level: " << lvl << '\n';
     } else {
       std::string arg = argv[2];
-      if (arg == "on") {
-        print_response(send_cmd("SET_LOG_LEVEL DEBUG"));
-      } else if (arg == "off") {
-        print_response(send_cmd("SET_LOG_LEVEL INFO"));
-      } else {
+      if (arg != "on" && arg != "off") {
         std::cout << "Usage: linuxcampam debug [on|off]" << '\n';
+        return 1;
       }
+      const std::string resp =
+          send_cmd(arg == "on" ? "SET_LOG_LEVEL DEBUG" : "SET_LOG_LEVEL INFO");
+      return report(resp, linuxcampam::cli::log_level_set(resp));
     }
 
   } else if (op == "version" || op == "--version" || op == "-v") {

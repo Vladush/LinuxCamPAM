@@ -5,22 +5,38 @@
 #include "pam_config.hpp"
 #include "kde_lockscreen.hpp"
 #include "remote_session.hpp"
+#include "caller_identity.hpp"
 
 #include <algorithm>
 #include <array>
-#include <climits>
+#include <cerrno>
 #include <cstring>
-#include <pwd.h>
+#include <memory>
 #include <security/pam_ext.h>
 #include <security/pam_modules.h>
+#include <stdexcept>
 #include <string>
-#include <sys/socket.h>
-#include <sys/un.h>
+#include <string_view>
+#include <strings.h>
 #include <syslog.h>
-#include <unistd.h>
 
 namespace {
 namespace kde = linuxcampam::kde;
+
+std::string errno_message(int error) {
+  constexpr size_t kErrnoBufferSize = 256;
+  std::array<char, kErrnoBufferSize> buffer{};
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+  const char *message = strerror_r(error, buffer.data(), buffer.size());
+  return message != nullptr ? std::string(message) : std::string("unknown error");
+#else
+  if (strerror_r(error, buffer.data(), buffer.size()) == 0) {
+    return std::string(buffer.data());
+  }
+  return std::string("unknown error");
+#endif
+}
+
 
 #ifdef LINUXCAMPAM_TEST_SOCKET_PATH
 constexpr const char *PAM_SOCKET_PATH = LINUXCAMPAM_TEST_SOCKET_PATH;
@@ -38,30 +54,29 @@ void set_empty_authtok_if_unset(pam_handle_t *pamh) {
     return;
   }
   if (pam_set_item(pamh, PAM_AUTHTOK, "") != PAM_SUCCESS) {
-    syslog(LOG_WARNING, "Could not set empty PAM_AUTHTOK for kde");
+    pam_syslog(pamh, LOG_WARNING, "Could not set empty PAM_AUTHTOK for kde");
   }
 }
 
-struct SyslogManager {
-  SyslogManager() noexcept {
-    openlog("LinuxCamPAM", LOG_PID | LOG_NDELAY, LOG_AUTHPRIV);
+void secure_zero(char *ptr, size_t len) noexcept {
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 25)
+  explicit_bzero(ptr, len);
+  return;
+#endif
+#endif
+  volatile char *p = ptr;
+  for (size_t i = 0; i < len; ++i) {
+    *p++ = 0;
   }
-  ~SyslogManager() noexcept { closelog(); }
-  SyslogManager(const SyslogManager &) = delete;
-  SyslogManager &operator=(const SyslogManager &) = delete;
-  SyslogManager(SyslogManager &&) = delete;
-  SyslogManager &operator=(SyslogManager &&) = delete;
-};
+}
 
 struct PamResponseDeleter {
-  void operator()(struct pam_response *resp) const {
+  void operator()(struct pam_response *resp) const noexcept {
     if (resp) {
       if (resp[0].resp) {
-        size_t len = std::strlen(resp[0].resp);
-        volatile char *p = resp[0].resp;
-        while (len--) {
-          *p++ = 0;
-        }
+        const size_t len = std::strlen(resp[0].resp);
+        secure_zero(resp[0].resp, len);
         // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory)
         free(resp[0].resp);
       }
@@ -71,10 +86,6 @@ struct PamResponseDeleter {
   }
 };
 using PamResponsePtr = std::unique_ptr<struct pam_response, PamResponseDeleter>;
-
-// RAII handles openlog/closelog automatically
-// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
-static SyslogManager syslog_manager;
 } // namespace
 
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
@@ -92,7 +103,7 @@ PAM_EXTERN int pam_sm_acct_mgmt([[maybe_unused]] pam_handle_t *pamh,
                                 [[maybe_unused]] int argc,
                                 [[maybe_unused]] const char **argv) {
   // NOLINTEND(bugprone-easily-swappable-parameters)
-  return PAM_SUCCESS;
+  return PAM_IGNORE;
 }
 
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
@@ -107,6 +118,9 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
     int retval = pam_get_user(pamh, &user, nullptr);
     if (retval != PAM_SUCCESS) {
       return retval;
+    }
+    if (user == nullptr || user[0] == '\0') {
+      return PAM_USER_UNKNOWN;
     }
 
     PamConfig config = load_pam_config(PAM_CONFIG_PATH);
@@ -124,7 +138,7 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
         stack = kde::scan_effective_stack();
       }
       kde_mode = kde::decide(config, stack);
-      syslog(config.kde_lockscreen_invalid ? LOG_WARNING : LOG_DEBUG,
+      pam_syslog(pamh, config.kde_lockscreen_invalid ? LOG_WARNING : LOG_DEBUG,
              "kde_lockscreen: %s -> %s (%s%s%s)",
              to_string(config.kde_lockscreen),
              kde_mode.single_enter ? "single_enter" : "legacy",
@@ -133,7 +147,8 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
     }
 
 #ifndef DISABLE_WELCOME_MESSAGE
-    if (std::any_of(argv, argv + argc, [](const char *arg) {
+    if (argv != nullptr && argc > 0 &&
+        std::any_of(argv, argv + argc, [](const char *arg) {
           return arg != nullptr && std::strcmp(arg, "no_welcome") == 0;
         })) {
       config.show_welcome = false;
@@ -145,14 +160,16 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
       // If min_uid is 0, the check is disabled.
       // Otherwise, skip authentication for any user with UID < min_uid.
       if (config.min_uid > 0 && *uid < config.min_uid) {
-        syslog(LOG_INFO, "Skipping auth for system user: %s (UID %d < %d)",
-               user, *uid, config.min_uid);
+        pam_syslog(pamh, LOG_INFO,
+                   "Skipping auth for system user: %s (UID %u < %u)", user,
+                   static_cast<unsigned>(*uid),
+                   static_cast<unsigned>(config.min_uid));
         return PAM_IGNORE;
       }
     } else {
       // User doesn't exist locally (or NSS failed).
       // Since we can't verify the UID, we have to assume they aren't allowed.
-      syslog(LOG_WARNING, "User not found in system database: %s", user);
+      pam_syslog(pamh, LOG_WARNING, "User not found in system database: %s", user);
       return PAM_USER_UNKNOWN;
     }
     // Remote logins (SSH and friends) must never be satisfied by whoever is
@@ -177,50 +194,94 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
       }
     }
 
+    // Only the user at the camera (or root) may ask for a face match. su and
+    // polkit helpers run with an effective UID of 0, so the daemon cannot tell
+    // that another user started them; the real UID and PAM_RUSER can.
+    {
+      const void *ruser_ptr = nullptr;
+      if (pam_get_item(pamh, PAM_RUSER, &ruser_ptr) != PAM_SUCCESS) {
+        ruser_ptr = nullptr;
+      }
+      const char *ruser = static_cast<const char *>(ruser_ptr);
+      const bool has_ruser = ruser != nullptr && ruser[0] != '\0';
+      std::optional<uid_t> ruser_uid;
+      if (has_ruser) {
+        ruser_uid = linuxcampam::getUidForUsername(ruser);
+      }
+      // A PAM_RUSER that cannot be resolved is treated as another user.
+      if ((has_ruser && !ruser_uid) ||
+          !linuxcampam::pam::caller_may_use_face(getuid(), *uid, ruser_uid)) {
+        pam_syslog(pamh, LOG_INFO,
+                   "Skipping face auth for %s: requested by another user "
+                   "(uid=%u ruser=%s)",
+                   user, static_cast<unsigned>(getuid()),
+                   has_ruser ? ruser : "");
+        return PAM_IGNORE;
+      }
+    }
+
+    // Build the request before the user is asked anything. A name that the
+    // protocol cannot carry (a space, a control character) is left to the
+    // other PAM modules: the prompt would promise a face login that cannot
+    // happen.
+    std::string reqStr;
+    try {
+      const linuxcampam::protocol::Request req{
+          linuxcampam::protocol::Command::AUTH_REQUEST, {user}};
+      reqStr = req.serialize();
+    } catch (const std::invalid_argument &) {
+      pam_syslog(pamh, LOG_INFO,
+                 "Skipping face auth for %s: the name cannot be sent to "
+                 "linuxcampamd",
+                 user);
+      return PAM_IGNORE;
+    }
+
     // Create a socket to the authentication service
     if (flags & PAM_SILENT) {
       // If Silent, just debug log the version.
-      syslog(LOG_DEBUG, "pam_linuxcampam version %s", LINUXCAMPAM_VERSION);
+      pam_syslog(pamh, LOG_DEBUG, "pam_linuxcampam version %s", LINUXCAMPAM_VERSION);
     } else {
       // Otherwise, log the version.
-      syslog(LOG_INFO, "pam_linuxcampam version %s", LINUXCAMPAM_VERSION);
+      pam_syslog(pamh, LOG_INFO, "pam_linuxcampam version %s", LINUXCAMPAM_VERSION);
     }
 
     if (config.require_confirmation) {
       if (service == nullptr) {
-        syslog(LOG_WARNING, "PAM_SERVICE unavailable; applying confirmation prompt as fallback");
+        pam_syslog(pamh, LOG_WARNING, "PAM_SERVICE unavailable; applying confirmation prompt as fallback");
       }
 
       if (service == nullptr || 
           !kde::is_confirmation_exempt(config, service, kde_mode)) {
-        const char* msg_text = "Press <Enter> to authenticate with face, or type password:";
-        struct pam_message msg = {
-            .msg_style = PAM_PROMPT_ECHO_OFF,
-            .msg = msg_text
-        };
+        constexpr const char *msg_text =
+            "Press <Enter> to authenticate with face, or type password:";
+        struct pam_message msg{};
+        msg.msg_style = PAM_PROMPT_ECHO_OFF;
+        msg.msg = msg_text;
         const struct pam_message *msgp = &msg;
         struct pam_response *resp_pam = nullptr;
 
         const void *conv_ptr = nullptr;
-        if (int ret = pam_get_item(pamh, PAM_CONV, &conv_ptr); 
-            ret == PAM_SUCCESS && conv_ptr != nullptr) {
+        if (int ret = pam_get_item(pamh, PAM_CONV, &conv_ptr);
+            ret == PAM_SUCCESS && conv_ptr != nullptr &&
+            static_cast<const struct pam_conv *>(conv_ptr)->conv != nullptr) {
           const struct pam_conv *conv = static_cast<const struct pam_conv *>(conv_ptr);
           int conv_ret = conv->conv(1, &msgp, &resp_pam, conv->appdata_ptr);
           PamResponsePtr resp_ptr(resp_pam);
           if (conv_ret != PAM_SUCCESS) {
-            syslog(LOG_ERR, "Authentication confirmation failed or canceled for service: %s", service ? service : "unknown");
+            pam_syslog(pamh, LOG_ERR, "Authentication confirmation failed or canceled for service: %s", service ? service : "unknown");
             return PAM_AUTH_ERR;
           }
           if (resp_pam && resp_pam[0].resp && std::strlen(resp_pam[0].resp) > 0) {
-            syslog(LOG_INFO, "User provided password input, skipping face auth to allow fallback.");
+            pam_syslog(pamh, LOG_INFO, "User provided password input, skipping face auth to allow fallback.");
             if (pam_set_item(pamh, PAM_AUTHTOK, resp_pam[0].resp) != PAM_SUCCESS) {
-              syslog(LOG_ERR, "Failed to relay password token to PAM stack");
+              pam_syslog(pamh, LOG_ERR, "Failed to relay password token to PAM stack");
               return PAM_AUTH_ERR;
             }
             return PAM_IGNORE;
           }
         } else {
-          syslog(LOG_ERR, "Failed to get PAM_CONV for confirmation");
+          pam_syslog(pamh, LOG_ERR, "Failed to get PAM_CONV for confirmation");
           return PAM_AUTHINFO_UNAVAIL;
         }
       }
@@ -229,23 +290,20 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
     const int response_timeout_ms = config.auth_timeout_ms + linuxcampam::AUTH_IPC_MARGIN_MS;
     auto sock = linuxcampam::connectUnixSocket(PAM_SOCKET_PATH, response_timeout_ms);
     if (!sock.isValid()) {
-      syslog(LOG_INFO, "Could not connect to linuxcampamd: %m");
+      pam_syslog(pamh, LOG_INFO, "Could not connect to linuxcampamd: %s",
+                 errno_message(errno).c_str());
       return PAM_AUTHINFO_UNAVAIL;
     }
 
-    // Use protocol to serialize request
-    linuxcampam::protocol::Request req{
-        linuxcampam::protocol::Command::AUTH_REQUEST, {user}};
-    std::string reqStr = req.serialize();
-
     if (!linuxcampam::protocol::send_message(sock.get(), reqStr, response_timeout_ms)) {
-      syslog(LOG_ERR, "Failed to send auth request: %m");
+      pam_syslog(pamh, LOG_ERR, "Failed to send auth request: %s",
+                 errno_message(errno).c_str());
       return PAM_AUTHINFO_UNAVAIL;
     }
 
     std::string resp;
     if (linuxcampam::protocol::recv_message(sock.get(), resp, response_timeout_ms)) {
-      if (resp.find("AUTH_SUCCESS") != std::string::npos) {
+      if (resp == "AUTH_SUCCESS") {
         if (kde_mode.single_enter) {
           set_empty_authtok_if_unset(pamh);
         }
@@ -259,17 +317,18 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
           }
 
           if (!welcome_msg.empty()) {
-            struct pam_message msg = {
-                .msg_style = PAM_TEXT_INFO,
-                .msg = welcome_msg.c_str()
-            };
+            struct pam_message msg{};
+            msg.msg_style = PAM_TEXT_INFO;
+            msg.msg = welcome_msg.c_str();
             const struct pam_message *msgp = &msg;
             struct pam_response *resp_pam = nullptr;
 
             const void *conv_ptr = nullptr;
             int ret = pam_get_item(pamh, PAM_CONV, &conv_ptr);
-            if (ret == PAM_SUCCESS && conv_ptr != nullptr) {
-              const struct pam_conv *conv = static_cast<const struct pam_conv *>(conv_ptr);
+            if (ret == PAM_SUCCESS && conv_ptr != nullptr &&
+                static_cast<const struct pam_conv *>(conv_ptr)->conv != nullptr) {
+              const struct pam_conv *conv =
+                  static_cast<const struct pam_conv *>(conv_ptr);
               conv->conv(1, &msgp, &resp_pam, conv->appdata_ptr);
               PamResponsePtr resp_ptr(resp_pam);
             }
@@ -277,21 +336,21 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
         }
 #endif // DISABLE_WELCOME_MESSAGE
 
-        syslog(LOG_INFO, "Authentication successful for user: %s", user);
+        pam_syslog(pamh, LOG_INFO, "Authentication successful for user: %s", user);
         return PAM_SUCCESS;
       } else {
-        syslog(LOG_NOTICE, "Authentication failed for user: %s (Response: %s)",
+        pam_syslog(pamh, LOG_NOTICE, "Authentication failed for user: %s (Response: %s)",
                user, resp.c_str());
       }
     } else {
-      syslog(LOG_ERR, "Failed to read response from service");
+      pam_syslog(pamh, LOG_ERR, "Failed to read response from service");
     }
   } catch (const std::exception &e) {
-    syslog(LOG_ERR, "LinuxCamPAM: Exception during authentication: %s",
+    pam_syslog(pamh, LOG_ERR, "LinuxCamPAM: Exception during authentication: %s",
            e.what());
     return PAM_AUTHINFO_UNAVAIL;
   } catch (...) {
-    syslog(LOG_ERR, "LinuxCamPAM: Unknown exception during authentication");
+    pam_syslog(pamh, LOG_ERR, "LinuxCamPAM: Unknown exception during authentication");
     return PAM_AUTHINFO_UNAVAIL;
   }
   return PAM_AUTH_ERR;

@@ -44,10 +44,10 @@ min_brightness = 40 ; Only participate if scene brightness > 40
 ```
 
 - **path**: Device path (e.g., `/dev/video0`, or persistent udev symlinks like `/dev/v4l/by-path/pci-...-video-index0` or `/dev/v4l/by-id/...`). Persistent `/dev/v4l/by-*` paths are recommended across reboots and suspend cycles because `/dev/video*` indices can change dynamically. LinuxCamPAM securely canonicalizes these symlinks to their underlying `/dev/video*` character devices.
-- **type**: Camera type tag (`ir`, `rgb`, or custom). Used for matching user profile data (`embedding_<type>`).
+- **type**: Camera type tag (`ir`, `rgb` or `generic`). Used for matching user profile data (`embeddings_<type>`). Upper case is accepted and stored in lower case; other values are rejected. A camera that had another type name in an older version must be changed to `generic`: face data that a profile holds under one such name is then read as `generic`. If a profile holds data under several such names, or already has `generic` data, enroll the face again.
 - **min_brightness**: Minimum average pixel intensity (0-255). If a camera's image is darker than this, it is skipped (unless `mandatory=true`).
-- **mandatory**: `true` or `false` (default: `false`). Only used in **Adaptive** policy.
-  - If `true`, this camera matches are **required**. Failure to capture or match (or being too dark) will cause authentication failure.
+- **mandatory**: `true` or `false` (default: `true` for `type = ir`, `false` otherwise). Only used in **Adaptive** policy.
+  - If `true`, this camera's match is **required**. Failure to capture or match (or being too dark) will cause authentication failure. Under **Adaptive** policy, IR cameras (`type = ir`) are always required and setting `mandatory = false` is rejected at config load.
   - If `false`, this camera is conditional. It contributes if valid, but its failure (or darkness) does not fail auth immediately (unless no cameras participate).
 
 #### 3. Authentication Policy
@@ -57,8 +57,8 @@ Control how cameras behave and set recognition thresholds in the `[Auth]` sectio
 ```ini
 [Auth]
 policy = adaptive
-threshold = 0.363           ; Similarity threshold (higher = stricter). Default ~0.36-0.4.
-detection_threshold = 0.9   ; Face detection confidence (0.0-1.0).
+threshold = 0.363           ; Similarity threshold, 0.2-1.0 (higher = stricter). Default ~0.36-0.4.
+detection_threshold = 0.9   ; Face detection confidence (0.1-1.0).
 timeout_ms = 3000           ; Verification deadline (1-60000 milliseconds).
 max_embeddings = 5          ; Max face profiles per user (0 = unlimited).
 ```
@@ -96,10 +96,16 @@ ir_ambient_subtraction = off  ; on | off. Deferred in this release (must be off/
 
 - **enroll_hdr**: Multi-exposure capture for difficult lighting (backlit scenes). Acceptable values: `auto`, `on`, `off`. Applies to both initial enrollment (`add`) and subsequent training (`train`). Can be overridden per-camera via `[Camera.<name>].enroll_hdr`.
 - **enroll_averaging**: Frame averaging to reduce sensor noise (especially on IR cameras). Applies to both enrollment and training. Can be overridden per-camera via `[Camera.<name>].enroll_averaging`.
-- **enroll_average_frames**: Number of frames to average during enrollment and training (bounded 1 to 15). Can be overridden per-camera via `[Camera.<name>].enroll_average_frames`.
+- **enroll_average_frames**: Number of frames to average during enrollment and training (bounded 1 to 15; `0` is rejected). Can be overridden per-camera via `[Camera.<name>].enroll_average_frames` (omit the per-camera key to inherit the global `[Capture]` value).
 - **ir_ambient_subtraction**: Deferred in this release (must be `off` or omitted). Requests to enable it are rejected fail-closed. Overrides per camera via `ambient_subtraction` are similarly deferred.
 
 > **Capture Precedence:** Per-camera settings in `[Camera.<name>]` take precedence over global `[Capture]` defaults. Verification/authentication uses separate speed-focused settings (`verify_averaging`, `verify_average_frames`) and defaults to fast single-frame capture.
+>
+> **IR Burst Completeness & Overexposure Filtering:** IR captures read a candidate burst, reject ambiguous or overexposed frames, and require complete frame bursts (retrying once on a transient failure). Enabling `verify_averaging` trades extra capture latency for noise reduction and can fail if too many frames in the burst are dropped or blown out.
+
+#### Embedding Labels
+
+New and renamed embedding labels (`setLabel`, `train --new`, or creating a new label during `train`) must be 1 to 32 characters using `[a-zA-Z0-9_.-]`, without a leading `.` or `..`. Existing legacy labels (such as labels containing spaces) remain valid for `remove` and in-place `train` refinement.
 
 #### 5. Proximity Sensor (Optional)
 
@@ -128,7 +134,7 @@ lock_command = loginctl lock-sessions
 - **always_wake_on_presence_detected**: If `true` (default), automatically emits a wake event whenever the user's presence is newly detected. **Security Warning:** Enabling this allows "zero-interaction" unlocking, which is vulnerable to unintended walk-by unlocks. Note that physical coercion is an inherent risk to all biometrics regardless of this setting. See the [Threat Model](THREAT_MODEL_AND_RISK_ASSESSMENT.md) for details.
 - **wake_confidence_threshold / lock_confidence_threshold**: Confidence thresholds (0-100) to trigger wake or lock. Decoupling these prevents rapid toggling.
 - **lock_timeout_seconds**: Time in seconds the user must be absent before the `lock_command` is executed.
-- **lock_command**: The executable to run when locking.
+- **lock_command**: The executable to run when locking. The daemon waits up to 10 seconds for it. A command that is still running then is left running, so a screen locker that stays in the foreground keeps the screen locked; it ends when the service stops or restarts. At most eight such commands run at the same time; a further one is ended after its 10 seconds.
 
 > [!WARNING]
 > **Secure Execution:** For security reasons, the `lock_command` is executed directly via `posix_spawnp` (bypassing `/bin/sh`). Shell features such as pipes (`|`), redirects (`>`), `&&`, and variable expansion are **not supported**. Ensure your command is a simple binary path with standard arguments (e.g., `swaylock -f -c 000000`).
@@ -172,6 +178,7 @@ confirmation_exempt_services = gdm-password, sddm, lightdm, login, swaylock, i3l
 
 - **lockout_attempts**: Number of failed attempts before temporary lockout.
 - **lockout_duration_sec**: Duration of lockout in seconds (default 300s = 5 minutes).
+  - Only a verification that got a usable frame and did not find the enrolled face in it counts toward the lockout. Every other failed verification of an enrolled user (timeout, camera or emitter failure, a frame that is too dark, the camera policy, the proximity re-check, models that do not load) starts a pause for that user instead: 1 second, doubled with each such failure in a row, up to 30 seconds. During the pause the daemon refuses face requests for that user at once, also from `sudo` and login managers, and PAM falls back to the password. A success, or a failure that counts toward the lockout, ends the row. A request whose client goes away in the first half of the deadline (for example Ctrl-C at `sudo`) is not counted; later it counts like a timeout. The pause has no setting.
 - **require_confirmation**: If `true` (default), blocks silent privilege escalation by requiring you to press `<Enter>` to invoke the camera, or type a password to seamlessly bypass face authentication altogether. This stops passive authentication; it does not stop malware already running as you, which can answer the prompt itself.
 - **allow_remote_sessions**: If `false` (default), face authentication is skipped for remote logins (`sshd`, `cockpit`, `xrdp-sesman`, `remote`, or any session whose `PAM_RHOST` is another host) and PAM falls back to the password. Leave this off: the camera can only see whoever is at the machine, not the remote user.
   - **Known limitation**: If sudoers enables both `pam_rhost` and `fqdn`, `sudo` can pass the machine's canonical hostname (such as `mybox.example`) as `PAM_RHOST` while `gethostname()` returns `mybox`. The names don't match, so face authentication is skipped for local `sudo` and the password is used instead. Default Linux `sudo` configurations aren't affected. To restore face authentication, add `Defaults !pam_rhost` to sudoers with `visudo`, rather than setting `allow_remote_sessions = true`, which would re-enable it for real remote logins.
@@ -266,5 +273,8 @@ uses an independent timer and continues during verification, enrollment, or trai
 
 Malformed INI syntax, invalid recognized values, and configuration read errors reject
 the new configuration. A missing configuration file continues to use defaults.
+`sudo linuxcampamd --check-config` says whether the daemon and the PAM module accept the
+installed file, and why not; the packages run it after an upgrade and print a warning when
+it is refused.
 If an enforced proximity sensor disconnects or returns a read error, authentication
 is denied until presence is reported again (restart the service to reconnect a failed sensor).

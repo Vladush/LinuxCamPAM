@@ -6,11 +6,14 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
-#include <cstdio>
+#include <fcntl.h>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 enum class KdeLockscreenMode : std::uint8_t { Auto, SingleEnter, Legacy };
@@ -64,24 +67,16 @@ inline void process_pam_config_line(std::string_view line,
 [[nodiscard]] inline PamConfig resolve_pam_config(const PamConfigState &state) {
   PamConfig config;
 
-  // Lookup: [Security] > any other section that defines the key > default.
+  // Match daemon precedence: [Security] > [Auth] > [General].
   auto get_value = [&](const std::string &key) -> std::optional<std::string> {
-    if (auto sec_it = state.data.find("Security"); sec_it != state.data.end()) {
-      if (auto kv_it = sec_it->second.find(key); kv_it != sec_it->second.end()) {
+    for (const char *section : {"Security", "Auth", "General", ""}) {
+      auto sec_it = state.data.find(section);
+      if (sec_it == state.data.end()) continue;
+      auto kv_it = sec_it->second.find(key);
+      if (kv_it != sec_it->second.end()) {
         return kv_it->second;
       }
     }
-
-    auto it = std::find_if(
-        state.data.begin(), state.data.end(),
-        [&](const auto &pair) {
-          return pair.first != "Security" &&
-                 pair.second.find(key) != pair.second.end();
-        });
-    if (it != state.data.end()) {
-      return it->second.at(key);
-    }
-
     return std::nullopt;
   };
 
@@ -99,16 +94,22 @@ inline void process_pam_config_line(std::string_view line,
 
   // --- min_uid ---
   if (auto uid_opt = get_value("min_uid")) {
-    if (auto parsed = config_parser::parse_int_strict(*uid_opt, 0)) {
-      config.min_uid = static_cast<uid_t>(*parsed);
+    const auto parsed = config_parser::parse_uint32_strict(
+        *uid_opt, 0,
+        static_cast<uint32_t>(std::numeric_limits<uid_t>::max() - 1));
+    if (!parsed) {
+      throw std::invalid_argument("Invalid min_uid");
     }
+    config.min_uid = static_cast<uid_t>(*parsed);
   }
 
   // --- require_confirmation ---
   if (auto rc_opt = get_value("require_confirmation")) {
-    if (auto b = config_parser::parse_bool_strict(*rc_opt)) {
-      config.require_confirmation = *b;
+    const auto b = config_parser::parse_bool_strict(*rc_opt);
+    if (!b) {
+      throw std::invalid_argument("Invalid require_confirmation");
     }
+    config.require_confirmation = *b;
   }
 
   // --- allow_remote_sessions ---
@@ -137,9 +138,11 @@ inline void process_pam_config_line(std::string_view line,
 #ifndef DISABLE_WELCOME_MESSAGE
   // --- show_welcome ---
   if (auto sw_opt = get_value("show_welcome")) {
-    if (auto b = config_parser::parse_bool_strict(*sw_opt)) {
-      config.show_welcome = *b;
+    const auto b = config_parser::parse_bool_strict(*sw_opt);
+    if (!b) {
+      throw std::invalid_argument("Invalid show_welcome");
     }
+    config.show_welcome = *b;
   }
 
   // --- welcome_message ---
@@ -151,30 +154,65 @@ inline void process_pam_config_line(std::string_view line,
   return config;
 }
 
-// C-style FILE* avoids iostream, which causes linker issues in PIC PAM modules.
+// Avoid iostream in the PIC PAM module; read through a checked descriptor.
 [[nodiscard]] inline PamConfig load_pam_config(const char *path) {
   PamConfigState state;
-
-  linuxcampam::FileHandle f(std::fopen(path, "re"));
-
-  if (!f) {
-    if (errno != ENOENT) throw std::invalid_argument("Cannot open PAM configuration");
-    return resolve_pam_config(state);
+  if (path == nullptr || path[0] == '\0' ||
+      std::string_view(path).find('\0') != std::string_view::npos) {
+    throw std::invalid_argument("Invalid PAM configuration path");
   }
+
+  linuxcampam::FileDescriptor fd(
+      open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK));
+  if (!fd.isValid()) {
+    if (errno == ENOENT) {
+      return resolve_pam_config(state);
+    }
+    throw std::invalid_argument("Cannot open PAM configuration");
+  }
+
+  struct stat st {};
+  if (fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    throw std::invalid_argument("PAM configuration is not a regular file");
+  }
+  constexpr off_t kMaxConfigBytes = static_cast<off_t>(1024) * 1024;
+  if (st.st_size > kMaxConfigBytes) {
+    throw std::invalid_argument("PAM configuration is too large");
+  }
+#ifndef LINUXCAMPAM_TEST_CONFIG_PATH
+  if (geteuid() == 0 && (st.st_uid != 0 || (st.st_mode & S_IWOTH) != 0)) {
+    throw std::invalid_argument("PAM configuration ownership is unsafe");
+  }
+#endif
 
   // Accumulate complete lines so long exemption lists are never parsed in pieces.
   std::string line;
-  for (int c = std::fgetc(f.get()); c != EOF; c = std::fgetc(f.get())) {
+  std::string buffer(static_cast<size_t>(std::max<off_t>(st.st_size, 0)), '\0');
+  size_t total = 0;
+  while (total < buffer.size()) {
+    const ssize_t n = read(fd.get(), buffer.data() + total,
+                           buffer.size() - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      throw std::invalid_argument("Cannot read PAM configuration");
+    }
+    if (n == 0) break;
+    total += static_cast<size_t>(n);
+  }
+  buffer.resize(total);
+
+  for (char c : buffer) {
     if (c == '\n') {
       process_pam_config_line(line, state);
       line.clear();
     } else {
       constexpr size_t kMaxConfigLineLength = 64ULL * 1024ULL;
-      if (line.size() >= kMaxConfigLineLength) throw std::invalid_argument("Configuration line too long");
-      line += static_cast<char>(c);
+      if (line.size() >= kMaxConfigLineLength) {
+        throw std::invalid_argument("Configuration line too long");
+      }
+      line += c;
     }
   }
-  if (std::ferror(f.get())) throw std::invalid_argument("Cannot read PAM configuration");
   if (!line.empty()) process_pam_config_line(line, state);
 
   return resolve_pam_config(state);
