@@ -3,6 +3,8 @@
 
 #include <fstream>
 #include <gtest/gtest.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 class AuthConfigTest : public ::testing::Test {
 protected:
@@ -166,4 +168,34 @@ TEST_F(AuthConfigTest, RejectsDirectoryAsConfiguration) {
   config.threshold = kCustomThreshold;
   EXPECT_FALSE(config.load(std::filesystem::current_path()));
   EXPECT_FLOAT_EQ(config.threshold, kCustomThreshold);
+}
+
+TEST_F(AuthConfigTest, RootRefusesAConfigThatOthersCanChange) {
+  if (geteuid() != 0) {
+    GTEST_SKIP() << "the owner and mode check applies only when running as root";
+  }
+  constexpr uid_t kOtherUid = 65534; // nobody
+  createConfig("[Auth]\nthreshold = 0.5\n");
+
+  // Owned by root and not writable by others: accepted.
+  ASSERT_EQ(chmod("config_test.ini", 0644), 0);
+  {
+    Configuration config;
+    EXPECT_TRUE(config.load("config_test.ini"));
+  }
+
+  // Writable by everybody: refused.
+  ASSERT_EQ(chmod("config_test.ini", 0666), 0);
+  {
+    Configuration config;
+    EXPECT_FALSE(config.load("config_test.ini"));
+  }
+
+  // Owned by another user: refused. Some containers do not allow the chown;
+  // this part is then left out.
+  ASSERT_EQ(chmod("config_test.ini", 0644), 0);
+  if (chown("config_test.ini", kOtherUid, static_cast<gid_t>(-1)) == 0) {
+    Configuration config;
+    EXPECT_FALSE(config.load("config_test.ini"));
+  }
 }

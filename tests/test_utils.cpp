@@ -251,3 +251,149 @@ TEST(UtilsTest, AddCloseInheritedFdsFallbackClosesNonCloexecFdInChild) {
   EXPECT_TRUE(WIFEXITED(status));
   EXPECT_EQ(WEXITSTATUS(status), 0);
 }
+
+// --- execute_command_spawn: runs the lock command of the config ---
+
+TEST(UtilsTest, ExecuteCommandSpawnReturnsTheExitStatus) {
+  TempScriptDir tmp("linuxcampam-spawn-status");
+  ASSERT_FALSE(tmp.dir.empty());
+  const fs::path ok = tmp.writeScript("ok", "#!/bin/sh\nexit 0\n");
+  const fs::path seven = tmp.writeScript("seven", "#!/bin/sh\nexit 7\n");
+  const fs::path killed = tmp.writeScript("killed", "#!/bin/sh\nkill -9 $$\n");
+
+  EXPECT_EQ(linuxcampam::execute_command_spawn(ok.string()), 0);
+  EXPECT_EQ(linuxcampam::execute_command_spawn(seven.string()), 7);
+  // A command that ends by a signal has no exit status.
+  EXPECT_EQ(linuxcampam::execute_command_spawn(killed.string()), -1);
+  // The first word is looked up in PATH, as the lock command of a config is.
+  EXPECT_EQ(linuxcampam::execute_command_spawn("true"), 0);
+  EXPECT_NE(linuxcampam::execute_command_spawn(
+                "/nonexistent/linuxcampam-lock-command"),
+            0);
+}
+
+TEST(UtilsTest, ExecuteCommandSpawnSplitsArgumentsWithQuotesAndEscapes) {
+  TempScriptDir tmp("linuxcampam-spawn-args");
+  ASSERT_FALSE(tmp.dir.empty());
+  const fs::path out = tmp.dir / "args.txt";
+  const fs::path script = tmp.writeScript(
+      "print_args",
+      "#!/bin/sh\n"
+      "for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '" +
+          out.string() + "'\n");
+
+  const std::string command =
+      script.string() +
+      " plain 'two words' \"double quoted\" back\\ slash\ttab";
+  ASSERT_EQ(linuxcampam::execute_command_spawn(command), 0);
+
+  std::vector<std::string> lines;
+  {
+    std::ifstream in(out);
+    std::string line;
+    while (std::getline(in, line)) {
+      lines.push_back(line);
+    }
+  }
+  EXPECT_EQ(lines, (std::vector<std::string>{"plain", "two words",
+                                             "double quoted", "back slash",
+                                             "tab"}));
+}
+
+TEST(UtilsTest, ExecuteCommandSpawnRejectsMalformedCommandLines) {
+  constexpr size_t kTooLong = 4097;
+  EXPECT_EQ(linuxcampam::execute_command_spawn(""), -1);
+  EXPECT_EQ(linuxcampam::execute_command_spawn("   "), -1);
+  EXPECT_EQ(linuxcampam::execute_command_spawn("true 'unterminated"), -1);
+  EXPECT_EQ(linuxcampam::execute_command_spawn("true \"unterminated"), -1);
+  EXPECT_EQ(linuxcampam::execute_command_spawn("true \\"), -1);
+  EXPECT_EQ(
+      linuxcampam::execute_command_spawn(std::string("true ") + '\x01'), -1);
+  EXPECT_EQ(linuxcampam::execute_command_spawn(std::string(kTooLong, 'a')),
+            -1);
+  EXPECT_EQ(linuxcampam::execute_command_spawn("true", 0), -1);
+  EXPECT_EQ(linuxcampam::execute_command_spawn("true", -1), -1);
+}
+
+TEST(UtilsTest, ExecuteCommandSpawnKillsTheProcessGroupAtTheDeadline) {
+  SubreaperGuard subreaper;
+  if (!subreaper.active) {
+    GTEST_SKIP() << "PR_SET_CHILD_SUBREAPER unavailable in this environment";
+  }
+
+  TempScriptDir tmp("linuxcampam-spawn-hang");
+  ASSERT_FALSE(tmp.dir.empty());
+  const fs::path pid_file = tmp.dir / "grandchild.pid";
+  const fs::path hang_script = tmp.writeScript(
+      "hang_command",
+      "#!/bin/sh\n"
+      "sleep 30 &\n"
+      "echo $! > '" +
+          pid_file.string() +
+          "'\n"
+          "wait\n");
+
+  const auto start = std::chrono::steady_clock::now();
+  const int result = linuxcampam::execute_command_spawn(hang_script.string(),
+                                                        kShortTimeoutMs);
+  const auto elapsed = std::chrono::steady_clock::now() - start;
+
+  EXPECT_EQ(result, -1);
+  EXPECT_LT(elapsed, kMaxTimeoutDuration);
+
+  pid_t grandchild = -1;
+  {
+    std::ifstream pf(pid_file);
+    pf >> grandchild;
+  }
+  ASSERT_GT(grandchild, 0);
+
+  int status = 0;
+  pid_t reaped = 0;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (std::chrono::steady_clock::now() < until) {
+    reaped = waitpid(grandchild, &status, WNOHANG);
+    if (reaped != 0) {
+      break;
+    }
+    std::this_thread::sleep_for(kPollStep);
+  }
+  EXPECT_EQ(reaped, grandchild);
+  if (reaped == 0) {
+    (void)kill(grandchild, SIGKILL);
+    (void)waitpid(grandchild, &status, 0);
+  }
+  EXPECT_TRUE(WIFSIGNALED(status));
+  EXPECT_EQ(WTERMSIG(status), SIGKILL);
+}
+
+TEST(UtilsTest, ExecuteCommandSpawnGivesTheCommandNoInheritedDescriptors) {
+  std::array<int, 2> pipefd{};
+  ASSERT_EQ(pipe(pipefd.data()), 0);
+  linuxcampam::FileDescriptor read_fd(pipefd.at(0));
+  linuxcampam::FileDescriptor write_fd(pipefd.at(1));
+  ASSERT_GT(write_fd.get(), STDERR_FILENO);
+
+  const int flags = fcntl(write_fd.get(), F_GETFD);
+  ASSERT_GE(flags, 0);
+  ASSERT_EQ(flags & FD_CLOEXEC, 0);
+
+  TempScriptDir tmp("linuxcampam-spawn-fds");
+  ASSERT_FALSE(tmp.dir.empty());
+  // Exit 42: the pipe of the caller is still open. Exit 43: stdin, stdout or
+  // stderr is not /dev/null.
+  const fs::path probe = tmp.writeScript(
+      "check_fds.sh",
+      "#!/bin/sh\n"
+      "if [ -p \"/proc/$$/fd/$1\" ]; then\n"
+      "  exit 42\n"
+      "fi\n"
+      "for fd in 0 1 2; do\n"
+      "  [ \"/proc/$$/fd/$fd\" -ef /dev/null ] || exit 43\n"
+      "done\n"
+      "exit 0\n");
+
+  EXPECT_EQ(linuxcampam::execute_command_spawn(
+                probe.string() + " " + std::to_string(write_fd.get())),
+            0);
+}
