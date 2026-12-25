@@ -425,7 +425,8 @@ jobs:
 
   publish-release:
     name: Publish Release
-    # Every other job of this workflow must pass before a tag is published.
+    # The only publisher of a release. Every other job of this workflow must
+    # pass before a tag is published.
     needs:
       - build-asan
       - build-clang
@@ -437,8 +438,16 @@ jobs:
       - test-arch-linux-package
     if: ${{ github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
+    # One publisher at a time for a tag. A second run for the same tag waits,
+    # and the tag check below decides which of them publishes. A run that is
+    # not for a tag gets a group of its own.
+    concurrency:
+      group: release-${{ github.ref_type == 'tag' && github.ref_name || github.run_id }}
+      cancel-in-progress: false
     permissions:
       contents: write
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
     steps:
       # A tag that was moved after this run started is published by the run
       # for its new commit, not with the packages that were built here.
