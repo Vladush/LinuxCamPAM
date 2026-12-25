@@ -58,19 +58,25 @@ void set_empty_authtok_if_unset(pam_handle_t *pamh) {
   }
 }
 
+void secure_zero(char *ptr, size_t len) noexcept {
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 25)
+  explicit_bzero(ptr, len);
+  return;
+#endif
+#endif
+  volatile char *p = ptr;
+  for (size_t i = 0; i < len; ++i) {
+    *p++ = 0;
+  }
+}
+
 struct PamResponseDeleter {
   void operator()(struct pam_response *resp) const noexcept {
     if (resp) {
       if (resp[0].resp) {
         const size_t len = std::strlen(resp[0].resp);
-#if defined(__GLIBC__) && __GLIBC_PREREQ(2, 25)
-        explicit_bzero(resp[0].resp, len);
-#else
-        volatile char *p = resp[0].resp;
-        for (size_t i = 0; i < len; ++i) {
-          *p++ = 0;
-        }
-#endif
+        secure_zero(resp[0].resp, len);
         // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory)
         free(resp[0].resp);
       }

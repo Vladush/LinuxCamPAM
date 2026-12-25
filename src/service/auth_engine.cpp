@@ -1012,7 +1012,7 @@ AuthFailureKind classifyAuthFailure(const AuthResult &result) {
     return AuthFailureKind::None;
   }
   const std::string &reason = result.reason;
-  if (reason.find("Face mismatch") == 0 || reason == "No face detected" ||
+  if (reason.rfind("Face mismatch", 0) == 0 || reason == "No face detected" ||
       reason == "Authentication failed") {
     return AuthFailureKind::Credential;
   }
@@ -1144,7 +1144,7 @@ AuthEngine::enrollUser(std::string_view username) {
   } else {
     j = json{{"username", username}, {"created", std::time(nullptr)}};
   }
-  for (auto &ac : active_cameras) {
+  for (const auto &ac : active_cameras) {
     j.erase("_pending_" + ac.config.type);
   }
 
