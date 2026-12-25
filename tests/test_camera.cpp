@@ -1,5 +1,6 @@
 #include "../src/service/camera.hpp"
 #include "../src/service/camera_frames.hpp"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace linuxcampam;
@@ -104,6 +106,71 @@ TEST_F(CameraTest, TriggerIrEmitterTimesOutAndReapsProcessGroup) {
   }
   EXPECT_TRUE(WIFSIGNALED(status));
   EXPECT_EQ(WTERMSIG(status), SIGKILL);
+}
+
+TEST_F(CameraTest, TriggerIrEmitterGivesTheEmitterNoInheritedDescriptors) {
+  // A descriptor of the daemon that is not close-on-exec: only the spawn
+  // actions can keep it out of the emitter, which runs as root.
+  std::array<int, 2> pipefd{};
+  ASSERT_EQ(pipe(pipefd.data()), 0);
+  struct ClosePipe {
+    std::array<int, 2> fds;
+    ~ClosePipe() {
+      (void)close(fds.at(0));
+      (void)close(fds.at(1));
+    }
+    ClosePipe(const ClosePipe &) = delete;
+    ClosePipe &operator=(const ClosePipe &) = delete;
+    ClosePipe(ClosePipe &&) = delete;
+    ClosePipe &operator=(ClosePipe &&) = delete;
+  } close_pipe{pipefd};
+  ASSERT_GT(pipefd.at(1), STDERR_FILENO);
+
+  std::string tmpl = "/tmp/linuxcampam-irfds-XXXXXX";
+  char *created = mkdtemp(tmpl.data());
+  ASSERT_NE(created, nullptr);
+  const fs::path tmp_dir(created);
+  struct CleanupDir {
+    fs::path dir;
+    ~CleanupDir() {
+      std::error_code ec;
+      fs::remove_all(dir, ec);
+    }
+    CleanupDir(const CleanupDir &) = delete;
+    CleanupDir &operator=(const CleanupDir &) = delete;
+    CleanupDir(CleanupDir &&) = delete;
+    CleanupDir &operator=(CleanupDir &&) = delete;
+  } cleanup{tmp_dir};
+
+  // The emitter has no output, so the script writes what it sees to a file.
+  const fs::path report = tmp_dir / "report.txt";
+  const fs::path script = tmp_dir / "check_fds.sh";
+  const std::string leaked = std::to_string(pipefd.at(1));
+  {
+    std::ofstream f(script);
+    // Only shell builtins look at the descriptors, so no helper process is
+    // needed to read them.
+    f << "#!/bin/sh\n"
+      << "result=clean\n"
+      << "if [ -p \"/proc/$$/fd/" << leaked << "\" ]; then\n"
+      << "  result=inherited\n"
+      << "fi\n"
+      << "for fd in 0 1 2; do\n"
+      << "  [ \"/proc/$$/fd/$fd\" -ef /dev/null ] || result=stdio\n"
+      << "done\n"
+      << "echo \"$result\" > '" << report.string() << "'\n";
+  }
+  ASSERT_EQ(chmod(script.c_str(), 0755), 0);
+
+  Camera cam("/dev/video0", true, script);
+  cam.triggerIrEmitter();
+
+  std::string result;
+  {
+    std::ifstream in(report);
+    in >> result;
+  }
+  EXPECT_EQ(result, "clean");
 }
 
 namespace {
@@ -461,6 +528,156 @@ TEST_F(CameraTest, IrBurstRetriesOnceOnTransientReadFailure) {
         resolveMockDevice);
     cv::Mat frame = cam.captureAveraged(kTestAverageFrames3);
     EXPECT_FALSE(frame.empty());
+  }
+}
+
+namespace {
+constexpr uint8_t kIrDarkPixelVal = 1;        // below the dark threshold of 3
+constexpr uint8_t kIrSaturatedPixelVal = 255; // every pixel clipped
+constexpr int kIrAmbiguousStep = 10;
+
+// The tests below count the bursts. One retry, so two bursts: a change of
+// this number must be a decision, not a side effect.
+static_assert(linuxcampam::IR_BURST_RETRY_ATTEMPTS == 2,
+              "an IR capture reads one burst and retries once");
+
+// One IR burst as a mock session plays it: for each read, whether it
+// succeeds and which brightness the frame has.
+struct IrBurstCase {
+  const char *name;
+  bool (*read_ok)(int index);
+  uint8_t (*pixel)(int index);
+};
+
+bool readAlwaysOk(int) { return true; }
+bool readDropsThird(int index) { return index != 2; }
+uint8_t pixelDark(int) { return kIrDarkPixelVal; }
+uint8_t pixelLit(int) { return kIrLitPixelVal; }
+uint8_t pixelSaturated(int) { return kIrSaturatedPixelVal; }
+uint8_t pixelRamp(int index) {
+  return static_cast<uint8_t>((index + 1) * kIrAmbiguousStep);
+}
+uint8_t pixelTwoLitThenDark(int index) {
+  return index < 2 ? kIrLitPixelVal : kIrDarkPixelVal;
+}
+
+// Bursts that must never give a frame: a frame from one of them would let an
+// unlit or unusable picture through as a live IR capture.
+const std::array<IrBurstCase, 4> kFailingIrBursts = {{
+    {"all frames dark", readAlwaysOk, pixelDark},
+    {"ambiguous brightness", readAlwaysOk, pixelRamp},
+    {"one dropped read", readDropsThird, pixelLit},
+    {"all frames overexposed", readAlwaysOk, pixelSaturated},
+}};
+
+void scriptWarmup(SessionState &state) {
+  for (int i = 0; i < linuxcampam::CAMERA_WARMUP_FRAMES; ++i) {
+    state.read_results.push_back(true);
+    state.read_values.push_back(kIrLitPixelVal);
+  }
+}
+
+void scriptBurst(SessionState &state, const IrBurstCase &burst, int reads) {
+  for (int i = 0; i < reads; ++i) {
+    state.read_results.push_back(burst.read_ok(i));
+    state.read_values.push_back(burst.pixel(i));
+  }
+}
+} // namespace
+
+TEST_F(CameraTest, IrCaptureFailsClosedWhenBothBurstsFail) {
+  constexpr int kBurstReads = linuxcampam::kDefaultMaxCandidateReads;
+  for (const auto &burst : kFailingIrBursts) {
+    SCOPED_TRACE(burst.name);
+    auto state = std::make_shared<SessionState>();
+    scriptWarmup(*state);
+    for (int attempt = 0; attempt < linuxcampam::IR_BURST_RETRY_ATTEMPTS;
+         ++attempt) {
+      scriptBurst(*state, burst, kBurstReads);
+    }
+
+    EmitterRecordingCamera cam(
+        kRequestedDevice, true, "",
+        [state]() { return std::make_unique<MockCameraSession>(state); },
+        resolveMockDevice);
+    cv::Mat frame = cam.capture();
+
+    EXPECT_TRUE(frame.empty());
+    // The warm-up and exactly two bursts: no third attempt, and no read past
+    // the script, where the mock would hand out a bright frame.
+    EXPECT_EQ(state->read_count,
+              linuxcampam::CAMERA_WARMUP_FRAMES +
+                  linuxcampam::IR_BURST_RETRY_ATTEMPTS * kBurstReads);
+    EXPECT_EQ(state->read_seq_idx, state->read_results.size());
+    EXPECT_EQ(cam.emitter_calls, 1);
+  }
+}
+
+TEST_F(CameraTest, IrCaptureStopsAfterTheFirstGoodBurst) {
+  constexpr int kBurstReads = linuxcampam::kDefaultMaxCandidateReads;
+  const IrBurstCase lit = {"lit", readAlwaysOk, pixelLit};
+
+  // A good first burst: no second one is read.
+  {
+    auto state = std::make_shared<SessionState>();
+    scriptWarmup(*state);
+    scriptBurst(*state, lit, kBurstReads);
+    EmitterRecordingCamera cam(
+        kRequestedDevice, true, "",
+        [state]() { return std::make_unique<MockCameraSession>(state); },
+        resolveMockDevice);
+    EXPECT_FALSE(cam.capture().empty());
+    EXPECT_EQ(state->read_count,
+              linuxcampam::CAMERA_WARMUP_FRAMES + kBurstReads);
+  }
+
+  // A dark first burst and a good second one: the one retry is used.
+  {
+    auto state = std::make_shared<SessionState>();
+    scriptWarmup(*state);
+    scriptBurst(*state, kFailingIrBursts.front(), kBurstReads);
+    scriptBurst(*state, lit, kBurstReads);
+    EmitterRecordingCamera cam(
+        kRequestedDevice, true, "",
+        [state]() { return std::make_unique<MockCameraSession>(state); },
+        resolveMockDevice);
+    EXPECT_FALSE(cam.capture().empty());
+    EXPECT_EQ(state->read_count,
+              linuxcampam::CAMERA_WARMUP_FRAMES + 2 * kBurstReads);
+  }
+}
+
+TEST_F(CameraTest, IrAveragedCaptureFailsClosedWhenBothBurstsFail) {
+  // collectLitFramesResult(3) reads max(6, 3 * 2 + 2) = 8 candidates.
+  constexpr int kBurstReads = std::max(linuxcampam::kDefaultMaxCandidateReads,
+                                       kTestAverageFrames3 * 2 + 2);
+  // A strobe with two lit frames only: fewer than the three wanted.
+  const IrBurstCase too_few_lit = {"too few lit frames", readAlwaysOk,
+                                   pixelTwoLitThenDark};
+  std::vector<IrBurstCase> bursts(kFailingIrBursts.begin(),
+                                  kFailingIrBursts.end());
+  bursts.push_back(too_few_lit);
+
+  for (const auto &burst : bursts) {
+    SCOPED_TRACE(burst.name);
+    auto state = std::make_shared<SessionState>();
+    scriptWarmup(*state);
+    for (int attempt = 0; attempt < linuxcampam::IR_BURST_RETRY_ATTEMPTS;
+         ++attempt) {
+      scriptBurst(*state, burst, kBurstReads);
+    }
+
+    EmitterRecordingCamera cam(
+        kRequestedDevice, true, "",
+        [state]() { return std::make_unique<MockCameraSession>(state); },
+        resolveMockDevice);
+    cv::Mat frame = cam.captureAveraged(kTestAverageFrames3);
+
+    EXPECT_TRUE(frame.empty());
+    EXPECT_EQ(state->read_count,
+              linuxcampam::CAMERA_WARMUP_FRAMES +
+                  linuxcampam::IR_BURST_RETRY_ATTEMPTS * kBurstReads);
+    EXPECT_EQ(state->read_seq_idx, state->read_results.size());
   }
 }
 

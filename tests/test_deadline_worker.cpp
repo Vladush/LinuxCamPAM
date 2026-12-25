@@ -3,10 +3,12 @@
 #include <gtest/gtest.h>
 #include <array>
 #include <chrono>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <signal.h>
 #include <thread>
+#include <unistd.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -43,6 +45,34 @@ TEST(DeadlineWorkerTest, ReusesWorkerAndReapsItOnDestruction) {
   }
   EXPECT_EQ(kill(pid, 0), -1);
   EXPECT_EQ(errno, ESRCH);
+}
+
+TEST(DeadlineWorkerTest, WorkerDoesNotInheritDescriptorsOfTheSupervisor) {
+  // A descriptor of the supervisor that is not close-on-exec: only the spawn
+  // actions can keep it out of the worker.
+  std::array<int, 2> pipefd{};
+  ASSERT_EQ(pipe(pipefd.data()), 0);
+  linuxcampam::FileDescriptor read_fd(pipefd.at(0)), write_fd(pipefd.at(1));
+  ASSERT_GT(write_fd.get(), DeadlineWorker::CHANNEL_FD);
+  const int flags = fcntl(write_fd.get(), F_GETFD);
+  ASSERT_GE(flags, 0);
+  ASSERT_EQ(flags & FD_CLOEXEC, 0);
+
+  DeadlineWorker worker({DEADLINE_WORKER_FIXTURE});
+  const auto leaked =
+      worker.request("fd " + std::to_string(write_fd.get()), kDefaultTimeoutMs);
+  ASSERT_TRUE(leaked.has_value());
+  if (!leaked.has_value()) return;
+  // The number may be free or hold something of the worker itself, but never
+  // the pipe of the supervisor.
+  EXPECT_NE(leaked.value(), "pipe");
+
+  // The fixture does see what is open: its own channel is a socket.
+  const auto channel = worker.request(
+      "fd " + std::to_string(DeadlineWorker::CHANNEL_FD), kDefaultTimeoutMs);
+  ASSERT_TRUE(channel.has_value());
+  if (!channel.has_value()) return;
+  EXPECT_EQ(channel.value(), "socket");
 }
 
 TEST(DeadlineWorkerTest, TimeoutTerminatesBlockingWorkAndNextRequestRecovers) {

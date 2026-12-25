@@ -103,6 +103,36 @@ TEST(UtilsTest, GetIrEmitterVersionRejectsNonZeroExitAndControlChars) {
   EXPECT_TRUE(linuxcampam::getIREmitterVersion(non_exec.string()).empty());
 }
 
+TEST(UtilsTest, GetIrEmitterVersionGivesTheEmitterNoInheritedDescriptors) {
+  // A descriptor of the caller that is not close-on-exec: only the spawn
+  // actions can keep it out of the emitter.
+  std::array<int, 2> pipefd{};
+  ASSERT_EQ(pipe(pipefd.data()), 0);
+  linuxcampam::FileDescriptor read_fd(pipefd.at(0));
+  linuxcampam::FileDescriptor write_fd(pipefd.at(1));
+  ASSERT_GT(write_fd.get(), STDERR_FILENO);
+  const int flags = fcntl(write_fd.get(), F_GETFD);
+  ASSERT_GE(flags, 0);
+  ASSERT_EQ(flags & FD_CLOEXEC, 0);
+
+  TempScriptDir tmp("linuxcampam-irver-fds");
+  ASSERT_FALSE(tmp.dir.empty());
+  const std::string leaked = std::to_string(write_fd.get());
+  // Prints a version only when the pipe of the caller is not open here. The
+  // test is a shell builtin, so no helper process reads the descriptor.
+  const fs::path script = tmp.writeScript(
+      "emitter",
+      "#!/bin/sh\n"
+      "if [ -p \"/proc/$$/fd/" +
+          leaked +
+          "\" ]; then\n"
+          "  exit 42\n"
+          "fi\n"
+          "echo 6.0.1\n");
+
+  EXPECT_EQ(linuxcampam::getIREmitterVersion(script.string()), "6.0.1");
+}
+
 TEST(UtilsTest, GetIrEmitterVersionRejectsUnsafeOrMissingPaths) {
   EXPECT_TRUE(linuxcampam::getIREmitterVersion("").empty());
   EXPECT_TRUE(linuxcampam::getIREmitterVersion("relative/emitter").empty());
