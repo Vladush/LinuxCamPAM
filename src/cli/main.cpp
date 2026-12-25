@@ -385,6 +385,12 @@ int main(int argc, char *argv[]) {
     } else {
       user = current_user;
     }
+    // The daemon refuses a name with a space. Say so here, with a clear
+    // message, before a request is sent.
+    if (!user.empty() && !linuxcampam::isValidUsername(user)) {
+      std::cerr << "Error: Invalid username." << '\n';
+      return 1;
+    }
 
     std::string resp;
     if (!user.empty()) {

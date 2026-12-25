@@ -134,6 +134,15 @@ TEST_F(RequestHandlerTest, AuthRequestForAnotherUserNeverStartsAVerification) {
   EXPECT_EQ(verifications, 2);
 }
 
+TEST_F(RequestHandlerTest, TestAuthWithMoreThanOneArgumentIsRefused) {
+  // The same rule as for AUTH_REQUEST: "alice smith" is not "alice".
+  EXPECT_EQ(send("TEST_AUTH alice smith", kAlice), "ERROR Invalid Arguments");
+  EXPECT_EQ(send("TEST_AUTH alice smith", kRoot), "ERROR Invalid Arguments");
+  EXPECT_EQ(verifications, 0);
+  EXPECT_EQ(send("TEST_AUTH alice", kAlice), "HW_OK | AUTH_SUCCESS");
+  EXPECT_EQ(verifications, 1);
+}
+
 TEST_F(RequestHandlerTest, AuthRequestWithMoreThanOneArgumentIsRefused) {
   // A name with a space arrives as two arguments. Verifying only the first
   // word would let the face of alice open the account "alice smith".

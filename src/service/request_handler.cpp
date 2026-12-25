@@ -136,6 +136,11 @@ std::string handleRequest(const std::string &request, uid_t caller_uid,
       break;
     }
     case Command::TEST_AUTH: {
+      if (req.args.size() > 1) {
+        // As for AUTH_REQUEST: never test only the first word of a name.
+        response = "ERROR Invalid Arguments";
+        break;
+      }
       std::string user = req.args.empty() ? "" : req.args.front();
       if (!user.empty()) {
         if (!check_permission(user)) {
