@@ -207,9 +207,9 @@ void Camera::triggerIrEmitter() {
   // kills that group (the supervisor of the verification worker) ends it too.
   if (setup_err == 0 && ir_emitter_own_process_group_) {
     setup_err = posix_spawnattr_setflags(attr.get(), POSIX_SPAWN_SETPGROUP);
-  }
-  if (setup_err == 0 && ir_emitter_own_process_group_) {
-    setup_err = posix_spawnattr_setpgroup(attr.get(), 0);
+    if (setup_err == 0) {
+      setup_err = posix_spawnattr_setpgroup(attr.get(), 0);
+    }
   }
   if (setup_err != 0) {
     log_error("[Camera] Failed to configure posix_spawn for IR emitter: " +
