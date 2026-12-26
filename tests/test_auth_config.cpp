@@ -198,4 +198,33 @@ TEST_F(AuthConfigTest, RootRefusesAConfigThatOthersCanChange) {
     Configuration config;
     EXPECT_FALSE(config.load("config_test.ini"));
   }
+
+  // Writable for a group: fine for the group of root, refused for any other
+  // group. Left out as well when the container does not allow the chown.
+  constexpr gid_t kOtherGid = 65534; // nogroup
+  ASSERT_EQ(chmod("config_test.ini", 0664), 0);
+  if (chown("config_test.ini", 0, 0) == 0) {
+    Configuration config;
+    EXPECT_TRUE(config.load("config_test.ini"));
+  }
+  if (chown("config_test.ini", 0, kOtherGid) == 0) {
+    Configuration config;
+    EXPECT_FALSE(config.load("config_test.ini"));
+  }
+}
+
+TEST_F(AuthConfigTest, ConfigOverTheSizeLimitIsRefused) {
+  // Before, such a file was cut off at the limit and parsed as if complete,
+  // so the settings behind the limit were silently lost.
+  const std::string line = "; padding to pass the size limit\n";
+  std::string content = "[Auth]\nthreshold = 0.5\n";
+  while (content.size() <= static_cast<size_t>(linuxcampam::MAX_CONFIG_BYTES)) {
+    content += line;
+  }
+  createConfig(content);
+  if (geteuid() == 0) {
+    ASSERT_EQ(chmod("config_test.ini", 0644), 0);
+  }
+  Configuration config;
+  EXPECT_FALSE(config.load("config_test.ini"));
 }

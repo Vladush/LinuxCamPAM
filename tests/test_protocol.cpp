@@ -1,7 +1,14 @@
 #include "ipc_protocol.hpp"
 #include "../src/cli/cli_result.hpp"
 
+#include <arpa/inet.h>
+#include <array>
+#include <cerrno>
+#include <cstring>
 #include <gtest/gtest.h>
+#include <string>
+#include <sys/socket.h>
+#include <unistd.h>
 
 using namespace linuxcampam::protocol;
 
@@ -123,4 +130,53 @@ TEST(CliResultTest, LogLevelErrorIsNotAnErrorReply) {
   EXPECT_TRUE(log_level_set("LOG_LEVEL_DEBUG"));
   EXPECT_TRUE(log_level_set("LOG_LEVEL_INFO"));
   EXPECT_FALSE(log_level_set("ERROR Invalid Log Level"));
+}
+
+TEST(ProtocolTest, FrameOfAnotherProtocolVersionIsRefused) {
+  constexpr int kTimeoutMs = 1000;
+  std::array<int, 2> fds{};
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds.data()), 0);
+  struct CloseBoth {
+    std::array<int, 2> fds;
+    ~CloseBoth() {
+      (void)close(fds.at(0));
+      (void)close(fds.at(1));
+    }
+    CloseBoth(const CloseBoth &) = delete;
+    CloseBoth &operator=(const CloseBoth &) = delete;
+    CloseBoth(CloseBoth &&) = delete;
+    CloseBoth &operator=(CloseBoth &&) = delete;
+  } close_both{fds};
+
+  // A frame with the version number of the release before. That release had
+  // the length in host byte order, so its frames must not be read as frames
+  // of this one. The version is checked before the length, so the byte order
+  // of the length in this test plays no role.
+  const std::string payload = "GET_VERSION";
+  std::array<char, kHeaderSize> header{};
+  header.at(0) = static_cast<char>(PROTOCOL_VERSION - 1);
+  const uint32_t length = htonl(static_cast<uint32_t>(payload.size()));
+  std::memcpy(header.data() + 1, &length, sizeof(length));
+  ASSERT_EQ(write(fds.at(0), header.data(), header.size()),
+            static_cast<ssize_t>(header.size()));
+  ASSERT_EQ(write(fds.at(0), payload.data(), payload.size()),
+            static_cast<ssize_t>(payload.size()));
+
+  std::string received;
+  errno = 0;
+  EXPECT_FALSE(recv_message(fds.at(1), received, kTimeoutMs));
+  EXPECT_EQ(errno, EPROTO);
+}
+
+TEST(ProtocolTest, FrameOfThisVersionPasses) {
+  constexpr int kTimeoutMs = 1000;
+  std::array<int, 2> fds{};
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds.data()), 0);
+  const std::string payload = "GET_VERSION";
+  std::string received;
+  EXPECT_TRUE(send_message(fds.at(0), payload, kTimeoutMs));
+  EXPECT_TRUE(recv_message(fds.at(1), received, kTimeoutMs));
+  EXPECT_EQ(received, payload);
+  (void)close(fds.at(0));
+  (void)close(fds.at(1));
 }

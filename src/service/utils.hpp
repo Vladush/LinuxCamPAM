@@ -79,6 +79,14 @@ enumerateCameras();
 poll_remaining_ms(std::chrono::steady_clock::time_point deadline,
                   std::chrono::steady_clock::time_point now);
 
+// Splits a command line into its arguments, as execute_command_spawn() runs
+// it: no shell, single and double quotes, backslash escapes. Nothing when the
+// line is empty, too long, has a control character or does not end its quotes.
+// The config loader uses it, so that a malformed lock_command is found at
+// start and not when the screen must be locked.
+[[nodiscard]] std::optional<std::vector<std::string>>
+splitCommandLine(const std::string &command_line);
+
 // execute_command_spawn() returns this for a command that was still running
 // at the deadline.
 inline constexpr int COMMAND_STILL_RUNNING = -2;

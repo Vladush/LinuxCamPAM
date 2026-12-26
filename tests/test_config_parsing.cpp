@@ -246,6 +246,24 @@ TEST_F(ConfigParsingTest, EmitterPathMustHaveExecutablePathSyntax) {
             "/opt/linuxcampam-test/no-such-emitter");
 }
 
+TEST_F(ConfigParsingTest, LockCommandMustBeAWellFormedCommandLine) {
+  // Before, such a command was found only when the screen had to be locked.
+  // The third one loses its end to the INI comment sign: only double quotes
+  // protect a '#'.
+  for (const std::string value :
+       {"swaylock -c '000000", "loginctl lock-sessions \\",
+        "swaylock -c '#000000'"}) {
+    SCOPED_TRACE(value);
+    std::istringstream input("[Proximity]\nlock_command=" + value + "\n");
+    EXPECT_FALSE(loadStream(input));
+  }
+
+  loadConfig("[Proximity]\nlock_command=swaylock -f -c '00 00 00'\n");
+  EXPECT_EQ(config.lock_command, "swaylock -f -c '00 00 00'");
+  loadConfig("[Proximity]\nlock_command=swaylock -c \"#000000\"\n");
+  EXPECT_EQ(config.lock_command, "swaylock -c \"#000000\"");
+}
+
 TEST_F(ConfigParsingTest, PerformanceSettings) {
   loadConfig(R"(
 [Performance]

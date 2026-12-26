@@ -140,7 +140,10 @@ struct Request {
   }
 };
 
-constexpr uint8_t PROTOCOL_VERSION = 1;
+// Version 2: the frame length is in network byte order. Version 1 sent it in
+// host order, so a daemon and a client of different versions must not read
+// each other's frames; they fail with EPROTO.
+constexpr uint8_t PROTOCOL_VERSION = 2;
 constexpr int64_t kMsPerSec = 1000;
 constexpr int64_t kNsPerMs = 1000000;
 constexpr int kDefaultIpcTimeoutMs = 2000;

@@ -147,19 +147,30 @@ bool Configuration::load(const fs::path &config_path,
     log_error("Configuration is not a readable regular file: " + config_path.string());
     return false;
   }
-  struct stat st {};
-  if (::stat(config_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
-    log_error("Configuration is not a regular file: " + config_path.string());
-    return false;
-  }
-  if (geteuid() == 0 && (st.st_uid != 0 || (st.st_mode & S_IWOTH) != 0)) {
-    log_error("Configuration ownership is unsafe: " + config_path.string());
-    return false;
-  }
   linuxcampam::FileDescriptor fd(
       open(config_path.c_str(), O_RDONLY | O_CLOEXEC));
   if (!fd.isValid()) {
     log_error("Failed to open configuration file: " + config_path.string());
+    return false;
+  }
+  // Check the file that is open, not the path: the path can name another file
+  // a moment later.
+  struct stat st {};
+  if (fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    log_error("Configuration is not a regular file: " + config_path.string());
+    return false;
+  }
+  // Root's group may write the file; any other group may not.
+  const bool foreign_group_can_write =
+      (st.st_mode & S_IWGRP) != 0 && st.st_gid != 0;
+  if (geteuid() == 0 && (st.st_uid != 0 || (st.st_mode & S_IWOTH) != 0 ||
+                         foreign_group_can_write)) {
+    log_error("Configuration ownership is unsafe: " + config_path.string());
+    return false;
+  }
+  // A longer file was cut off before and parsed as if it were complete.
+  if (st.st_size > static_cast<off_t>(linuxcampam::MAX_CONFIG_BYTES)) {
+    log_error("Configuration file is too large: " + config_path.string());
     return false;
   }
   std::string contents;
@@ -483,6 +494,12 @@ void Configuration::parse_ini_into_self(
   lock_confidence_threshold = get_int("Proximity.lock_confidence_threshold", "5", 0, kMaxConfidence);
   lock_timeout_seconds = get_int("Proximity.lock_timeout_seconds", "10", 0);
   lock_command = get("Proximity.lock_command", "loginctl lock-sessions");
+  // Found here, a malformed command stops the start with a clear reason. Found
+  // at lock time, the screen would stay open.
+  if (!lock_command.empty() && !linuxcampam::splitCommandLine(lock_command)) {
+    throw std::invalid_argument(
+        "Invalid lock_command: not a well-formed command line (check the quotes)");
+  }
 
   // Other settings
   if (ini.count("Storage.save_success_images")) save_success = get_bool("Storage.save_success_images", "false");

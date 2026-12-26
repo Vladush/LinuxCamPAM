@@ -449,6 +449,21 @@ TEST(UtilsTest, ExecuteCommandSpawnRejectsMalformedCommandLines) {
   EXPECT_EQ(linuxcampam::execute_command_spawn("true", -1), -1);
 }
 
+TEST(UtilsTest, SplitCommandLineGivesTheArgumentsOrNothing) {
+  // The config loader asks this function about lock_command, so both must
+  // agree with what execute_command_spawn() runs.
+  const auto args = linuxcampam::splitCommandLine(
+      "swaylock -f -c '00 00 00' \"a b\" c\\ d");
+  ASSERT_TRUE(args.has_value());
+  EXPECT_EQ(*args, (std::vector<std::string>{"swaylock", "-f", "-c",
+                                             "00 00 00", "a b", "c d"}));
+
+  for (const char *bad :
+       {"", "   ", "true 'unterminated", "true \"unterminated", "true \\"}) {
+    EXPECT_FALSE(linuxcampam::splitCommandLine(bad).has_value()) << bad;
+  }
+}
+
 TEST(UtilsTest, ExecuteCommandSpawnLeavesACommandRunningAtTheDeadline) {
   SubreaperGuard subreaper;
   if (!subreaper.active) {

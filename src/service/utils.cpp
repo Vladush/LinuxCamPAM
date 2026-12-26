@@ -27,6 +27,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
@@ -443,11 +444,11 @@ std::string getIREmitterVersion(std::string_view path, int timeout_ms) {
   return output;
 }
 
-int execute_command_spawn(const std::string &command_line, int timeout_ms) {
+std::optional<std::vector<std::string>>
+splitCommandLine(const std::string &command_line) {
   constexpr size_t kMaxCommandLength = 4096;
-  if (command_line.empty() || command_line.length() > kMaxCommandLength ||
-      timeout_ms <= 0) {
-    return -1;
+  if (command_line.empty() || command_line.length() > kMaxCommandLength) {
+    return std::nullopt;
   }
 
   // Simple string tokenizer respecting single and double quotes.
@@ -460,7 +461,7 @@ int execute_command_spawn(const std::string &command_line, int timeout_ms) {
   for (char c : command_line) {
     const auto uc = static_cast<unsigned char>(c);
     if (std::iscntrl(uc) != 0 && std::isspace(uc) == 0) {
-      return -1;
+      return std::nullopt;
     }
     if (escape_next) {
       current_arg += c;
@@ -489,12 +490,26 @@ int execute_command_spawn(const std::string &command_line, int timeout_ms) {
     current_arg += c;
   }
   if (escape_next || in_single_quote || in_double_quote) {
-    return -1;
+    return std::nullopt;
   }
   if (!current_arg.empty()) {
     args.push_back(current_arg);
   }
-  if (args.empty()) return -1;
+  if (args.empty()) {
+    return std::nullopt;
+  }
+  return args;
+}
+
+int execute_command_spawn(const std::string &command_line, int timeout_ms) {
+  if (timeout_ms <= 0) {
+    return -1;
+  }
+  auto split = splitCommandLine(command_line);
+  if (!split) {
+    return -1;
+  }
+  std::vector<std::string> args = std::move(*split);
 
   runningCommands().collectEnded();
 

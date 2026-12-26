@@ -180,7 +180,11 @@ inline void process_pam_config_line(std::string_view line,
     throw std::invalid_argument("PAM configuration is too large");
   }
 #ifndef LINUXCAMPAM_TEST_CONFIG_PATH
-  if (geteuid() == 0 && (st.st_uid != 0 || (st.st_mode & S_IWOTH) != 0)) {
+  // As in the daemon: root's group may write the file, another group may not.
+  const bool foreign_group_can_write =
+      (st.st_mode & S_IWGRP) != 0 && st.st_gid != 0;
+  if (geteuid() == 0 && (st.st_uid != 0 || (st.st_mode & S_IWOTH) != 0 ||
+                         foreign_group_can_write)) {
     throw std::invalid_argument("PAM configuration ownership is unsafe");
   }
 #endif

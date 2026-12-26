@@ -341,8 +341,15 @@ int main(int argc, const char *const argv[]) {
     const int status = linuxcampam::execute_command_spawn(cfg.lock_command);
     if (status == linuxcampam::COMMAND_STILL_RUNNING) {
       log_info("Lock command is still running; it is left running.");
+    } else if (status > 0) {
+      // Its own exit status, or the error number when it could not start.
+      log_warn("Lock command failed with status " + std::to_string(status) +
+               " (its exit status, or the error number if it could not start).");
     } else if (status != 0) {
-      log_warn("Lock command failed: " + std::to_string(status));
+      // The command line itself was checked when the config was loaded.
+      log_warn("Lock command gave no exit status: it could not be started, "
+               "it was ended by a signal, or too many lock commands were "
+               "still running.");
     }
   });
   std::optional<HardwareManager> hw_manager;
