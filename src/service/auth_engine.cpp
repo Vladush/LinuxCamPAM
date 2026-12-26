@@ -591,12 +591,16 @@ int AuthEngine::generateEmbedding(const cv::Mat &frame,
                                   cv::Mat &out_aligned_face) {
   out_embedding.clear();
   out_aligned_face.release();
+  // Set where the models failed. A return of 0 alone would look like a frame
+  // without a face, which counts toward the lockout.
+  embedding_error_ = false;
 
   if (frame.empty())
     return 0;
 
   if (!ensureModelsLoaded() || !recognizer) {
     log_error("generateEmbedding: Recognizer unavailable or failed to load");
+    embedding_error_ = true;
     return 0;
   }
 
@@ -606,10 +610,15 @@ int AuthEngine::generateEmbedding(const cv::Mat &frame,
     bgr = detectFaces(frame, faces);
   } catch (const cv::Exception &e) {
     log_error("generateEmbedding: Detection failed: " + std::string(e.what()));
+    embedding_error_ = true;
     return 0;
   }
-  if (bgr.empty())
+  if (bgr.empty()) {
+    // The frame was not empty, so the detection gave up: no detector, a
+    // failed switch to the CPU, or a frame format it cannot use.
+    embedding_error_ = true;
     return 0;
+  }
 
   const int num_faces = faces.rows;
   if (faces.empty() || num_faces <= 0) {
@@ -625,6 +634,7 @@ int AuthEngine::generateEmbedding(const cv::Mat &frame,
   if (faces.cols <= linuxcampam::YUNET_FACE_SCORE_INDEX ||
       faces.type() != CV_32F) {
     log_error("generateEmbedding: Unexpected detector output shape/type");
+    embedding_error_ = true;
     return 0;
   }
 
@@ -632,6 +642,7 @@ int AuthEngine::generateEmbedding(const cv::Mat &frame,
       faces.at<float>(0, linuxcampam::YUNET_FACE_SCORE_INDEX);
   if (!std::isfinite(best_score)) {
     log_warn("generateEmbedding: Non-finite detector score");
+    embedding_error_ = true;
     return 0;
   }
 
@@ -677,6 +688,7 @@ int AuthEngine::generateEmbedding(const cv::Mat &frame,
         log_error("generateEmbedding: Failed to switch to CPU recognizer");
         out_embedding.clear();
         out_aligned_face.release();
+        embedding_error_ = true;
         return 0;
       }
       try {
@@ -686,6 +698,7 @@ int AuthEngine::generateEmbedding(const cv::Mat &frame,
                   std::string(cpu_e.what()));
         out_embedding.clear();
         out_aligned_face.release();
+        embedding_error_ = true;
         return 0;
       }
     } else {
@@ -693,13 +706,16 @@ int AuthEngine::generateEmbedding(const cv::Mat &frame,
                 std::string(e.what()));
       out_embedding.clear();
       out_aligned_face.release();
+      embedding_error_ = true;
       return 0;
     }
   }
 
   if (!linuxcampam::isValidEmbedding(out_embedding)) {
+    // A face was found, but the recognizer gave no usable vector for it.
     out_embedding.clear();
     out_aligned_face.release();
+    embedding_error_ = true;
     return 0;
   }
 
@@ -759,6 +775,7 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
   int failures = 0;
   int mandatory_failures = 0;
   bool any_no_face = false;
+  bool processing_error = false;
   std::optional<float> overall_best_score;
 
   log_info("Verifying user " + std::string(username) + " with policy " +
@@ -890,6 +907,15 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
       result.reason = "Verification timeout";
       return result;
     }
+    if (embedding_error_) {
+      // The models failed on this frame. That says nothing about the face.
+      processing_error = true;
+      failures++;
+      if ((ac.config.mandatory || ac.config.type == "ir")) mandatory_failures++;
+      if (callback)
+        callback(id, frame, false, 0.0f, "Recognition error");
+      continue;
+    }
 
     if (num_faces >= 1 && linuxcampam::isValidEmbedding(curr_emb_vec)) {
       if (num_faces > 1) {
@@ -926,6 +952,7 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
       }
 
       if (match_failed) {
+        processing_error = true;
         failures++;
         if ((ac.config.mandatory || ac.config.type == "ir")) mandatory_failures++;
         if (callback)
@@ -990,6 +1017,10 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
       }
     } else if (any_no_face) {
       result.reason = "No face detected";
+    } else if (processing_error) {
+      // Not a credential failure: classifyAuthFailure() does not count it
+      // toward the lockout.
+      result.reason = "Recognition error";
     } else {
       result.reason = "Authentication failed";
     }
@@ -1142,6 +1173,16 @@ AuthEngine::enrollUser(std::string_view username) {
   if (auto j_opt = loadUserJsonSafe(user_file)) {
     j = std::move(*j_opt);
   } else {
+    // Only a profile that does not exist is created here. One that is there
+    // but was refused (a symlink, too large, not readable, not valid JSON)
+    // must not be replaced: that would lose the other face data of the user.
+    std::error_code status_ec;
+    const auto status = fs::symlink_status(user_file, status_ec);
+    if (status.type() != fs::file_type::not_found) {
+      log_error("Enroll: the existing profile cannot be used and is not "
+                "overwritten: " + user_file.string());
+      return {false, "Existing profile is unreadable; repair or remove it first."};
+    }
     j = json{{"username", username}, {"created", std::time(nullptr)}};
   }
   for (const auto &ac : active_cameras) {
@@ -1347,16 +1388,15 @@ bool AuthEngine::trainUser(std::string_view username,
     const bool matches_existing = std::any_of(
         active_cameras.begin(), active_cameras.end(), [&](const ActiveCamera &ac) {
           const std::string emb_array_key = "embeddings_" + ac.config.type;
-          if (j.contains(emb_array_key) && j.at(emb_array_key).is_array()) {
-            const auto &arr = j.at(emb_array_key);
-            if (std::any_of(arr.begin(), arr.end(), [&](const json &entry) {
-                  return tryGetEntryLabel(entry) == effective_label;
-                })) {
-              return true;
-            }
+          if (!j.contains(emb_array_key) || !j.at(emb_array_key).is_array()) {
+            return false;
           }
-          const std::string legacy_key = "embedding_" + ac.config.type;
-          return effective_label == "default" && j.contains(legacy_key);
+          // The old single entry has the label "default". That is a valid
+          // label, so it never comes here.
+          const auto &arr = j.at(emb_array_key);
+          return std::any_of(arr.begin(), arr.end(), [&](const json &entry) {
+            return tryGetEntryLabel(entry) == effective_label;
+          });
         });
     if (!matches_existing) {
       return false;
@@ -1396,12 +1436,15 @@ bool AuthEngine::trainUser(std::string_view username,
     (void)embeddingArray(j, ac.config.type);
     auto &arr = j.at(emb_array_key);
 
+    // From here on a camera that cannot be updated is skipped. A return would
+    // throw away what was already done for the cameras before it.
     if (create_new) {
       if (config.max_embeddings > 0 &&
           arr.size() >=
               static_cast<size_t>(config.max_embeddings)) {
-        log_warn("Max embeddings reached for " + std::string(username));
-        return false;
+        log_warn("Train: Max embeddings reached for " + std::string(username) +
+                 " on camera " + id + "; skipping.");
+        continue;
       }
       arr.push_back({
           {"label", effective_label},
@@ -1418,6 +1461,20 @@ bool AuthEngine::trainUser(std::string_view username,
                              });
       if (it != arr.end()) {
         auto &entry = *it;
+        const std::string model_version =
+            getModelVersion(recognition_model_path);
+        if (entry.contains("model_version") &&
+            entry.at("model_version").is_string() &&
+            entry.at("model_version").get<std::string>() != model_version) {
+          // A vector of another recognition model cannot be averaged with one
+          // of this model. Verification skips such an entry, so replace it.
+          entry.update({{"data", new_vec}, {"created", std::time(nullptr)},
+                        {"model_version", model_version}});
+          log_info("Train: Replaced embedding '" + effective_label +
+                   "' of another model version");
+          updated_any = true;
+          continue;
+        }
         if (!entry.contains("data") || !entry.at("data").is_array()) {
           log_warn("Train: Existing embedding '" + effective_label +
                    "' has invalid data; skipping.");
@@ -1458,12 +1515,20 @@ bool AuthEngine::trainUser(std::string_view username,
         updated_any = true;
       } else {
         if (!linuxcampam::isValidLabel(effective_label)) {
-          return false;
+          // An old label that exists for another camera only.
+          std::string msg = "Train: Label '";
+          msg += effective_label;
+          msg += "' is not valid for a new entry on camera ";
+          msg += id;
+          msg += "; skipping.";
+          log_warn(msg);
+          continue;
         }
         if (config.max_embeddings > 0 &&
             arr.size() >= static_cast<size_t>(config.max_embeddings)) {
-          log_warn("Max embeddings reached for " + std::string(username));
-          return false;
+          log_warn("Train: Max embeddings reached for " +
+                   std::string(username) + " on camera " + id + "; skipping.");
+          continue;
         }
         arr.push_back({
             {"label", effective_label},
@@ -1537,8 +1602,14 @@ bool AuthEngine::removeEmbedding(std::string_view username,
   for (auto &ac : active_cameras) {
     std::string emb_array_key = "embeddings_" + ac.config.type;
     if (j.contains(emb_array_key) || j.contains("embedding_" + ac.config.type)) {
+      // embeddingArray() throws for a value that is not an array. Check first,
+      // so that a malformed profile gives a failed removal, not an exception.
+      if (j.contains(emb_array_key) && !j.at(emb_array_key).is_array()) {
+        log_warn("Remove: malformed embeddings entry for camera type " +
+                 ac.config.type);
+        return false;
+      }
       auto &arr = embeddingArray(j, ac.config.type);
-      if (!arr.is_array()) return false;
       for (auto it = arr.begin(); it != arr.end();) {
         if (tryGetEntryLabel(*it) == label) {
           it = arr.erase(it);
@@ -1661,7 +1732,10 @@ const std::string &AuthEngine::getActiveProvider() const {
 std::string AuthEngine::getConfigString() const {
   std::string config_output = config.toString();
 
-  std::string provider = getActiveProvider();
+  // The verification worker loads the models, so its provider is the one in
+  // use. This process knows it after the first verification.
+  std::string provider =
+      worker_provider_.empty() ? getActiveProvider() : worker_provider_;
   config_output +=
       "  Active Provider: " + (provider.empty() ? "None" : provider) + "\n\n";
 

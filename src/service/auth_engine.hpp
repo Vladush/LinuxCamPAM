@@ -69,6 +69,11 @@ public:
   // kills that group at the deadline, also ends a hanging emitter.
   void setHelpersShareProcessGroup(bool share) { helpers_share_process_group_ = share; }
 
+  // For the supervisor: the provider that the verification worker reported
+  // with its last reply. show-config prints it in place of the provider of
+  // this process, which loads no models for verification.
+  void setWorkerProvider(std::string provider) { worker_provider_ = std::move(provider); }
+
   // Operations
   [[nodiscard]] bool verifyUser(std::string_view username);
   // diagnostic selects the CLI-style log lines and image names only; the
@@ -124,6 +129,9 @@ private:
   CameraFactory camera_factory_;
   VerificationRunner verification_runner_;
   bool helpers_share_process_group_ = false;
+  std::string worker_provider_;
+  // True after generateEmbedding() when the models failed, not the face.
+  bool embedding_error_ = false;
   AuthResult verifyAndLog(std::string_view username, bool diagnostic);
 
   cv::Ptr<cv::FaceDetectorYN> detector;

@@ -1301,7 +1301,11 @@ TEST_F(AuthEngineTest, MalformedRecognizerEmbeddingFailsClosed) {
     ON_CALL(*mock_verify, capture()).WillByDefault(Return(frame));
     addActiveCamera(engine, std::move(mock_verify), cam_def);
     writeUserWithEmbedding("bad_rec_user", "default");
-    EXPECT_FALSE(engine.verifyUserWithDetails("bad_rec_user").success);
+    const AuthResult res = engine.verifyUserWithDetails("bad_rec_user");
+    EXPECT_FALSE(res.success);
+    // The recognizer failed on a frame with a face. That is not "no face",
+    // which would count toward the lockout.
+    EXPECT_EQ(res.reason, "Recognition error");
 
     clearActiveCameras(engine);
     auto mock_enroll = std::make_unique<NiceMock<MockCamera>>();
@@ -1392,9 +1396,13 @@ TEST_F(AuthEngineTest, StoredEmbeddingsRejectsInvalidAndSurvivesMatchException) 
     addActiveCamera(engine, std::move(mock), cam_def);
 
     writeUserWithEmbedding("throw_match_user", "default");
-    EXPECT_NO_THROW({
-      EXPECT_FALSE(engine.verifyUserWithDetails("throw_match_user").success);
-    });
+    AuthResult res;
+    EXPECT_NO_THROW({ res = engine.verifyUserWithDetails("throw_match_user"); });
+    EXPECT_FALSE(res.success);
+    // The models failed, not the face. That must not count toward the
+    // lockout, as "Authentication failed" does.
+    EXPECT_EQ(res.reason, "Recognition error");
+    EXPECT_EQ(classifyAuthFailure(res), AuthFailureKind::Capture);
   }
 }
 
@@ -1620,4 +1628,166 @@ TEST_F(AuthEngineTest, MalformedJsonLabelEntriesDoNotThrow) {
   EXPECT_NO_THROW({
     EXPECT_TRUE(engine.setLabel("malformed_label", "promoted"));
   });
+}
+
+// --- Smaller engine points from the review of PR #84 ---
+
+TEST_F(AuthEngineTest, TrainKeepsEarlierCamerasWhenALaterOneIsSkipped) {
+  constexpr uchar kPixelVal = 100;
+  constexpr float kValidVal = 0.1f;
+  cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
+                cv::Scalar::all(kPixelVal));
+
+  AuthEngine engine;
+  useModels(engine, cv::makePtr<PolicyDetector>(), cv::makePtr<PolicyRecognizer>());
+  for (const char *type : {"rgb", "ir"}) {
+    Configuration::CameraDefinition cam_def;
+    cam_def.id = type;
+    cam_def.type = type;
+    cam_def.enroll_hdr = "off";
+    cam_def.enroll_averaging = false;
+    auto mock = std::make_unique<NiceMock<MockCamera>>();
+    ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+    addActiveCamera(engine, std::move(mock), cam_def);
+  }
+
+  // An old label with a space exists for the first camera only. It can be
+  // refined there, but it is not valid for a new entry of the second camera.
+  const std::vector<float> valid(MOCK_EMBEDDING_SIZE, kValidVal);
+  nlohmann::json user_data = {
+      {"embeddings_rgb", nlohmann::json::array({
+          {{"label", "office desk"}, {"data", valid}}
+      })}};
+  const std::string path = "/tmp/linuxcampam_test_users/two_cams.json";
+  {
+    std::ofstream f(path);
+    f << user_data;
+  }
+
+  // Before, the second camera ended the call with false, and the refinement
+  // of the first camera was never written.
+  EXPECT_TRUE(engine.trainUser("two_cams", "office desk", false));
+
+  nlohmann::json saved;
+  {
+    std::ifstream f(path);
+    f >> saved;
+  }
+  ASSERT_EQ(saved.at("embeddings_rgb").size(), 1U);
+  EXPECT_TRUE(saved.at("embeddings_rgb").at(0).contains("model_version"));
+  EXPECT_TRUE(!saved.contains("embeddings_ir") ||
+              saved.at("embeddings_ir").empty());
+}
+
+TEST_F(AuthEngineTest, TrainReplacesAVectorOfAnotherModelVersion) {
+  constexpr uchar kPixelVal = 100;
+  constexpr float kValidVal = 0.1f;
+  cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
+                cv::Scalar::all(kPixelVal));
+
+  AuthEngine engine;
+  useModels(engine, cv::makePtr<PolicyDetector>(), cv::makePtr<PolicyRecognizer>());
+  Configuration::CameraDefinition cam_def;
+  cam_def.id = "rgb";
+  cam_def.type = "rgb";
+  cam_def.enroll_hdr = "off";
+  cam_def.enroll_averaging = false;
+  auto mock = std::make_unique<NiceMock<MockCamera>>();
+  ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+  addActiveCamera(engine, std::move(mock), cam_def);
+
+  const std::vector<float> old_vec(MOCK_EMBEDDING_SIZE, kValidVal);
+  nlohmann::json user_data = {
+      {"embeddings_rgb", nlohmann::json::array({
+          {{"label", "work"}, {"data", old_vec}, {"model_version", "another_model"}}
+      })}};
+  const std::string path = "/tmp/linuxcampam_test_users/other_model.json";
+  {
+    std::ofstream f(path);
+    f << user_data;
+  }
+
+  EXPECT_TRUE(engine.trainUser("other_model", "work", false));
+
+  nlohmann::json saved;
+  {
+    std::ifstream f(path);
+    f >> saved;
+  }
+  ASSERT_EQ(saved.at("embeddings_rgb").size(), 1U);
+  const nlohmann::json &entry = saved.at("embeddings_rgb").at(0);
+  // The vector as the recognizer gave it, not an average with a vector of
+  // the other model.
+  EXPECT_EQ(entry.at("data").at(0).get<float>(), PolicyRecognizer::kMatchPixel);
+  EXPECT_NE(entry.at("model_version"), "another_model");
+}
+
+TEST_F(AuthEngineTest, EnrollDoesNotReplaceAProfileThatCannotBeRead) {
+  constexpr uchar kPixelVal = 100;
+  cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
+                cv::Scalar::all(kPixelVal));
+
+  AuthEngine engine;
+  useModels(engine, cv::makePtr<PolicyDetector>(), cv::makePtr<PolicyRecognizer>());
+  Configuration::CameraDefinition cam_def;
+  cam_def.id = "rgb";
+  cam_def.type = "rgb";
+  cam_def.enroll_hdr = "off";
+  cam_def.enroll_averaging = false;
+  auto mock = std::make_unique<NiceMock<MockCamera>>();
+  ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+  addActiveCamera(engine, std::move(mock), cam_def);
+
+  // A profile that is there but is not valid JSON.
+  const std::string path = "/tmp/linuxcampam_test_users/unreadable.json";
+  const std::string broken = "{ \"embeddings_rgb\": [";
+  {
+    std::ofstream f(path);
+    f << broken;
+  }
+  EXPECT_FALSE(engine.enrollUser("unreadable").first);
+  std::string content;
+  {
+    std::ifstream f(path);
+    std::getline(f, content, '\0');
+  }
+  // Unchanged: what is in it can still be repaired by hand.
+  EXPECT_EQ(content, broken);
+
+  // A symbolic link in place of the profile is refused, not replaced.
+  const std::string link = "/tmp/linuxcampam_test_users/linked.json";
+  fs::create_symlink(path, link);
+  EXPECT_FALSE(engine.enrollUser("linked").first);
+  EXPECT_TRUE(fs::is_symlink(link));
+
+  // A user without a profile is enrolled as before.
+  EXPECT_TRUE(engine.enrollUser("fresh_user").first);
+}
+
+TEST_F(AuthEngineTest, RemoveFailsCleanlyForAMalformedEmbeddingsEntry) {
+  AuthEngine engine;
+  useModels(engine, cv::makePtr<PolicyDetector>(), cv::makePtr<PolicyRecognizer>());
+  Configuration::CameraDefinition cam_def;
+  cam_def.id = "rgb";
+  cam_def.type = "rgb";
+  addActiveCamera(engine, std::make_unique<NiceMock<MockCamera>>(), cam_def);
+
+  {
+    std::ofstream f("/tmp/linuxcampam_test_users/not_an_array.json");
+    f << "{\"embeddings_rgb\": 5}";
+  }
+  // Before, this threw, and the client got "ERROR Exception".
+  bool removed = true;
+  EXPECT_NO_THROW({ removed = engine.removeEmbedding("not_an_array", "x"); });
+  EXPECT_FALSE(removed);
+}
+
+TEST_F(AuthEngineTest, ShowConfigNamesTheProviderOfTheWorker) {
+  AuthEngine engine;
+  // This process loaded no models, so its own provider says nothing.
+  EXPECT_THAT(engine.getConfigString(),
+              ::testing::HasSubstr("Active Provider: CPU (Default)"));
+  engine.setWorkerProvider("OpenCL");
+  EXPECT_THAT(engine.getConfigString(),
+              ::testing::HasSubstr("Active Provider: OpenCL"));
 }

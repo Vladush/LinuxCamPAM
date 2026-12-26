@@ -369,7 +369,7 @@ TEST(ClassifyAuthFailureTest, SortsTheReasonsOfAVerification) {
         "Camera ir failed to capture", "Mandatory Camera ir too dark",
         "No cameras participated", "Failed to load models",
         "Proximity sensor reports no human present",
-        "Client disconnected late"}) {
+        "Client disconnected late", "Recognition error"}) {
     EXPECT_EQ(classifyAuthFailure({false, reason, 0.0F}),
               AuthFailureKind::Capture)
         << reason;
