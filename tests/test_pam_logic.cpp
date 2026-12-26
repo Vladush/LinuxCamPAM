@@ -135,6 +135,17 @@ welcome_message = "Security"
   EXPECT_FALSE(config.show_welcome);
   EXPECT_EQ(config.welcome_message, "Security");
 }
+
+TEST_F(PamConfigTest, InvalidShowWelcomeKeepsTheDefault) {
+  // The key is cosmetic. A typo in it must not throw, because a throw turns
+  // face authentication off for every login.
+  PamConfig config;
+  EXPECT_NO_THROW(config = loadConfig("[Security]\nshow_welcome = maybe\n"));
+  EXPECT_TRUE(config.show_welcome);
+  // A key that decides about security still fails closed.
+  EXPECT_THROW(loadConfig("[Security]\nrequire_confirmation = maybe\n"),
+               std::invalid_argument);
+}
 #endif
 
 TEST_F(PamConfigTest, RequireConfirmationDefaults) {

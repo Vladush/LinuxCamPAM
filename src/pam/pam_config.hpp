@@ -137,12 +137,12 @@ inline void process_pam_config_line(std::string_view line,
 
 #ifndef DISABLE_WELCOME_MESSAGE
   // --- show_welcome ---
+  // Only the greeting depends on this key. A typo in it keeps the default and
+  // must not turn face authentication off.
   if (auto sw_opt = get_value("show_welcome")) {
-    const auto b = config_parser::parse_bool_strict(*sw_opt);
-    if (!b) {
-      throw std::invalid_argument("Invalid show_welcome");
+    if (auto b = config_parser::parse_bool_strict(*sw_opt)) {
+      config.show_welcome = *b;
     }
-    config.show_welcome = *b;
   }
 
   // --- welcome_message ---

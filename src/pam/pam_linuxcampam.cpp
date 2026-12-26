@@ -187,9 +187,9 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
       if (linuxcampam::pam::is_remote_session(service ? service : "",
                                               rhost ? rhost : "",
                                               hostname.data())) {
-        syslog(LOG_INFO,
-               "Skipping face auth for remote session: service=%s rhost=%s",
-               service ? service : "unknown", rhost ? rhost : "");
+        pam_syslog(pamh, LOG_INFO,
+                   "Skipping face auth for remote session: service=%s rhost=%s",
+                   service ? service : "unknown", rhost ? rhost : "");
         return PAM_IGNORE;
       }
     }
