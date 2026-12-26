@@ -56,6 +56,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **PAM and IPC**: Exact `AUTH_SUCCESS` matching, `EINTR`/timeout handling, frame-size caps, and async-signal-safe shutdown.
 - **Systemd and CI**: Added a sandboxed generated unit, ASan/UBSan and clang-tidy jobs, and checksummed release assets.
 - **Hanging IR emitter**: In the verification worker the IR emitter now stays in the process group of the worker, so the daemon ends it together with a timed-out worker. Before, the emitter had a group of its own with a timeout of five seconds, longer than the default deadline of three, and a hanging emitter stayed behind. The worker also no longer asks the emitter for its version.
+- **IR capture log**: A rejected IR capture names its reason, for example `All lit frames overexposed` or `All frames dark`. Before, the log said "No illuminated frame detected" also for frames that were lit but blown out, which pointed at the emitter.
+- **Proximity sensor**: A packet with a value outside its range now reports "absent"; before, it was dropped and an earlier "present" stayed in place. When the presence callback fails, presence is revoked before the polling thread stops. The wake-up setting that the sensor had before the daemon changed it is kept in `/run/linuxcampam`, so a start after a crash restores the right value on the next clean stop.
+- **HDR exposure restore**: A failed read of the exposure control (-1) is no longer written back to the camera.
+- **Wake-up key**: The recovery after a failed write to `/dev/uinput` looks at the error of the write, not at one that the log call may have left.
 
 ### Docs
 

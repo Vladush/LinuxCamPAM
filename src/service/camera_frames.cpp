@@ -243,18 +243,30 @@ PhasePartition partitionCandidates(const std::vector<Candidate> &candidates,
 
 IrFramePair selectBestLitPair(const FrameReader &reader,
                               const CapturePolicy &policy) {
+  // The reasons are the ones of collectLitFramesResult(), so that the log of
+  // a single capture and of an averaged one read the same.
+  const auto failed = [](const char *why) {
+    IrFramePair none;
+    none.reason = why;
+    return none;
+  };
   if (!reader || (policy.max_reads.has_value() && *policy.max_reads <= 0)) {
-    return {};
+    return failed("Invalid reader or max_reads");
   }
 
   auto burst = readCandidateBurst(reader, policy);
-  if (!burst.complete || burst.candidates.empty()) {
-    return {};
+  if (!burst.complete) {
+    return failed("Incomplete burst (dropped or mismatched frame)");
+  }
+  if (burst.candidates.empty()) {
+    return failed("No candidate frames captured");
   }
 
   auto partition = partitionCandidates(burst.candidates, policy.dark_threshold);
   if (partition.lit_candidates.empty()) {
-    return {};
+    return failed(partition.classification == IlluminationClassification::Empty
+                      ? "All frames dark"
+                      : "Ambiguous illumination burst");
   }
 
   Candidate *best_lit = nullptr;
@@ -267,7 +279,7 @@ IrFramePair selectBestLitPair(const FrameReader &reader,
     }
   }
   if (!best_lit) {
-    return {};
+    return failed("All lit frames overexposed");
   }
 
   IrFramePair pair;
@@ -282,8 +294,11 @@ IrFramePair selectBestLitPair(const FrameReader &reader,
 }
 
 cv::Mat selectBestLitFrame(const FrameReader &reader,
-                           const CapturePolicy &policy) {
+                           const CapturePolicy &policy, std::string *reason) {
   IrFramePair pair = selectBestLitPair(reader, policy);
+  if (reason != nullptr) {
+    *reason = pair.reason;
+  }
   if (pair.lit.empty()) {
     return {};
   }

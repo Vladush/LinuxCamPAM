@@ -71,11 +71,16 @@ void HardwareManager::resolve_current_driver() {
     }
 }
 
-HardwareManager::HardwareManager(std::string addr, std::filesystem::path sys_i2c_path, std::filesystem::path sys_hid_path, std::filesystem::path dev_path)
-    : i2c_address(std::move(addr)), sys_i2c_path_(std::move(sys_i2c_path)), sys_hid_path_(std::move(sys_hid_path)), dev_path_(std::move(dev_path)) {
+HardwareManager::HardwareManager(std::string addr, std::filesystem::path sys_i2c_path, std::filesystem::path sys_hid_path, std::filesystem::path dev_path, std::filesystem::path state_dir)
+    : i2c_address(std::move(addr)), sys_i2c_path_(std::move(sys_i2c_path)), sys_hid_path_(std::move(sys_hid_path)), dev_path_(std::move(dev_path)), state_dir_(std::move(state_dir)) {
     if (!is_valid_i2c_address(i2c_address)) {
         throw std::invalid_argument("Invalid I2C address");
     }
+}
+
+std::filesystem::path HardwareManager::wakeup_state_file() const {
+    // The address was checked in the constructor: no path separator, no "..".
+    return state_dir_ / ("sensor_wakeup_" + i2c_address);
 }
 
 HardwareManager::~HardwareManager() noexcept {
@@ -101,7 +106,31 @@ bool HardwareManager::seize_sensor() {
             return false;
         }
     }
+    // A state file means that an earlier run seized the sensor and ended
+    // without a release. Then sysfs still shows the "disabled" of that run,
+    // and the real original is in the file. The daemon only ever writes
+    // "disabled": when sysfs shows "enabled", somebody set it after that run,
+    // so the file is out of date and sysfs holds the original.
+    const auto state_file = wakeup_state_file();
+    bool use_kept_value = false;
+    if (original == "disabled") {
+        std::ifstream kept(state_file);
+        std::string value;
+        if ((kept >> value) && (value == "enabled" || value == "disabled")) {
+            original = value;
+            use_kept_value = true;
+        }
+    }
+    // Keep the original before it is overwritten; this also replaces a file
+    // that is out of date. Without the file only the case of an unclean exit
+    // is lost, so a failure here is not fatal.
+    const bool wrote_state_file =
+        !use_kept_value && write_sysfs(state_file.string(), original);
     if (!write_sysfs(wakeup.string(), "disabled")) {
+        if (wrote_state_file) {
+            std::error_code ec;
+            std::filesystem::remove(state_file, ec);
+        }
         hid_id.clear();
         previous_hid_driver.clear();
         return false;
@@ -117,7 +146,11 @@ void HardwareManager::release_sensor() {
     const bool restored =
         original_wakeup_ && write_sysfs(wakeup.string(), *original_wakeup_);
     if (!restored) {
+        // The state file stays: the next seize takes the original from it.
         log_warn("Failed to restore sensor wakeup state; resetting local state");
+    } else {
+        std::error_code ec;
+        std::filesystem::remove(wakeup_state_file(), ec);
     }
     seized_ = false;
     original_wakeup_.reset();

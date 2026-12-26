@@ -91,17 +91,24 @@ bool VirtualKeyboard::emit_wakeup() {
     std::lock_guard<std::mutex> lock(fd_mtx_);
     if (!init_locked()) return false;
 
+    // Called right after a failed write. The log call can change errno, so
+    // the error of the write is taken first: the recovery depends on it.
+    const auto write_failed = [this](const char *message) {
+        const int write_errno = errno;
+        log_error(message);
+        if (write_errno == ENODEV || write_errno == EIO) {
+            uinput_fd_ = linuxcampam::FileDescriptor{};
+        }
+        return false;
+    };
+
     struct input_event ev = {};
 
     ev.type  = EV_KEY;
     ev.code  = KEY_WAKEUP;
     ev.value = 1;
     if (!writeEvent(uinput_fd_.get(), ev)) {
-        log_error("Failed to write KEY_WAKEUP press event");
-        if (errno == ENODEV || errno == EIO) {
-            uinput_fd_ = linuxcampam::FileDescriptor{};
-        }
-        return false;
+        return write_failed("Failed to write KEY_WAKEUP press event");
     }
 
     ev       = {};
@@ -109,11 +116,7 @@ bool VirtualKeyboard::emit_wakeup() {
     ev.code  = KEY_WAKEUP;
     ev.value = 0;
     if (!writeEvent(uinput_fd_.get(), ev)) {
-        log_error("Failed to write KEY_WAKEUP release event");
-        if (errno == ENODEV || errno == EIO) {
-            uinput_fd_ = linuxcampam::FileDescriptor{};
-        }
-        return false;
+        return write_failed("Failed to write KEY_WAKEUP release event");
     }
 
     ev       = {};
@@ -121,11 +124,7 @@ bool VirtualKeyboard::emit_wakeup() {
     ev.code  = SYN_REPORT;
     ev.value = 0;
     if (!writeEvent(uinput_fd_.get(), ev)) {
-        log_error("Failed to write SYN_REPORT event");
-        if (errno == ENODEV || errno == EIO) {
-            uinput_fd_ = linuxcampam::FileDescriptor{};
-        }
-        return false;
+        return write_failed("Failed to write SYN_REPORT event");
     }
 
     log_debug("Emitted KEY_WAKEUP via VirtualKeyboard");

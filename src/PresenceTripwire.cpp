@@ -83,6 +83,14 @@ void PresenceTripwire::poll_loop() noexcept {
                         callback_(state->human_present, state->confidence_cm);
                     } catch (...) {
                         log_error("Presence callback threw; stopping tripwire.");
+                        // This thread stops, so no later packet can take a
+                        // reported presence back. Revoke it now, as on a read
+                        // failure.
+                        try {
+                            callback_(false, 0);
+                        } catch (...) {
+                            log_error("Presence callback threw again while revoking presence.");
+                        }
                         running_ = false;
                         break;
                     }

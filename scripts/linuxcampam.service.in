@@ -13,6 +13,9 @@ User=root
 Group=root
 RuntimeDirectory=linuxcampam
 RuntimeDirectoryMode=0755
+# Keep the directory over an automatic restart. After a crash it holds the
+# wakeup setting of the proximity sensor from before the daemon changed it.
+RuntimeDirectoryPreserve=restart
 LogsDirectory=linuxcampam
 ExecStartPre=-/usr/bin/env linux-enable-ir-emitter run
 ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/detect_opencl.sh @CMAKE_INSTALL_FULL_BINDIR@/linuxcampamd

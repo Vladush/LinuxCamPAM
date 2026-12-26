@@ -77,6 +77,8 @@ struct IrFramePair {
   cv::Mat lit{};
   cv::Mat dark{};
   bool has_dark = false;
+  // Why there is no lit frame; empty when there is one.
+  std::string reason{};
 };
 
 // Pure function: subtracts ambient dark frame from illuminated lit frame using saturating subtraction.
@@ -102,8 +104,12 @@ using FrameReader = std::function<bool(cv::Mat &)>;
 
 // Reads consecutive frames to capture at least one IR_ON phase.
 // Selects the best non-overexposed lit frame and optionally subtracts ambient IR.
+// A frame counts as overexposed when more than max_saturation of its pixels
+// (2 % by default) are at kSaturationPixelValue or above.
+// On failure *reason, when given, says why no frame was selected.
 [[nodiscard]] cv::Mat selectBestLitFrame(const FrameReader &reader,
-                                         const CapturePolicy &policy = {});
+                                         const CapturePolicy &policy = {},
+                                         std::string *reason = nullptr);
 
 // Collects wanted_frames valid, non-overexposed illuminated frames with a structured reason on failure.
 // Incomplete bursts fail closed by design; Camera::captureAverageOnSession() retries once on failure.

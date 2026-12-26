@@ -127,7 +127,9 @@ public:
         log_warn("[Camera] Failed to restore auto-exposure on " + device_path_);
         restored = false;
       }
-      if (std::isfinite(original_exp_) && original_exp_ != 0.0 &&
+      // A failed read of the control gives -1 (or 0). Writing that back would
+      // set a wrong exposure, so only a positive value is restored.
+      if (std::isfinite(original_exp_) && original_exp_ > 0.0 &&
           !session_.setProperty(cv::CAP_PROP_EXPOSURE, original_exp_)) {
         log_warn("[Camera] Failed to restore exposure value on " + device_path_);
         restored = false;
@@ -478,6 +480,8 @@ cv::Mat Camera::captureEnrollment(std::string_view hdr_mode, bool use_averaging,
 
         bool exposure_failed = false;
         cv::Mat frame;
+        // Why the last IR exposure without a frame gave none.
+        std::string ir_reason;
         for (int exp : exp_values) {
           if (!session->setProperty(cv::CAP_PROP_EXPOSURE, exp)) {
             log_warn("[Camera] Failed to set exposure value " +
@@ -498,10 +502,15 @@ cv::Mat Camera::captureEnrollment(std::string_view hdr_mode, bool use_averaging,
             };
             linuxcampam::CapturePolicy policy;
             policy.max_reads = linuxcampam::HDR_CANDIDATE_READS;
+            std::string attempt_reason;
             for (int attempt = 0;
                  attempt < linuxcampam::IR_BURST_RETRY_ATTEMPTS && exp_frame.empty();
                  ++attempt) {
-              exp_frame = linuxcampam::selectBestLitFrame(reader, policy);
+              exp_frame = linuxcampam::selectBestLitFrame(reader, policy,
+                                                          &attempt_reason);
+            }
+            if (exp_frame.empty()) {
+              ir_reason = attempt_reason;
             }
           } else {
             frame.release();
@@ -525,8 +534,11 @@ cv::Mat Camera::captureEnrollment(std::string_view hdr_mode, bool use_averaging,
                    " exposures on " + device_path);
           return result;
         }
-        log_warn("[Camera] HDR capture failed to collect sufficient exposures on " +
-                 device_path);
+        const std::string why =
+            (exposure_failed || ir_reason.empty()) ? std::string()
+                                                   : " (" + ir_reason + ")";
+        log_warn("[Camera] HDR capture failed to collect sufficient exposures" +
+                 why + " on " + device_path);
       } catch (const cv::Exception &e) {
         log_warn("[Camera] OpenCV error during HDR capture on " + device_path +
                  ": " + e.what());
@@ -559,16 +571,21 @@ cv::Mat Camera::captureSingleOnSession(ICameraSession &session) {
   auto reader = [&session](cv::Mat &out) {
     return session.read(out);
   };
+  std::string last_reason;
   for (int attempt = 0; attempt < linuxcampam::IR_BURST_RETRY_ATTEMPTS; ++attempt) {
-    cv::Mat best = linuxcampam::selectBestLitFrame(reader);
+    cv::Mat best = linuxcampam::selectBestLitFrame(reader, {}, &last_reason);
     if (!best.empty()) {
       return best;
     }
     if (attempt + 1 < linuxcampam::IR_BURST_RETRY_ATTEMPTS) {
-      log_warn("[Camera] IR burst failed on " + device_path + "; retrying once...");
+      log_warn("[Camera] IR burst failed (" + last_reason + ") on " +
+               device_path + "; retrying once...");
     }
   }
-  log_warn("[Camera] No illuminated frame detected for IR camera " + device_path);
+  // The reason matters: "All frames dark" points at the emitter, "All lit
+  // frames overexposed" at the exposure.
+  log_warn("[Camera] IR capture rejected (" + last_reason + ") on " +
+           device_path);
   return cv::Mat();
 }
 

@@ -405,6 +405,38 @@ TEST(CameraFramesTest, CollectLitFramesTerminatesOnDarkStream) {
   EXPECT_EQ(reader.readsPerformed(), 4U);
 }
 
+TEST(CameraFramesTest, SelectBestLitFrameSaysWhyItFoundNoFrame) {
+  cv::Mat glare = makeGlareFrame(kGlareFraction10, testSize(), kLitVal35);
+  cv::Mat clean = makeSolidFrame(testSize(), kLitVal55);
+  cv::Mat dark = makeSolidFrame(testSize(), kDarkVal);
+
+  // Lit but blown out: the emitter works, the exposure is the problem. The
+  // log of the camera must not point at the emitter then.
+  std::string reason;
+  SequenceReader glare_reader({glare, dark, glare, dark});
+  EXPECT_TRUE(linuxcampam::selectBestLitFrame(
+                  [&](cv::Mat &f) { return glare_reader(f); },
+                  policyWithReads(kReads4), &reason)
+                  .empty());
+  EXPECT_EQ(reason, "All lit frames overexposed");
+
+  // No light at all: this one does point at the emitter.
+  SequenceReader dark_reader({dark, dark, dark, dark});
+  EXPECT_TRUE(linuxcampam::selectBestLitFrame(
+                  [&](cv::Mat &f) { return dark_reader(f); },
+                  policyWithReads(kReads4), &reason)
+                  .empty());
+  EXPECT_EQ(reason, "All frames dark");
+
+  // A usable frame: no reason is left over from the call before.
+  SequenceReader good_reader({clean, dark, clean, dark});
+  EXPECT_FALSE(linuxcampam::selectBestLitFrame(
+                   [&](cv::Mat &f) { return good_reader(f); },
+                   policyWithReads(kReads4), &reason)
+                   .empty());
+  EXPECT_TRUE(reason.empty());
+}
+
 TEST(CameraFramesTest, AverageFramesMathematicalAccuracyAndMismatchRejection) {
   cv::Mat f1 = makeSolidFrame(smallSize(), kLitVal40);
   cv::Mat f2 = makeSolidFrame(smallSize(), kLitVal60);

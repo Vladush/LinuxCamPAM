@@ -29,12 +29,18 @@ public:
         PayloadFormat payload{};
         std::memcpy(&payload, buffer, sizeof(PayloadFormat));
         
+        // Not a packet of this sensor: nothing to report.
+        if (payload.magic != MAGIC_BYTE) return std::nullopt;
+
         constexpr uint8_t kMaxConfidence = 100;
-        if (payload.magic == MAGIC_BYTE && payload.confidence <= kMaxConfidence &&
-            payload.presence <= 1 &&
-            !(payload.presence == 1 && payload.confidence == 0)) {
-            return SensorState{payload.confidence, payload.presence == 1};
+        const bool in_range = payload.confidence <= kMaxConfidence &&
+                              payload.presence <= 1 &&
+                              !(payload.presence == 1 && payload.confidence == 0);
+        if (!in_range) {
+            // A packet of this sensor with a value outside its range. Dropping
+            // it would leave an earlier "present" in place, so report "absent".
+            return SensorState{0, false};
         }
-        return std::nullopt;
+        return SensorState{payload.confidence, payload.presence == 1};
     }
 };

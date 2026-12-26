@@ -101,7 +101,7 @@ ir_ambient_subtraction = off  ; on | off. Deferred in this release (must be off/
 
 > **Capture Precedence:** Per-camera settings in `[Camera.<name>]` take precedence over global `[Capture]` defaults. Verification/authentication uses separate speed-focused settings (`verify_averaging`, `verify_average_frames`) and defaults to fast single-frame capture.
 >
-> **IR Burst Completeness & Overexposure Filtering:** IR captures read a candidate burst, reject ambiguous or overexposed frames, and require complete frame bursts (retrying once on a transient failure). Enabling `verify_averaging` trades extra capture latency for noise reduction and can fail if too many frames in the burst are dropped or blown out.
+> **IR Burst Completeness & Overexposure Filtering:** IR captures read a candidate burst, reject ambiguous or overexposed frames, and require complete frame bursts (retrying once on a transient failure). Enabling `verify_averaging` trades extra capture latency for noise reduction and can fail if too many frames in the burst are dropped or blown out. A frame counts as overexposed when more than 2 % of its pixels are at 250 or above; this limit has no setting. The log names the reason for a rejected burst: `All frames dark` points at the emitter, `All lit frames overexposed` at the exposure.
 
 #### Embedding Labels
 
