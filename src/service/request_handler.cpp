@@ -242,6 +242,20 @@ std::string handleRequest(const std::string &request, uid_t caller_uid,
       }
       break;
     }
+    case Command::DISCARD_PENDING: {
+      if (req.args.size() != 1) {
+        response = "ERROR Invalid Arguments";
+        break;
+      }
+      // Part of the enrollment that SET_LABEL completes: the same privilege.
+      if (!check_enroll_permission()) {
+        response = "ERROR Permission Denied";
+        break;
+      }
+      response = engine.discardPending(req.args.front()) ? "DISCARDED"
+                                                         : "DISCARD_FAIL";
+      break;
+    }
     case Command::TRAIN_NEW: {
       if (req.args.empty()) {
         response = "ERROR Missing user";

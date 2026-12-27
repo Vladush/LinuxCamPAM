@@ -1539,6 +1539,42 @@ TEST_F(AuthEngineTest, CustomTypeDataIsNotGuessedWhenTheChoiceIsNotClear) {
             std::vector<std::string>{"new"});
 }
 
+TEST_F(AuthEngineTest, ListAndRemoveCoverDataOfACameraThatIsNotConfigured) {
+  initWithMockCamera(); // config.ini names an RGB camera only
+  const std::string path = "/tmp/linuxcampam_test_users/test_user.json";
+  const std::vector<float> valid(MOCK_EMBEDDING_SIZE, 0.1F);
+  const auto entry = [&](const char *label) {
+    return nlohmann::json{{"label", label}, {"data", valid}};
+  };
+  {
+    std::ofstream f(path);
+    // "embedding_ir" is an old single entry that was left next to the array.
+    f << nlohmann::json{
+        {"embeddings_ir",
+         nlohmann::json::array({entry("desk"), entry("ir_only")})},
+        {"embedding_ir", valid},
+        {"embeddings_rgb", nlohmann::json::array({entry("desk")})},
+        {"embeddings_generic", nlohmann::json::array({entry("old_cam")})}};
+  }
+
+  EXPECT_EQ(auth_engine->listEmbeddings("test_user"),
+            (std::vector<std::string>{"default", "desk", "ir_only"}));
+  EXPECT_TRUE(auth_engine->removeEmbedding("test_user", "ir_only"));
+  EXPECT_TRUE(auth_engine->removeEmbedding("test_user", "desk"));
+  EXPECT_TRUE(auth_engine->removeEmbedding("test_user", "old_cam"));
+  EXPECT_TRUE(auth_engine->removeEmbedding("test_user", "default"));
+
+  nlohmann::json saved;
+  {
+    std::ifstream f(path);
+    f >> saved;
+  }
+  EXPECT_TRUE(saved.at("embeddings_ir").empty());
+  EXPECT_TRUE(saved.at("embeddings_rgb").empty());
+  EXPECT_TRUE(saved.at("embeddings_generic").empty());
+  EXPECT_FALSE(saved.contains("embedding_ir"));
+}
+
 TEST_F(AuthEngineTest, LegacyLabelCompatibilityAndNewLabelValidation) {
   constexpr uchar kPixelVal = 100;
   cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
@@ -2287,4 +2323,43 @@ TEST_F(DetectedCamerasTest, EnrollAndTrainUseAnIrCameraThatAppearedLater) {
   ASSERT_TRUE(training.trainUser("late_train", "third", true));
   EXPECT_EQ(readProfile("late_train").at("embeddings_rgb").size(), 2U);
   EXPECT_EQ(readProfile("late_train").at("embeddings_ir").size(), 2U);
+}
+
+// --- Captures that were not given a label ---
+
+TEST_F(AuthEngineTest, DiscardPendingDropsEveryWaitingCapture) {
+  initWithMockCamera(); // config.ini names an RGB camera only
+  const std::string path = "/tmp/linuxcampam_test_users/test_user.json";
+  const std::vector<float> valid(MOCK_EMBEDDING_SIZE, 0.1F);
+  {
+    std::ofstream f(path);
+    f << nlohmann::json{
+        {"_pending_rgb", valid},
+        {"_pending_ir", valid},
+        {"embeddings_rgb", nlohmann::json::array(
+                               {{{"label", "keep"}, {"data", valid}}})}};
+  }
+
+  EXPECT_TRUE(auth_engine->discardPending("test_user"));
+  nlohmann::json saved;
+  {
+    std::ifstream f(path);
+    f >> saved;
+  }
+  EXPECT_FALSE(saved.contains("_pending_rgb"));
+  EXPECT_FALSE(saved.contains("_pending_ir"));
+  EXPECT_EQ(saved.at("embeddings_rgb").size(), 1U);
+  EXPECT_FALSE(auth_engine->setLabel("test_user", "late"));
+  EXPECT_TRUE(auth_engine->discardPending("test_user"));
+  EXPECT_FALSE(auth_engine->discardPending("nobody"));
+}
+
+TEST_F(DetectedCamerasTest, EnrollDropsTheWaitingCaptureOfAnyCameraType) {
+  // Left by an add that was not finished, for a type that no camera has now.
+  writeProfile("again", {{"_pending_depth",
+                          std::vector<float>(MOCK_EMBEDDING_SIZE, 0.1F)}});
+  AuthEngine supervisor;
+  start(supervisor);
+  ASSERT_TRUE(supervisor.enrollUser("again").first);
+  EXPECT_FALSE(readProfile("again").contains("_pending_depth"));
 }

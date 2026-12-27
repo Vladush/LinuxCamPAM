@@ -130,6 +130,9 @@ public:
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
   [[nodiscard]] bool removeEmbedding(std::string_view username,
                                      std::string_view label);
+  // Drops the captures of the user that wait for a label. True when none is
+  // left.
+  [[nodiscard]] bool discardPending(std::string_view username);
 
   // Config visibility
   [[nodiscard]] std::string getConfigString() const;
@@ -211,8 +214,8 @@ private:
   // The kind of a camera ("ir" before "rgb") that a search has found before
   // and that is not in the list now; empty if there is none.
   [[nodiscard]] std::string_view missingSeenCamera() const;
-  // The camera types whose face data `list` and `remove` work on: those of the
-  // list, and those that a search has found before.
+  // The camera types that `list` and setLabel() look at: those of the list, and
+  // those that a search has found before.
   [[nodiscard]] std::vector<std::string> faceDataTypes() const;
 
   using PerCameraCallback =

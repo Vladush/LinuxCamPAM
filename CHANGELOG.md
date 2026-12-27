@@ -60,6 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Removing a face**: `linuxcampam remove` now removes the label from all face data in the profile, also from that of a camera that is not in `config.ini` now. Before, it could answer `REMOVED` while the IR face data stayed, and that data was valid again when the IR camera was back. `linuxcampam list` also shows the IR and RGB labels when `config.ini` names only one of these two cameras (#96).
+- **Cancelled enrollment**: When `linuxcampam add` ends without saving a label (the overwrite question is not answered with Yes, Ctrl-C at a prompt, end of input after a label that is not valid, a label that the daemon refuses), the capture is now removed from the user file. Before, it stayed there. The daemon has a new command, `DISCARD_PENDING`, for `root` only. Restart the daemon after the upgrade (#96).
+
 - **Stalled camera**: A capture stops at the first read that times out (a read that fails after one second or more). Before, the warm-up, the bursts, the averaging and the HDR capture went on reading, and each read waited for the timeout again. A single dropped frame is still tolerated as before (#95).
 - **Enrollment and training have a deadline**: `linuxcampam add`, `linuxcampam train` and the camera test without a user name now run in the worker process that also does the verification (`linuxcampam test` normally sends your user name, and that is a verification with the normal timeout). They are ended after 60 seconds, or at once when the command is stopped with Ctrl-C. Before, they ran in the main process without a limit, and a camera that hung blocked face login for everybody, also after the command had given up. Face login still waits while a face is enrolled, but not longer than this. The command waits four seconds longer than the daemon, so it shows how the request ended (#95).
 

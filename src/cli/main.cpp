@@ -5,12 +5,12 @@
 #include "pam_config.hpp"
 #include "../service/utils.hpp"
 #include "cli_result.hpp"
+#include "label_capture.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <ctime>
 #include <iostream>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
@@ -152,18 +152,6 @@ std::string get_current_user() {
   return "";
 }
 
-// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-bool response_has_label(const std::string &response, const std::string &label) {
-  std::istringstream stream(response);
-  std::string token;
-  while (stream >> token) {
-    if (token == label) {
-      return true;
-    }
-  }
-  return false;
-}
-
 constexpr int kDefaultCmdTimeoutMs = 5000;
 // The deadline of the daemon for enrollment and training, plus time for the
 // reply, so that the CLI can say how it ended.
@@ -256,60 +244,15 @@ int main(int argc, char *argv[]) {
     std::string resp = send_cmd("ADD_USER " + user, kLongCmdTimeoutMs);
     print_response(resp);
 
-    // If successful, prompt for label
-    if (linuxcampam::cli::enroll_succeeded(resp)) {
-      // Get existing labels
-      std::string existing = send_cmd("LIST_EMBEDDINGS " + user);
-
-      // Ask until the label is one the daemon accepts, so a capture is not
-      // lost to a label with a space or another character that is not allowed.
-      std::string label;
-      bool first_prompt = true;
-      for (;;) {
-        std::cout << "Label (default): ";
-        if (!std::getline(std::cin, label)) {
-          if (!first_prompt) {
-            std::cerr << "Error: Embedding not saved." << '\n';
-            return 1;
-          }
-          label.clear();
-        }
-        first_prompt = false;
-        if (label.empty()) {
-          label = "default";
-        }
-        if (linuxcampam::isValidLabel(label)) {
-          break;
-        }
-        std::cerr << "Error: A label has 1-32 characters from [a-zA-Z0-9_.-] "
-                     "and does not start with a dot."
-                  << '\n';
-      }
-
-      // Check if label exists and confirm overwrite
-      if (response_has_label(existing, label)) {
-        std::cout << "Label '" << label
-                  << "' already exists. Overwrite? [y/N]: ";
-        std::string confirm;
-        std::getline(std::cin, confirm);
-        if (confirm != "y" && confirm != "Y") {
-          std::cout << "Cancelled. Nothing was saved under this label." << '\n';
-          return 0;
-        }
-      }
-
-      std::string label_resp = send_cmd("SET_LABEL " + user + " " + label);
-      if (!linuxcampam::cli::label_saved(label_resp)) {
-        std::cerr << "Error: Embedding not saved ("
-                  << (label_resp.empty() ? "no reply from the service"
-                                         : label_resp.c_str())
-                  << ")." << '\n';
-        return 1;
-      }
-      std::cout << "Embedding saved with label: " << label << '\n';
-    } else {
+    if (!linuxcampam::cli::enroll_succeeded(resp)) {
       return 1;
     }
+    // A capture now waits for its label. Ctrl-C must not leave it behind.
+    const linuxcampam::cli::InterruptCatcher catcher;
+    return linuxcampam::cli::label_capture(
+        user, std::cin, std::cout, std::cerr,
+        [](const std::string &cmd) { return send_cmd(cmd); },
+        linuxcampam::cli::interrupted_flag);
 
   } else if (op == "train") {
     std::string user;

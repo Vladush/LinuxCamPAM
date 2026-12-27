@@ -1318,6 +1318,44 @@ static json &embeddingArray(json &data, const std::string &type) {
   return array;
 }
 
+// Drops every capture that waits for a label, also one of a camera type that no
+// camera has now. Returns whether there was one.
+static bool erasePendingCaptures(json &profile) {
+  static constexpr std::string_view kPendingPrefix = "_pending_";
+  if (!profile.is_object()) {
+    return false;
+  }
+  bool erased = false;
+  for (auto it = profile.begin(); it != profile.end();) {
+    if (it.key().rfind(kPendingPrefix, 0) == 0) {
+      it = profile.erase(it);
+      erased = true;
+    } else {
+      ++it;
+    }
+  }
+  return erased;
+}
+
+// The camera types that the profile holds face data for, configured or not.
+static std::set<std::string> storedDataTypes(const json &profile) {
+  static constexpr std::string_view kArrayPrefix = "embeddings_";
+  static constexpr std::string_view kLegacyPrefix = "embedding_";
+  std::set<std::string> types;
+  if (!profile.is_object()) {
+    return types;
+  }
+  for (auto it = profile.begin(); it != profile.end(); ++it) {
+    const std::string &key = it.key();
+    if (key.rfind(kArrayPrefix, 0) == 0) {
+      types.insert(key.substr(kArrayPrefix.size()));
+    } else if (key.rfind(kLegacyPrefix, 0) == 0) {
+      types.insert(key.substr(kLegacyPrefix.size()));
+    }
+  }
+  return types;
+}
+
 // Atomic write: stage to temp file, fsync, then rename.
 // mkostemp's O_EXCL prevents symlink/tempfile collisions.
 static std::string writeJsonAtomic(const fs::path &final_path,
@@ -1368,11 +1406,6 @@ AuthEngine::enrollUser(std::string_view username) {
   }
   if (!ensureModelsLoaded())
     return {false, "Failed to load AI models."};
-  if (!linuxcampam::isValidUsername(username)) {
-    log_warn("Security Warn: Invalid username string: " +
-             std::string(username));
-    return {false, "Invalid username (security restriction)."};
-  }
   // An IR camera that was not ready when the daemon started may be there now,
   // a camera that was missing may be back, and a camera of the list may be
   // gone.
@@ -1414,9 +1447,7 @@ AuthEngine::enrollUser(std::string_view username) {
     j = json{{"username", username}, {"created", std::time(nullptr)}};
   }
   // Also a capture of a camera that is absent now: setLabel() would store it.
-  for (const std::string &type : faceDataTypes()) {
-    j.erase("_pending_" + type);
-  }
+  erasePendingCaptures(j);
 
   log_info("Enrolling user " + std::string(username) + " across " +
                                   std::to_string(active_cameras.size()) +
@@ -1584,6 +1615,27 @@ bool AuthEngine::setLabel(std::string_view username,
     log_info("Set label '" + std::string(label) + "' for " + std::string(username));
   }
   return updated;
+}
+
+bool AuthEngine::discardPending(std::string_view username) {
+  if (!linuxcampam::isValidUsername(username))
+    return false;
+
+  fs::path user_file = config.users_dir / (std::string(username) + ".json");
+  auto j_opt = loadUserJsonSafe(user_file);
+  if (!j_opt)
+    return false;
+  json j = std::move(*j_opt);
+
+  if (!erasePendingCaptures(j))
+    return true; // Nothing is waiting.
+
+  if (auto err = writeJsonAtomic(user_file, j.dump(4, ' ', false, nlohmann::json::error_handler_t::replace)); !err.empty()) {
+    log_error("Failed to write user file: " + err);
+    return false;
+  }
+  log_info("Discarded the pending capture of " + std::string(username));
+  return true;
 }
 
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
@@ -1813,7 +1865,14 @@ AuthEngine::listEmbeddings(std::string_view username) {
     return {};
   json j = std::move(*j_opt);
 
-  for (const std::string &type : faceDataTypes()) {
+  // config.ini may name only one of the IR and the RGB camera, also after the
+  // other one was in use. Show its labels too: its face data is still there.
+  std::vector<std::string> types = faceDataTypes();
+  if (hasActiveCamera(kIrType) || hasActiveCamera(kRgbType)) {
+    types.emplace_back(kIrType);
+    types.emplace_back(kRgbType);
+  }
+  for (const std::string &type : types) {
     std::string emb_array_key = "embeddings_" + type;
     if (j.contains(emb_array_key) && j.at(emb_array_key).is_array()) {
       for (const auto &entry : j.at(emb_array_key)) {
@@ -1849,24 +1908,28 @@ bool AuthEngine::removeEmbedding(std::string_view username,
   json j = std::move(*j_opt);
 
   bool removed = false;
-  for (const std::string &type : faceDataTypes()) {
-    std::string emb_array_key = "embeddings_" + type;
-    if (j.contains(emb_array_key) || j.contains("embedding_" + type)) {
-      // embeddingArray() throws for a value that is not an array. Check first,
-      // so that a malformed profile gives a failed removal, not an exception.
-      if (j.contains(emb_array_key) && !j.at(emb_array_key).is_array()) {
-        log_warn("Remove: malformed embeddings entry for camera type " + type);
-        return false;
+  // Every type that the file has data for, not only those of the cameras: a
+  // camera that is not configured now may be configured again.
+  for (const std::string &type : storedDataTypes(j)) {
+    const std::string emb_array_key = "embeddings_" + type;
+    // embeddingArray() throws for a value that is not an array. Check first,
+    // so that a malformed profile gives a failed removal, not an exception.
+    if (j.contains(emb_array_key) && !j.at(emb_array_key).is_array()) {
+      log_warn("Remove: malformed embeddings entry for camera type " + type);
+      return false;
+    }
+    auto &arr = embeddingArray(j, type);
+    for (auto it = arr.begin(); it != arr.end();) {
+      if (tryGetEntryLabel(*it) == label) {
+        it = arr.erase(it);
+        removed = true;
+      } else {
+        ++it;
       }
-      auto &arr = embeddingArray(j, type);
-      for (auto it = arr.begin(); it != arr.end();) {
-        if (tryGetEntryLabel(*it) == label) {
-          it = arr.erase(it);
-          removed = true;
-        } else {
-          ++it;
-        }
-      }
+    }
+    // A single old entry can be left next to the array. It is "default" too.
+    if (label == "default" && j.erase("embedding_" + type) != 0) {
+      removed = true;
     }
   }
 

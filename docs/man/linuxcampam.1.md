@@ -20,10 +20,15 @@ linuxcampam - Command line interface for LinuxCamPAM face authentication system
 
 **linuxcampam** is the administration and testing utility for the LinuxCamPAM face authentication system. It communicates with the background daemon (**linuxcampamd**) to enroll users, manage face embeddings, and test authentication configuration.
 
+The daemon ends **add** and **train** after 60 seconds, and at once when the command is stopped with Ctrl-C. Both store the face data only at the end, so a command that is ended early leaves the profile as it was.
+
 # COMMANDS
 
 **add** *USERNAME*
 :   Enroll a new user. This limits the face capture to ensure high quality face data is stored.
+    The capture is saved when it gets a label. If you answer No to the overwrite
+    question, press Ctrl-C at a prompt, or the label cannot be saved, the
+    capture is discarded.
     **Requires root privileges.**
 
 **train** [*USERNAME*] [*OPTIONS*]
@@ -42,11 +47,13 @@ linuxcampam - Command line interface for LinuxCamPAM face authentication system
     *Note:* Testing another user **requires root privileges**.
 
 **list** *USERNAME*
-:   List all stored embedding labels for a user.
+:   List the embedding labels of a user. These are the labels of the configured
+    cameras. With an IR or an RGB camera, the labels of both types are shown.
     **Requires root privileges** (unless listing self).
 
 **remove** *USERNAME* **--label** *NAME*
-:   Remove a specific embedding variant for a user.
+:   Remove a specific embedding variant for a user. It is removed from all face
+    data of the user, also from that of a camera that is not configured now.
     **Requires root privileges.**
 
 **show-config**

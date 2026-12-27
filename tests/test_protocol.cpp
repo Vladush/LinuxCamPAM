@@ -1,13 +1,25 @@
 #include "ipc_protocol.hpp"
 #include "../src/cli/cli_result.hpp"
+#include "../src/cli/label_capture.hpp"
+#include "../src/common/resources.hpp"
+
+#include <csignal>
+#include <functional>
+#include <sstream>
+#include <streambuf>
+#include <vector>
 
 #include <arpa/inet.h>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 using namespace linuxcampam::protocol;
@@ -101,6 +113,100 @@ TEST(CliResultTest, OnlyExactSuccessRepliesCount) {
   EXPECT_TRUE(remove_succeeded("REMOVED"));
   EXPECT_FALSE(remove_succeeded("REMOVE_FAIL"));
   EXPECT_FALSE(remove_succeeded("ERROR Permission Denied"));
+}
+
+// --- The label prompt of `linuxcampam add` ---
+
+namespace {
+// Stands in for the service and keeps what the CLI sends.
+struct FakeService {
+  std::vector<std::string> requests;
+  std::string label_reply = "LABEL_SET";
+
+  std::string operator()(const std::string &request) {
+    requests.push_back(request);
+    if (request.rfind("LIST_EMBEDDINGS ", 0) == 0) return "Labels: old";
+    if (request.rfind("SET_LABEL ", 0) == 0) return label_reply;
+    return "DISCARDED";
+  }
+};
+
+int runLabelPrompt(FakeService &service, const std::string &typed) {
+  std::istringstream in(typed);
+  std::ostringstream out;
+  std::ostringstream err;
+  const volatile std::sig_atomic_t interrupted = 0;
+  return linuxcampam::cli::label_capture("alice", in, out, err,
+                                         std::ref(service), interrupted);
+}
+
+// A terminal at which Ctrl-C is pressed while the label is read.
+class InterruptedInput : public std::streambuf {
+public:
+  volatile std::sig_atomic_t interrupted = 0;
+
+protected:
+  int_type underflow() override {
+    interrupted = 1;
+    return traits_type::eof();
+  }
+};
+
+const std::vector<std::string> kListedAndDiscarded = {"LIST_EMBEDDINGS alice",
+                                                      "DISCARD_PENDING alice"};
+} // namespace
+
+TEST(LabelCaptureTest, ASavedCaptureIsNotDiscarded) {
+  FakeService service;
+  EXPECT_EQ(runLabelPrompt(service, "desk\n"), 0);
+  EXPECT_EQ(service.requests,
+            (std::vector<std::string>{"LIST_EMBEDDINGS alice",
+                                      "SET_LABEL alice desk"}));
+}
+
+TEST(LabelCaptureTest, DecliningTheOverwriteDiscardsTheCapture) {
+  FakeService service;
+  EXPECT_EQ(runLabelPrompt(service, "old\nn\n"), 0);
+  EXPECT_EQ(service.requests, kListedAndDiscarded);
+}
+
+TEST(LabelCaptureTest, ALabelThatCannotBeSavedDiscardsTheCapture) {
+  FakeService service;
+  service.label_reply = "LABEL_FAIL";
+  EXPECT_EQ(runLabelPrompt(service, "desk\n"), 1);
+  EXPECT_EQ(service.requests,
+            (std::vector<std::string>{"LIST_EMBEDDINGS alice",
+                                      "SET_LABEL alice desk",
+                                      "DISCARD_PENDING alice"}));
+}
+
+TEST(LabelCaptureTest, EndOfInputAfterARefusedLabelDiscardsTheCapture) {
+  FakeService service;
+  EXPECT_EQ(runLabelPrompt(service, "bad label\n"), 1);
+  EXPECT_EQ(service.requests, kListedAndDiscarded);
+}
+
+TEST(LabelCaptureTest, CtrlCAtThePromptDiscardsAndSavesNothing) {
+  FakeService service;
+  InterruptedInput terminal;
+  std::istream in(&terminal);
+  std::ostringstream out;
+  std::ostringstream err;
+  EXPECT_EQ(linuxcampam::cli::label_capture("alice", in, out, err,
+                                            std::ref(service),
+                                            terminal.interrupted),
+            linuxcampam::cli::kExitInterrupted);
+  // Not taken for the end of the input, which would save "default".
+  EXPECT_EQ(service.requests, kListedAndDiscarded);
+}
+
+TEST(LabelCaptureTest, CtrlCIsNotedAndDoesNotRestartARead) {
+  const linuxcampam::cli::InterruptCatcher catcher;
+  struct sigaction current {};
+  ASSERT_EQ(sigaction(SIGINT, nullptr, &current), 0);
+  EXPECT_EQ(current.sa_flags & SA_RESTART, 0);
+  ASSERT_EQ(std::raise(SIGINT), 0);
+  EXPECT_EQ(static_cast<int>(linuxcampam::cli::interrupted_flag), 1);
 }
 
 TEST(CliResultTest, TestCommandNeedsHardwareAndAuthentication) {
