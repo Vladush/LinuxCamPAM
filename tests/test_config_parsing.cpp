@@ -357,6 +357,17 @@ TEST_F(ConfigParsingTest, AverageFramesMustBeBounded) {
   EXPECT_TRUE(loadStream(valid));
   EXPECT_EQ(config.enroll_average_frames, 5);
   EXPECT_EQ(config.verify_average_frames, 3);
+
+  // Both ends of the range are accepted; 0 and 16 above are the first values
+  // outside it.
+  std::istringstream lowest("[Capture]\nenroll_average_frames=1\nverify_average_frames=1\n");
+  EXPECT_TRUE(loadStream(lowest));
+  EXPECT_EQ(config.enroll_average_frames, linuxcampam::MIN_AVERAGE_FRAMES);
+  EXPECT_EQ(config.verify_average_frames, linuxcampam::MIN_AVERAGE_FRAMES);
+  std::istringstream highest("[Capture]\nenroll_average_frames=15\nverify_average_frames=15\n");
+  EXPECT_TRUE(loadStream(highest));
+  EXPECT_EQ(config.enroll_average_frames, linuxcampam::MAX_AVERAGE_FRAMES);
+  EXPECT_EQ(config.verify_average_frames, linuxcampam::MAX_AVERAGE_FRAMES);
 }
 
 TEST_F(ConfigParsingTest, EnrollHdrStrictParsing) {

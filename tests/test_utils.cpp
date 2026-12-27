@@ -21,6 +21,10 @@ namespace {
 
 constexpr int kShortTimeoutMs = 150;
 constexpr auto kMaxTimeoutDuration = std::chrono::milliseconds(800);
+// For a test that reads a process ID which the script wrote: the script must
+// get that far before the deadline, also under an emulator such as QEMU.
+constexpr int kStartedTimeoutMs = 1500;
+constexpr auto kMaxStartedDuration = std::chrono::milliseconds(3000);
 constexpr auto kPollStep = std::chrono::milliseconds(5);
 
 struct TempScriptDir {
@@ -302,13 +306,15 @@ TEST(UtilsTest, GetIrEmitterVersionTimesOutAndReapsProcessGroup) {
           "'\n"
           "wait\n");
 
+  // The script must have started its child and written the ID before the
+  // deadline, also under an emulator: so this deadline is not a short one.
   const auto start = std::chrono::steady_clock::now();
-  const std::string ver =
-      linuxcampam::getIREmitterVersion(hang_script.string(), kShortTimeoutMs);
+  const std::string ver = linuxcampam::getIREmitterVersion(
+      hang_script.string(), kStartedTimeoutMs);
   const auto elapsed = std::chrono::steady_clock::now() - start;
 
   EXPECT_TRUE(ver.empty());
-  EXPECT_LT(elapsed, kMaxTimeoutDuration);
+  EXPECT_LT(elapsed, kMaxStartedDuration);
 
   pid_t grandchild = -1;
   {

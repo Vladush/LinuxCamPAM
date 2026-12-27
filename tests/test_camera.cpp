@@ -72,12 +72,14 @@ TEST_F(CameraTest, TriggerIrEmitterTimesOutAndReapsProcessGroup) {
   }
   ASSERT_EQ(chmod(script.c_str(), 0755), 0);
 
-  constexpr int kShortTriggerTimeoutMs = 150;
-  constexpr auto kMaxTriggerElapsed = std::chrono::milliseconds(800);
+  // The script must write its process ID before this deadline, also under
+  // an emulator such as QEMU; so it is not a short one.
+  constexpr int kTriggerTimeoutMs = 1500;
+  constexpr auto kMaxTriggerElapsed = std::chrono::milliseconds(3000);
   constexpr auto kPollStep = std::chrono::milliseconds(5);
 
   Camera cam("/dev/video0", true, script);
-  cam.setIrEmitterTimeoutMs(kShortTriggerTimeoutMs);
+  cam.setIrEmitterTimeoutMs(kTriggerTimeoutMs);
 
   const auto start = std::chrono::steady_clock::now();
   cam.triggerIrEmitter();
@@ -261,12 +263,14 @@ TEST_F(CameraTest, TimeoutInTheGroupOfTheCallerKillsOnlyTheEmitter) {
   }
   ASSERT_EQ(chmod(script.c_str(), 0755), 0);
 
-  constexpr int kShortTriggerTimeoutMs = 150;
-  constexpr auto kMaxTriggerElapsed = std::chrono::milliseconds(800);
+  // The script must write its process ID before this deadline, also under
+  // an emulator such as QEMU; so it is not a short one.
+  constexpr int kTriggerTimeoutMs = 1500;
+  constexpr auto kMaxTriggerElapsed = std::chrono::milliseconds(3000);
 
   Camera cam("/dev/video0", true, script);
   cam.setIrEmitterOwnProcessGroup(false);
-  cam.setIrEmitterTimeoutMs(kShortTriggerTimeoutMs);
+  cam.setIrEmitterTimeoutMs(kTriggerTimeoutMs);
 
   // The emitter is in the group of this test. A kill of the group would end
   // the test; a kill of a group named after the emitter would reach nobody,

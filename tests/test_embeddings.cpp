@@ -36,6 +36,15 @@ TEST(LabelValidationTest, InvalidLabels) {
       linuxcampam::isValidLabel("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")); // >32 chars
 }
 
+TEST(LabelValidationTest, LengthLimitIsExact) {
+  // The longest label that is accepted, and the first one that is not.
+  EXPECT_TRUE(linuxcampam::isValidLabel(
+      std::string(linuxcampam::MAX_LABEL_LENGTH, 'a')));
+  EXPECT_FALSE(linuxcampam::isValidLabel(
+      std::string(linuxcampam::MAX_LABEL_LENGTH + 1, 'a')));
+  EXPECT_TRUE(linuxcampam::isValidLabel("a"));
+}
+
 TEST(EmbeddingFormatTest, SingleEmbeddingStructure) {
   json entry = {
       {"label", "default"},
