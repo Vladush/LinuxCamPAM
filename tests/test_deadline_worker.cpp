@@ -165,7 +165,8 @@ TEST(DeadlineWorkerTest, ActualVerificationWorkerBoundsModelLoadingAndCapture) {
   { std::ofstream file(root / "enrolled.json"); file << "{}"; }
   DeadlineWorker worker({LINUXCAMPAMD_EXECUTABLE, "--verification-worker", config.string(), std::to_string(getpid())});
   const auto start = std::chrono::steady_clock::now();
-  nlohmann::json request = {{"user", "enrolled"}, {"diagnostic", true}, {"log_level", 3}};
+  nlohmann::json request = {{"user", "enrolled"}, {"diagnostic", true}, {"log_level", 3},
+                            {"seen_cameras", nlohmann::json::array()}};
   EXPECT_FALSE(worker.request(request.dump(), kShortTimeoutMs));
   EXPECT_LT(std::chrono::steady_clock::now() - start, kModelLoadThreshold);
 }
@@ -195,7 +196,8 @@ TEST(DeadlineWorkerTest, ActualVerificationWorkerReportsReasonForNormalRequest) 
   // reply is the same on every machine. The supervisor never sends such a
   // name; the test only needs a failure with a known reason.
   for (const bool diagnostic : {true, false}) {
-    const nlohmann::json request = {{"user", "not/a/user"}, {"diagnostic", diagnostic}, {"log_level", 3}};
+    const nlohmann::json request = {{"user", "not/a/user"}, {"diagnostic", diagnostic}, {"log_level", 3},
+                                    {"seen_cameras", nlohmann::json::array({"ir"})}};
     const auto reply = worker.request(request.dump(), kWorkerReplyTimeoutMs);
     ASSERT_TRUE(reply.has_value())
         << "no reply from the verification worker, diagnostic=" << diagnostic;
@@ -206,6 +208,9 @@ TEST(DeadlineWorkerTest, ActualVerificationWorkerReportsReasonForNormalRequest) 
     // so a normal request must carry it like a diagnostic one.
     EXPECT_EQ(data.at("reason").get<std::string>(), "Invalid username")
         << "diagnostic=" << diagnostic;
+    // The worker took over what the supervisor had seen. Its own configuration
+    // names a camera, so the type can only come from the request.
+    EXPECT_EQ(data.at("seen_cameras"), nlohmann::json::array({"ir"}));
   }
 }
 

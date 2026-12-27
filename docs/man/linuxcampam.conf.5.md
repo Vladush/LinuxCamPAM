@@ -106,6 +106,7 @@ The file is in standard INI format. Sections and keys are case-insensitive.
 
 **camera_path_rgb** = *PATH*
 :   Path to RGB camera (e.g., `/dev/video0`, or persistent `/dev/v4l/by-path/...` or `/dev/v4l/by-id/...` symlink).
+    When no camera is named in this file, the cameras are detected automatically, and a missing IR camera makes verification fail for users with IR face data. Set only this key after an IR camera was removed for good.
 
 ## [Cameras]
 

@@ -6,10 +6,12 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <linux/videodev2.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 #include "json.hpp"
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -1790,4 +1792,438 @@ TEST_F(AuthEngineTest, ShowConfigNamesTheProviderOfTheWorker) {
   engine.setWorkerProvider("OpenCL");
   EXPECT_THAT(engine.getConfigString(),
               ::testing::HasSubstr("Active Provider: OpenCL"));
+}
+
+// --- Automatically detected cameras that are missing ---
+
+namespace {
+
+// Cameras that a test can plug in and remove while an engine runs.
+class PluggableCameras : public linuxcampam::ICameraBackend {
+public:
+  static constexpr std::string_view kRgbPath = "/dev/video0";
+  static constexpr std::string_view kIrPath = "/dev/video2";
+
+  bool ir = true;
+  bool rgb = true;
+  // A colour camera that got the device number of the IR camera.
+  bool colour_on_ir_number = false;
+
+  [[nodiscard]] std::vector<std::string> getDevicePaths() const override {
+    std::vector<std::string> paths;
+    if (rgb) paths.emplace_back(kRgbPath);
+    if (ir || colour_on_ir_number) paths.emplace_back(kIrPath);
+    return paths;
+  }
+  // A device that is unplugged is not there for a later look either.
+  [[nodiscard]] bool isVideoCaptureDevice(std::string_view path) const override {
+    if (path == kRgbPath) return rgb;
+    return path == kIrPath && (ir || colour_on_ir_number);
+  }
+  [[nodiscard]] std::vector<uint32_t>
+  getPixelFormats(std::string_view path) const override {
+    if (path == kIrPath && !colour_on_ir_number) return {V4L2_PIX_FMT_GREY};
+    return {V4L2_PIX_FMT_YUYV};
+  }
+};
+
+const char *const kIrMissing =
+    "IR camera not found. Connect it. If it was removed for good, set "
+    "camera_path_rgb in config.ini and restart the service";
+const char *const kRgbMissing =
+    "RGB camera not found. Connect it. If it was removed for good, set "
+    "camera_path_ir in config.ini and restart the service";
+
+} // namespace
+
+class DetectedCamerasTest : public AuthEngineTest {
+protected:
+  using Policy = Configuration::AuthPolicy;
+
+  // Starts an engine as the daemon or a new worker does. Every camera gives a
+  // frame that matches the stored face, as a photo does for the RGB camera.
+  void start(AuthEngine &engine, const std::string &camera_config = "") {
+    constexpr uchar kMatchingPixel = 100;
+    {
+      std::ofstream file(config_file.path);
+      file << "[Paths]\nusers_dir=/tmp/linuxcampam_test_users\n"
+           << camera_config;
+    }
+    engine.setCameraBackend(&cameras);
+    engine.setCameraFactory([this](const Configuration::CameraDefinition &def) {
+      created_cameras.push_back(def.type);
+      auto mock = std::make_unique<NiceMock<MockCamera>>();
+      ON_CALL(*mock, capture())
+          .WillByDefault(Return(cv::Mat(PolicyDetector::kInputDim,
+                                        PolicyDetector::kInputDim, CV_8UC3,
+                                        cv::Scalar::all(kMatchingPixel))));
+      return mock;
+    });
+    ASSERT_TRUE(engine.init(config_file.path, false));
+    useModels(engine, cv::makePtr<PolicyDetector>(),
+              cv::makePtr<PolicyRecognizer>());
+    setEnrollAveraging(engine, false);
+  }
+
+  static nlohmann::json entry(const std::string &label) {
+    constexpr float kEmbeddingVal = 0.1F;
+    return {{"label", label},
+            {"data", std::vector<float>(MOCK_EMBEDDING_SIZE, kEmbeddingVal)}};
+  }
+  static void writeProfile(const std::string &user, const nlohmann::json &data) {
+    std::ofstream file("/tmp/linuxcampam_test_users/" + user + ".json");
+    file << data;
+  }
+  static nlohmann::json readProfile(const std::string &user) {
+    std::ifstream file("/tmp/linuxcampam_test_users/" + user + ".json");
+    nlohmann::json data;
+    file >> data;
+    return data;
+  }
+  static void writeBothCamerasProfile(const std::string &user) {
+    writeProfile(user,
+                 {{"embeddings_ir", nlohmann::json::array({entry("default")})},
+                  {"embeddings_rgb", nlohmann::json::array({entry("default")})}});
+  }
+  static void writeRgbProfile(const std::string &user) {
+    writeProfile(user,
+                 {{"embeddings_rgb", nlohmann::json::array({entry("default")})}});
+  }
+
+  PluggableCameras cameras;
+  // The type of every camera that an engine has put into its list, in order.
+  std::vector<std::string> created_cameras;
+  TempConfigFile config_file{"test_detected_cameras.ini"};
+};
+
+TEST_F(DetectedCamerasTest, UserWithIrDataIsNotVerifiedOnRgbAlone) {
+  writeBothCamerasProfile("both");
+  cameras.ir = false;
+
+  // A new worker that starts while the IR camera is absent, and that was told
+  // nothing by the supervisor (for example after a boot without the camera).
+  AuthEngine worker;
+  start(worker);
+  const AuthResult refused = worker.verifyUserWithDetails("both");
+  EXPECT_FALSE(refused.success);
+  EXPECT_EQ(refused.reason, kIrMissing);
+  // Not the fault of the face: a pause, and no step toward the lockout.
+  EXPECT_EQ(classifyAuthFailure(refused), AuthFailureKind::Capture);
+
+  // A profile in the old format, with one vector for each camera, counts too.
+  const std::vector<float> old_data(MOCK_EMBEDDING_SIZE, 0.1F);
+  writeProfile("legacy", {{"embedding_ir", old_data}, {"embedding_rgb", old_data}});
+  EXPECT_EQ(worker.verifyUserWithDetails("legacy").reason, kIrMissing);
+
+  // The same worker finds the camera when it is back.
+  cameras.ir = true;
+  EXPECT_TRUE(worker.verifyUserWithDetails("both").success);
+}
+
+TEST_F(DetectedCamerasTest, RunningWorkerNoticesThatTheIrCameraIsGone) {
+  writeBothCamerasProfile("both");
+  // A worker that has used both cameras.
+  AuthEngine worker;
+  start(worker);
+  ASSERT_TRUE(worker.verifyUserWithDetails("both").success);
+
+  // Unplugged while the worker runs. Its list still names the camera.
+  cameras.ir = false;
+  EXPECT_EQ(worker.verifyUserWithDetails("both").reason, kIrMissing);
+
+  cameras.ir = true;
+  EXPECT_TRUE(worker.verifyUserWithDetails("both").success);
+}
+
+TEST_F(DetectedCamerasTest, ColourCameraOnTheNumberOfTheIrCameraIsNotTheIrCamera) {
+  writeBothCamerasProfile("both");
+  AuthEngine worker;
+  start(worker);
+  ASSERT_TRUE(worker.verifyUserWithDetails("both").success);
+  AuthEngine training;
+  start(training);
+
+  // The IR camera is unplugged, and another colour camera gets its device
+  // number. The worker must not take the frames of that camera for IR frames.
+  cameras.ir = false;
+  cameras.colour_on_ir_number = true;
+  EXPECT_EQ(worker.verifyUserWithDetails("both").reason, kIrMissing);
+
+  // Training must also refuse while a seen camera is missing so the profile
+  // is not updated unevenly.
+  EXPECT_FALSE(training.trainUser("both", "default", false));
+  const nlohmann::json trained = readProfile("both");
+  EXPECT_FALSE(trained.at("embeddings_ir").at(0).contains("model_version"));
+  EXPECT_FALSE(trained.at("embeddings_rgb").at(0).contains("model_version"));
+}
+
+TEST_F(DetectedCamerasTest, CameraThatThePolicyDoesNotNeedIsFoundAgainToo) {
+  writeBothCamerasProfile("both");
+  AuthEngine worker;
+  start(worker);
+  setPolicy(worker, Policy::LENIENT_ANY);
+
+  // Lenient goes on with the RGB camera alone ...
+  cameras.ir = false;
+  ASSERT_TRUE(worker.verifyUserWithDetails("both").success);
+
+  // ... and the same worker takes the IR camera into its list again when it
+  // is back, without a restart.
+  cameras.ir = true;
+  created_cameras.clear();
+  ASSERT_TRUE(worker.verifyUserWithDetails("both").success);
+  EXPECT_EQ(created_cameras, (std::vector<std::string>{"ir", "rgb"}));
+
+  // With all cameras in the list there is no further search.
+  created_cameras.clear();
+  ASSERT_TRUE(worker.verifyUserWithDetails("both").success);
+  EXPECT_TRUE(created_cameras.empty());
+}
+
+TEST_F(DetectedCamerasTest, EnrollIsRefusedWhileASeenCameraIsMissing) {
+  AuthEngine supervisor;
+  start(supervisor);
+  // The daemon has seen the IR camera, and it is gone when a user is added.
+  cameras.ir = false;
+  const auto [enrolled, message] = supervisor.enrollUser("no_ir");
+  EXPECT_FALSE(enrolled);
+  EXPECT_EQ(message, kIrMissing);
+  EXPECT_FALSE(fs::exists("/tmp/linuxcampam_test_users/no_ir.json"));
+
+  // The same for the RGB camera. With IR data alone the user would fail every
+  // verification once the RGB camera is back.
+  cameras.ir = true;
+  cameras.rgb = false;
+  const auto [enrolled_without_rgb, rgb_message] =
+      supervisor.enrollUser("no_rgb");
+  EXPECT_FALSE(enrolled_without_rgb);
+  EXPECT_EQ(rgb_message, kRgbMissing);
+  EXPECT_FALSE(fs::exists("/tmp/linuxcampam_test_users/no_rgb.json"));
+
+  // With both cameras back the user is added.
+  cameras.rgb = true;
+  EXPECT_TRUE(supervisor.enrollUser("with_both").first);
+}
+
+TEST_F(DetectedCamerasTest, ListAndRemoveCoverTheDataOfAMissingCamera) {
+  writeProfile("owner",
+               {{"embeddings_ir",
+                 nlohmann::json::array({entry("default"), entry("ir_only")})},
+                {"embeddings_rgb", nlohmann::json::array({entry("default")})}});
+  AuthEngine supervisor;
+  start(supervisor);
+  // A refused add makes the daemon search again while the IR camera is
+  // absent. After that its list has the RGB camera only.
+  cameras.ir = false;
+  ASSERT_FALSE(supervisor.enrollUser("somebody").first);
+
+  // The face data of the IR camera is still shown, and a label is removed
+  // from it. Otherwise that face would open the machine again later.
+  EXPECT_EQ(supervisor.listEmbeddings("owner"),
+            (std::vector<std::string>{"default", "ir_only"}));
+
+  // The same for a daemon that was restarted without the IR camera. It has
+  // never seen one.
+  AuthEngine restarted;
+  start(restarted);
+  EXPECT_EQ(restarted.listEmbeddings("owner"),
+            (std::vector<std::string>{"default", "ir_only"}));
+  ASSERT_TRUE(restarted.removeEmbedding("owner", "ir_only"));
+
+  ASSERT_TRUE(supervisor.removeEmbedding("owner", "default"));
+  const nlohmann::json left = readProfile("owner");
+  EXPECT_TRUE(left.at("embeddings_ir").empty());
+  EXPECT_TRUE(left.at("embeddings_rgb").empty());
+
+  // The other way round: restarted with the IR camera alone.
+  writeProfile("rgb_owner",
+               {{"embeddings_rgb",
+                 nlohmann::json::array({entry("rgb_only")})}});
+  cameras.ir = true;
+  cameras.rgb = false;
+  AuthEngine ir_alone;
+  start(ir_alone);
+  EXPECT_EQ(ir_alone.listEmbeddings("rgb_owner"),
+            (std::vector<std::string>{"rgb_only"}));
+}
+
+TEST_F(DetectedCamerasTest, LabelIsSetForACameraThatWentAwayAfterTheCapture) {
+  AuthEngine supervisor;
+  start(supervisor);
+  ASSERT_TRUE(supervisor.enrollUser("waiting").first);
+  ASSERT_TRUE(readProfile("waiting").contains("_pending_ir"));
+
+  // Another add makes the daemon search again while the IR camera is absent.
+  // The capture that waits for its label must not be left behind.
+  cameras.ir = false;
+  ASSERT_FALSE(supervisor.enrollUser("somebody").first);
+  ASSERT_TRUE(supervisor.setLabel("waiting", "desk"));
+  const nlohmann::json saved = readProfile("waiting");
+  EXPECT_FALSE(saved.contains("_pending_ir"));
+  EXPECT_EQ(saved.at("embeddings_ir").size(), 1U);
+  EXPECT_EQ(saved.at("embeddings_rgb").size(), 1U);
+
+  // A new add without that camera drops an old capture of it, so that the
+  // label of the new capture does not store the old one.
+  writeProfile("again", {{"_pending_ir",
+                          std::vector<float>(MOCK_EMBEDDING_SIZE, 0.1F)}});
+  AuthEngine restarted;
+  start(restarted);
+  ASSERT_TRUE(restarted.enrollUser("again").first);
+  EXPECT_FALSE(readProfile("again").contains("_pending_ir"));
+}
+
+TEST_F(DetectedCamerasTest, HardwareTestFindsACameraThatCameBack) {
+  cameras.ir = false;
+  cameras.rgb = false;
+  AuthEngine supervisor;
+  start(supervisor);
+  EXPECT_FALSE(supervisor.testCameraAndAuth());
+
+  cameras.rgb = true;
+  EXPECT_TRUE(supervisor.testCameraAndAuth());
+
+  // Gone again: its old entry in the list must not count.
+  cameras.rgb = false;
+  EXPECT_FALSE(supervisor.testCameraAndAuth());
+
+  // A camera that was missing next to another one is tested again too.
+  cameras.rgb = true;
+  cameras.ir = true;
+  ASSERT_TRUE(supervisor.testCameraAndAuth());
+  cameras.ir = false;
+  ASSERT_TRUE(supervisor.testCameraAndAuth());
+  cameras.ir = true;
+  created_cameras.clear();
+  ASSERT_TRUE(supervisor.testCameraAndAuth());
+  EXPECT_EQ(created_cameras, (std::vector<std::string>{"ir", "rgb"}));
+}
+
+TEST_F(DetectedCamerasTest, CameraSeenBeforeIsNeededAlsoForAnRgbOnlyUser) {
+  writeRgbProfile("rgb_only");
+  cameras.ir = false;
+
+  // A machine that never had an IR camera: nothing changes.
+  AuthEngine worker;
+  start(worker);
+  EXPECT_TRUE(worker.verifyUserWithDetails("rgb_only").success);
+
+  // The daemon saw an IR camera earlier. Unplugging it must not help.
+  worker.noteSeenCameras({"ir"});
+  EXPECT_EQ(worker.verifyUserWithDetails("rgb_only").reason, kIrMissing);
+}
+
+TEST_F(DetectedCamerasTest, SupervisorHandsSeenCamerasFromWorkerToWorker) {
+  const auto seen_in_request = [](const AuthEngine &engine) {
+    return nlohmann::json::parse(engine.makeWorkerRequest("user", false))
+        .at("seen_cameras");
+  };
+
+  // Found by the supervisor itself.
+  AuthEngine with_ir;
+  start(with_ir);
+  EXPECT_EQ(seen_in_request(with_ir), nlohmann::json::array({"ir", "rgb"}));
+
+  // Started before the IR camera was ready; a worker found it later.
+  cameras.ir = false;
+  AuthEngine supervisor;
+  start(supervisor);
+  EXPECT_EQ(seen_in_request(supervisor), nlohmann::json::array({"rgb"}));
+  const nlohmann::json reply = {
+      {"success", false},
+      {"reason", "No face detected"},
+      {"score", 0.0F},
+      {"provider", "CPU"},
+      {"seen_cameras", nlohmann::json::array({"ir", "rgb"})}};
+  EXPECT_EQ(supervisor.readWorkerReply(reply.dump()).reason,
+            "No face detected");
+  EXPECT_EQ(seen_in_request(supervisor), nlohmann::json::array({"ir", "rgb"}));
+}
+
+TEST_F(DetectedCamerasTest, ThePolicyDecidesWhichCameraIsNeeded) {
+  writeBothCamerasProfile("both");
+
+  // No RGB camera: the IR camera alone is enough for adaptive, not for strict.
+  cameras.rgb = false;
+  AuthEngine without_rgb;
+  start(without_rgb);
+  setPolicy(without_rgb, Policy::ADAPTIVE);
+  EXPECT_TRUE(without_rgb.verifyUserWithDetails("both").success);
+  setPolicy(without_rgb, Policy::STRICT_ALL);
+  EXPECT_EQ(without_rgb.verifyUserWithDetails("both").reason, kRgbMissing);
+
+  // No IR camera: only lenient accepts any one camera.
+  cameras.rgb = true;
+  cameras.ir = false;
+  AuthEngine without_ir;
+  start(without_ir);
+  setPolicy(without_ir, Policy::STRICT_ALL);
+  EXPECT_EQ(without_ir.verifyUserWithDetails("both").reason, kIrMissing);
+  setPolicy(without_ir, Policy::LENIENT_ANY);
+  EXPECT_TRUE(without_ir.verifyUserWithDetails("both").success);
+}
+
+TEST_F(DetectedCamerasTest, NamedCameraIsTheWayOutAfterRemovingTheIrCamera) {
+  writeBothCamerasProfile("both");
+  cameras.ir = false;
+  // What the message tells the owner to do.
+  AuthEngine engine;
+  start(engine, "[Hardware]\ncamera_path_rgb=/dev/video0\n");
+  engine.noteSeenCameras({"ir"});
+  EXPECT_TRUE(engine.verifyUserWithDetails("both").success);
+}
+
+TEST_F(DetectedCamerasTest, RemovingTheIrLabelsDoesNotEndTheNeedForIr) {
+  writeProfile("remover",
+               {{"embeddings_ir", nlohmann::json::array({entry("default")})},
+                {"embeddings_rgb",
+                 nlohmann::json::array({entry("default"), entry("work")})}});
+  {
+    AuthEngine supervisor;
+    start(supervisor);
+    // Allowed for the user without root.
+    ASSERT_TRUE(supervisor.removeEmbedding("remover", "default"));
+  }
+  cameras.ir = false;
+  AuthEngine worker;
+  start(worker);
+  EXPECT_EQ(worker.verifyUserWithDetails("remover").reason, kIrMissing);
+}
+
+TEST_F(DetectedCamerasTest, WorkerThatStartedWithoutACameraFindsOneLater) {
+  writeRgbProfile("rgb_only");
+  cameras.ir = false;
+  cameras.rgb = false;
+  AuthEngine worker;
+  start(worker);
+  const AuthResult none = worker.verifyUserWithDetails("rgb_only");
+  EXPECT_FALSE(none.success);
+  EXPECT_EQ(none.reason, "No cameras participated");
+
+  cameras.rgb = true;
+  EXPECT_TRUE(worker.verifyUserWithDetails("rgb_only").success);
+}
+
+TEST_F(DetectedCamerasTest, EnrollAndTrainUseAnIrCameraThatAppearedLater) {
+  cameras.ir = false;
+  AuthEngine enrolling;
+  start(enrolling);
+  AuthEngine training;
+  start(training);
+  cameras.ir = true;
+
+  ASSERT_TRUE(enrolling.enrollUser("late_enroll").first);
+  EXPECT_TRUE(readProfile("late_enroll").contains("_pending_ir"));
+
+  writeRgbProfile("late_train");
+  ASSERT_TRUE(training.trainUser("late_train", "default", false));
+  EXPECT_EQ(readProfile("late_train").at("embeddings_ir").size(), 1U);
+
+  // An RGB camera that was missing for a while blocks training until it returns.
+  cameras.rgb = false;
+  EXPECT_FALSE(training.trainUser("late_train", "second", true));
+  cameras.rgb = true;
+  ASSERT_TRUE(training.trainUser("late_train", "third", true));
+  EXPECT_EQ(readProfile("late_train").at("embeddings_rgb").size(), 2U);
+  EXPECT_EQ(readProfile("late_train").at("embeddings_ir").size(), 2U);
 }

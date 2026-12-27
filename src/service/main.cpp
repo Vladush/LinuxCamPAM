@@ -144,6 +144,10 @@ static int verification_worker(const char *config_path, std::string_view supervi
         return 1;
       }
       Logger::setLevel(static_cast<LogLevel>(raw_level));
+      // What was there before this worker started. Its own search leaves out a
+      // camera that is absent.
+      engine.noteSeenCameras(
+          data.at("seen_cameras").get<std::vector<std::string>>());
       // Return the reason for normal requests too. The supervisor decides from
       // it which failures count toward the lockout, and its counter is the one
       // that survives a restart of this worker.
@@ -151,7 +155,8 @@ static int verification_worker(const char *config_path, std::string_view supervi
       // The provider goes along, because only this process loads the models
       // for verification; show-config of the supervisor prints it.
       json response = {{"success", result.success}, {"reason", result.reason}, {"score", result.best_score},
-                       {"provider", engine.getActiveProvider()}};
+                       {"provider", engine.getActiveProvider()},
+                       {"seen_cameras", engine.seenCameraTypes()}};
       if (!linuxcampam::protocol::send_message(DeadlineWorker::CHANNEL_FD, response.dump(), kWorkerIpcTimeoutMs)) return 0;
     } catch (const std::exception &error) {
       log_error(std::string("Verification worker failed: ") + error.what());
@@ -296,12 +301,11 @@ int main(int argc, const char *const argv[]) {
       linuxcampam::getIREmitterVersion(cfg.ir_emitter_path.string());
   std::atomic<int> active_client{-1};
   engine.setVerificationRunner([&](std::string_view user, bool diagnostic) -> AuthResult {
-    json request = {{"user", user}, {"diagnostic", diagnostic},
-                    {"log_level", static_cast<int>(Logger::getLevel())}};
     const auto deadline = std::chrono::milliseconds(cfg.timeout_ms);
     const auto started = std::chrono::steady_clock::now();
-    auto response = verification.request(request.dump(), deadline,
-                                         active_client.load());
+    auto response =
+        verification.request(engine.makeWorkerRequest(user, diagnostic),
+                             deadline, active_client.load());
     if (!response) {
       // A client that went away gets a reason of its own. Early (Ctrl-C at
       // sudo) it is not a failed capture and starts no pause for the user;
@@ -315,15 +319,18 @@ int main(int argc, const char *const argv[]) {
       }
       return {false, "Verification timeout or worker failure", 0.0f};
     }
-    auto result = json::parse(*response);
-    if (result.contains("provider") && result.at("provider").is_string()) {
-      engine.setWorkerProvider(result.at("provider").get<std::string>());
+    AuthResult result;
+    try {
+      result = engine.readWorkerReply(*response);
+    } catch (const std::exception &error) {
+      log_error(std::string("Malformed verification worker reply: ") +
+                error.what());
+      return {false, "Verification timeout or worker failure", 0.0f};
     }
     // Recheck enforcement: a sensor failure during capture must revoke success too.
     if (cfg.proximity_enforce && !g_proximity_present.load())
       return {false, "Proximity sensor reports no human present", 0.0f};
-    return {result.at("success").get<bool>(), result.at("reason").get<std::string>(),
-            result.at("score").get<float>()};
+    return result;
   });
   configure_logging(cfg);
 

@@ -163,6 +163,17 @@ If the `[Cameras]` section is missing, the system attempts to auto-detect your c
      - Configures it as **Mandatory**.
    - **Fallback**: Defaults to `/dev/video0` as generic mandatory if specific paths aren't found.
 
+A camera that was detected automatically and is gone later is not replaced by the one that is left. Under `adaptive`, verification is refused while the IR camera is missing, if the user has IR face data or if the daemon has seen an IR camera since it started. Under `strict` this holds for the RGB camera too. `lenient` accepts any one camera. The same holds when the device number of the IR camera now belongs to a colour camera. The daemon checks its cameras at each request and searches again when one is missing or has changed, so a camera that comes back, also under another device number, is found without a restart. The daemon log names the missing camera; `linuxcampam test <username>` does too, unless the pause after failed captures is active. `linuxcampam add` is refused while a camera that the daemon has seen is missing: connect it, or name the cameras in `config.ini` as the message says. The daemon forgets the cameras it has seen when the service restarts; the IR face data in a profile still counts then. Do not restart the service to add a user without the IR camera: such a user has no IR data and is verified on the RGB camera alone.
+
+If you removed the IR camera for good, name the camera that is left and restart the service (`sudo systemctl restart linuxcampam`). The stored RGB face data stays valid:
+
+```ini
+[Hardware]
+camera_path_rgb = /dev/v4l/by-id/<your camera>
+```
+
+`linuxcampam remove` does not end the need for the IR camera, because it works without root. To start again for one user, delete `/etc/linuxcampam/users/<username>.json` as root and enroll the user again with the IR camera connected. A user who is enrolled without it has no IR data.
+
 ### Security Settings
 
 Protect against brute-force attacks by limiting the number of consecutive failures.

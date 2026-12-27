@@ -49,6 +49,9 @@ public:
 
   AuthPolicy policy = AuthPolicy::ADAPTIVE;
   std::vector<CameraDefinition> camera_defs{};
+  // True when the configuration names no camera and camera_defs is what a
+  // search found. A camera that is absent is not in the list then.
+  bool cameras_auto_detected = false;
 
   bool save_success = false;
   bool save_fail = false;
@@ -92,6 +95,8 @@ public:
                           const linuxcampam::ICameraBackend *backend = nullptr);
   [[nodiscard]] bool load(std::istream &input,
                           const linuxcampam::ICameraBackend *backend = nullptr);
+  // Searches for cameras and replaces camera_defs with the result.
+  void detectCameras(const linuxcampam::ICameraBackend *backend = nullptr);
   [[nodiscard]] std::string toString() const;
 
 private:

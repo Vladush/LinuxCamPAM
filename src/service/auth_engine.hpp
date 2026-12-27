@@ -12,6 +12,7 @@
 #include <opencv2/dnn.hpp>
 #include <opencv2/opencv.hpp>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -74,6 +75,22 @@ public:
   // this process, which loads no models for verification.
   void setWorkerProvider(std::string provider) { worker_provider_ = std::move(provider); }
 
+  // The camera types that the automatic search has found since the daemon
+  // started. Verification fails when one that it needs is gone. The supervisor
+  // and the worker tell each other their types with every request, because a
+  // new worker does not know what was there before.
+  using CameraTypes = std::set<std::string, std::less<>>;
+  [[nodiscard]] const CameraTypes &seenCameraTypes() const { return seen_camera_types_; }
+  void noteSeenCameras(const std::vector<std::string> &types) {
+    seen_camera_types_.insert(types.begin(), types.end());
+  }
+
+  // For the supervisor: the request for the verification worker, and what its
+  // reply says. readWorkerReply() throws when the reply is malformed.
+  [[nodiscard]] std::string makeWorkerRequest(std::string_view username,
+                                              bool diagnostic) const;
+  [[nodiscard]] AuthResult readWorkerReply(const std::string &reply);
+
   // Operations
   [[nodiscard]] bool verifyUser(std::string_view username);
   // diagnostic selects the CLI-style log lines and image names only; the
@@ -115,6 +132,12 @@ public:
       const Configuration::CameraDefinition &)>;
   void setCameraFactory(CameraFactory factory);
 
+  // Replaces the search for cameras, for tests. Call it before init(); the
+  // backend must outlive the engine.
+  void setCameraBackend(const linuxcampam::ICameraBackend *backend) {
+    camera_backend_ = backend;
+  }
+
 private:
   // Lockout state must only be mutated via the auth path.
   // Tests bypass this via the friend declaration below.
@@ -127,6 +150,8 @@ private:
 
   Configuration config;
   CameraFactory camera_factory_;
+  const linuxcampam::ICameraBackend *camera_backend_ = nullptr;
+  CameraTypes seen_camera_types_;
   VerificationRunner verification_runner_;
   bool helpers_share_process_group_ = false;
   std::string worker_provider_;
@@ -159,6 +184,18 @@ private:
 
   // Helper to initialize active cameras from config
   void initializeActiveCameras();
+  // Searches for cameras again. Does nothing when the configuration names them.
+  void redetectCameras();
+  [[nodiscard]] bool hasActiveCamera(std::string_view type) const;
+  // True when a camera of the list is no longer the device that was found: it
+  // is gone, or its device number now belongs to a camera of another kind.
+  [[nodiscard]] bool activeCamerasChanged() const;
+  // The kind of a camera ("ir" before "rgb") that a search has found before
+  // and that is not in the list now; empty if there is none.
+  [[nodiscard]] std::string_view missingSeenCamera() const;
+  // The camera types whose face data `list` and `remove` work on: those of the
+  // list, and those that a search has found before.
+  [[nodiscard]] std::vector<std::string> faceDataTypes() const;
 
   using PerCameraCallback =
       std::function<void(const std::string &cam_id, const cv::Mat &frame,

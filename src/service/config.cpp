@@ -422,36 +422,8 @@ void Configuration::parse_ini_into_self(
       }
     } else {
       // Full auto detect
-      std::vector<std::pair<std::string, std::string>> detected;
-      if (backend) {
-        detected = linuxcampam::enumerateCameras(*backend);
-      } else {
-        detected = linuxcampam::enumerateCameras();
-      }
-
-      if (!detected.empty()) {
-        std::string ir_p, rgb_p;
-        for (auto &[device_path, type] : detected) {
-          if (type == "ir" && ir_p.empty())
-            ir_p = device_path;
-          else if ((type == "rgb" || type == "generic") && rgb_p.empty())
-            rgb_p = device_path;
-        }
-        if (!ir_p.empty() && !rgb_p.empty()) {
-          camera_defs.push_back({"ir", ir_p, "ir", 0, true});
-          camera_defs.push_back(
-              {"rgb", rgb_p, "rgb", linuxcampam::CAMERA_RGB_WEIGHT, false});
-        } else if (!rgb_p.empty()) {
-          camera_defs.push_back({"rgb", rgb_p, "rgb", 0, true});
-        } else if (!ir_p.empty()) {
-          camera_defs.push_back({"ir", ir_p, "ir", 0, true});
-        } else {
-          camera_defs.push_back(
-              {"cam0", detected.front().first, "generic", 0, true});
-        }
-      } else {
-        log_warn("No cameras detected during config load.");
-      }
+      cameras_auto_detected = true;
+      detectCameras(backend);
     }
   }
 
@@ -539,6 +511,38 @@ void Configuration::parse_ini_into_self(
 
   gpu_flush = get_bool("Performance.gpu_flush", "true");
   gpu_throttle_ms = get_int("Performance.gpu_throttle_ms", "20", 0);
+}
+
+void Configuration::detectCameras(const linuxcampam::ICameraBackend *backend) {
+  camera_defs.clear();
+
+  std::vector<std::pair<std::string, std::string>> detected;
+  if (backend) {
+    detected = linuxcampam::enumerateCameras(*backend);
+  } else {
+    detected = linuxcampam::enumerateCameras();
+  }
+  if (detected.empty()) {
+    log_warn("No cameras detected.");
+    return;
+  }
+
+  std::string ir_p, rgb_p;
+  for (const auto &[device_path, type] : detected) {
+    if (type == "ir" && ir_p.empty())
+      ir_p = device_path;
+    else if ((type == "rgb" || type == "generic") && rgb_p.empty())
+      rgb_p = device_path;
+  }
+  if (!ir_p.empty() && !rgb_p.empty()) {
+    camera_defs.push_back({"ir", ir_p, "ir", 0, true});
+    camera_defs.push_back(
+        {"rgb", rgb_p, "rgb", linuxcampam::CAMERA_RGB_WEIGHT, false});
+  } else if (!rgb_p.empty()) {
+    camera_defs.push_back({"rgb", rgb_p, "rgb", 0, true});
+  } else if (!ir_p.empty()) {
+    camera_defs.push_back({"ir", ir_p, "ir", 0, true});
+  }
 }
 
 std::string Configuration::toString() const {

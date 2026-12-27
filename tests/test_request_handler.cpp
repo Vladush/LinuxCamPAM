@@ -383,7 +383,9 @@ TEST(ClassifyAuthFailureTest, SortsTheReasonsOfAVerification) {
         "Camera ir failed to capture", "Mandatory Camera ir too dark",
         "No cameras participated", "Failed to load models",
         "Proximity sensor reports no human present",
-        "Client disconnected late", "Recognition error"}) {
+        "Client disconnected late", "Recognition error",
+        "IR camera not found. Connect it. If it was removed for good, set "
+        "camera_path_rgb in config.ini and restart the service"}) {
     EXPECT_EQ(classifyAuthFailure({false, reason, 0.0F}),
               AuthFailureKind::Capture)
         << reason;
