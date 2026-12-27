@@ -149,6 +149,23 @@ class IrEmitterSetupTest(unittest.TestCase):
         self.assertIn("[Paths]", result.stdout)
         self.assert_cameras_saved()
 
+    def test_non_interactive_flag_asks_nothing_at_a_terminal(self):
+        """The package script passes the flag. A question during an install cannot be answered."""
+        self.mock("apt-get", "exit 1")
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        # A terminal with no answer on it, and no DEBIAN_FRONTEND that would hide the lock
+        # question: without the flag the script waits here until the timeout ends the test.
+        result = subprocess.run([str(self.bin / "bash"), str(self.script), "--non-interactive"],
+                                stdin=slave, cwd=self.root, env={"PATH": str(self.bin)},
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Running non-interactively", result.stdout)
+        self.assertNotIn("Would you like", result.stdout + result.stderr)
+        self.assertNotIn("Configuration LOCKED", result.stdout)
+        self.assert_cameras_saved()
+
     def test_with_apt_still_offers_the_installer(self):
         self.mock("apt-get", "exit 1")
         result = self.run_setup(b"n\n")

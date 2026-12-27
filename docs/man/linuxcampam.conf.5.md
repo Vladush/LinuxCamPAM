@@ -37,11 +37,11 @@ The file is in standard INI format. Sections and keys are case-insensitive.
 ## [Auth]
 
 **threshold** = *FLOAT*
-:   Similarity threshold for face matching (0.0 - 1.0).
+:   Similarity threshold for face matching (0.2 - 1.0).
     Higher is stricter. (Default: `0.363`).
 
 **detection_threshold** = *FLOAT*
-:   Confidence threshold for face detection (0.0 - 1.0).
+:   Confidence threshold for face detection (0.1 - 1.0).
     (Default: `0.9`).
 
 **timeout_ms** = *INT*
@@ -118,13 +118,14 @@ The file is in standard INI format. Sections and keys are case-insensitive.
 :   Device path for this camera (e.g., `/dev/video0` or persistent udev symlink `/dev/v4l/by-id/...` or `/dev/v4l/by-path/...`). Persistent udev symlinks are recommended for multi-camera systems to prevent device index drift across reboots.
 
 **type** = *STRING*
-:   Camera type (`ir`, `rgb`, or custom) for profile matching.
+:   Camera type (`ir`, `rgb` or `generic`) for profile matching. Upper case is accepted and stored in lower case.
 
 **min_brightness** = *INT*
 :   Minimum average pixel intensity (0-255). Images darker than this are skipped.
 
 **mandatory** = *BOOL*
 :   Whether camera match is strictly required under the `adaptive` policy.
+    Defaults to `true` for `type = ir` and `false` otherwise; `adaptive` rejects `mandatory = false` on IR cameras.
 
 **ambient_subtraction** = *BOOL*
 :   Deferred in this release (must be `false` or omitted). Requests to enable it are rejected fail-closed.

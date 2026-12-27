@@ -10,14 +10,18 @@ make -j$(nproc)
 
 # Install Binaries
 echo "Installing Binaries..."
+BINDIR="/usr/local/bin"
+if command -v dpkg >/dev/null 2>&1 && dpkg -S /usr/bin/linuxcampamd >/dev/null 2>&1; then
+    BINDIR="/usr/bin"
+fi
 # Stop service to release lock
 if command -v systemctl &> /dev/null && [ -d /run/systemd/system ]; then
     sudo systemctl stop linuxcampam || true
 fi
-sudo cp --remove-destination linuxcampamd /usr/local/bin/
-sudo cp --remove-destination linuxcampam /usr/local/bin/
-sudo cp --remove-destination ../scripts/detect_opencl.sh /usr/local/bin/
-sudo chmod +x /usr/local/bin/detect_opencl.sh
+sudo cp --remove-destination linuxcampamd "$BINDIR"/
+sudo cp --remove-destination linuxcampam "$BINDIR"/
+sudo cp --remove-destination ../scripts/detect_opencl.sh "$BINDIR"/
+sudo chmod +x "$BINDIR"/detect_opencl.sh
 
 # Install PAM Module
 
@@ -51,6 +55,7 @@ sudo pam-auth-update --package --enable linuxcampam
 # Config & Models
 echo "Setting up Config & Models..."
 sudo mkdir -p /etc/linuxcampam/users
+sudo chmod 700 /etc/linuxcampam/users
 sudo mkdir -p /usr/share/linuxcampam/models
 sudo mkdir -p /var/log/linuxcampam
 
@@ -71,28 +76,20 @@ else
     echo "Skipping automatic camera detection to preserve your existing configuration."
 fi
 
-# Download Models (from Hugging Face)
+# Download verified models using the pinned, checksummed helper.
 MODEL_DIR="/usr/share/linuxcampam/models"
 sudo mkdir -p "$MODEL_DIR"
-YUNET_URL="https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
-SFACE_URL="https://huggingface.co/opencv/face_recognition_sface/resolve/main/face_recognition_sface_2021dec.onnx"
-
-if [ ! -f "$MODEL_DIR/face_detection_yunet_2023mar.onnx" ]; then
-    sudo wget -O "$MODEL_DIR/face_detection_yunet_2023mar.onnx" "$YUNET_URL"
-fi
-
-if [ ! -f "$MODEL_DIR/face_recognition_sface_2021dec.onnx" ]; then
-    sudo wget -O "$MODEL_DIR/face_recognition_sface_2021dec.onnx" "$SFACE_URL"
-fi
+sudo env MODEL_DIR="$MODEL_DIR" ../scripts/download_models.sh
 
 # Service
 echo "Installing Service..."
 if [ -d /run/systemd/system ]; then
-    sudo cp ../scripts/linuxcampam.service /etc/systemd/system/
+    sed "s|@CMAKE_INSTALL_FULL_BINDIR@|$BINDIR|g" \
+        ../scripts/linuxcampam.service.in | sudo tee /etc/systemd/system/linuxcampam.service >/dev/null
     sudo systemctl daemon-reload
     # sudo systemctl enable --now linuxcampam.service
     echo "Done! Run 'sudo systemctl start linuxcampam' to start."
 else
     echo "Non-systemd init detected. Please install init script manually."
-    echo "Service binary installed to /usr/local/bin/linuxcampamd"
+    echo "Service binary installed to $BINDIR/linuxcampamd"
 fi

@@ -11,7 +11,8 @@ execute_after_dh_auto_install:
 	rm -rf debian/linuxcampam/lib/systemd/system
 
 override_dh_installsystemd:
-	# Use scripts/linuxcampam.service
-	cp scripts/linuxcampam.service debian/linuxcampam.service
+	# Generate the packaged unit for the Debian prefix.
+	sed 's|@CMAKE_INSTALL_FULL_BINDIR@|/usr/bin|g' \
+		scripts/linuxcampam.service.in > debian/linuxcampam.service
 	dh_installsystemd --no-enable --no-start
 	rm -f debian/linuxcampam.service

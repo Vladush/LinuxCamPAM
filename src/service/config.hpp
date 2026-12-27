@@ -9,8 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace fs = std::filesystem;
-
+// NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding)
 class Configuration {
 public:
   // Defaults
@@ -40,7 +39,6 @@ public:
     std::string enroll_hdr = "";
     std::optional<bool> enroll_averaging = std::nullopt;
     std::optional<int> enroll_average_frames = std::nullopt;
-    std::optional<bool> ambient_subtraction = std::nullopt;
   };
 
   // Data Members
@@ -54,7 +52,7 @@ public:
 
   bool save_success = false;
   bool save_fail = false;
-  fs::path log_dir = "/var/log/linuxcampam/";
+  std::filesystem::path log_dir = "/var/log/linuxcampam/";
   std::string log_level = "info";
   std::string log_file = "";
   std::vector<std::string> provider_priority{};
@@ -65,7 +63,6 @@ public:
   int enroll_average_frames = DEFAULT_ENROLL_AVG_FRAMES;
   bool verify_averaging = false;
   int verify_average_frames = DEFAULT_VERIFY_AVG_FRAMES;
-  bool ir_ambient_subtraction = false;
 
   ProximitySensorMode proximity_sensor = ProximitySensorMode::AUTO;
   std::string proximity_sensor_id = "ITE8353";
@@ -79,9 +76,9 @@ public:
   int lock_timeout_seconds = DEFAULT_LOCK_TIMEOUT_SECONDS;
   std::string lock_command = "loginctl lock-sessions";
 
-  fs::path users_dir = linuxcampam::USERS_DIR;
-  fs::path models_dir = linuxcampam::MODELS_DIR;
-  fs::path ir_emitter_path = linuxcampam::IR_EMITTER_PATH;
+  std::filesystem::path users_dir = linuxcampam::USERS_DIR;
+  std::filesystem::path models_dir = linuxcampam::MODELS_DIR;
+  std::filesystem::path ir_emitter_path = linuxcampam::IR_EMITTER_PATH;
 
   int lockout_attempts = DEFAULT_LOCKOUT_ATTEMPTS;
   int lockout_duration_sec = DEFAULT_LOCKOUT_DURATION_SEC;
@@ -91,7 +88,7 @@ public:
   int gpu_throttle_ms = DEFAULT_GPU_THROTTLE_MS;
 
   // Methods
-  [[nodiscard]] bool load(const fs::path &config_path,
+  [[nodiscard]] bool load(const std::filesystem::path &config_path,
                           const linuxcampam::ICameraBackend *backend = nullptr);
   [[nodiscard]] bool load(std::istream &input,
                           const linuxcampam::ICameraBackend *backend = nullptr);

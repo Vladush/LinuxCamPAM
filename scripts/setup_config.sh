@@ -77,9 +77,14 @@ case "${1:-}" in
 esac
 
 FORCE_LOCK=false
+# --non-interactive: ask nothing, also when a terminal is there. The package
+# scripts pass it, because a question during an install cannot be answered.
+NON_INTERACTIVE=false
 for arg in "$@"; do
     if [ "$arg" == "--lock" ]; then
         FORCE_LOCK=true
+    elif [ "$arg" == "--non-interactive" ]; then
+        NON_INTERACTIVE=true
     fi
 done
 
@@ -149,7 +154,7 @@ if [ -n "$IR_CAM" ]; then
             echo "        for example /usr/bin/linux-enable-ir-emitter, and run:"
             echo "          sudo linux-enable-ir-emitter configure"
         # Check if we are running interactively (e.g. manual run by user vs apt postinst)
-        elif [ -t 0 ]; then
+        elif [ "$NON_INTERACTIVE" != true ] && [ -t 0 ]; then
             read -p "[Setup] Would you like to download and install it now? [y/N] " -n 1 -r
             echo
             if [[ $REPLY =~ ^[Yy]$ ]]; then
@@ -230,7 +235,7 @@ elif [ -n "$RGB_CAM" ]; then
 else
     echo ""
     echo "=============================================="
-    if [ ! -t 0 ] || [ "$DEBIAN_FRONTEND" = "noninteractive" ]; then
+    if [ "$NON_INTERACTIVE" = true ] || [ ! -t 0 ] || [ "$DEBIAN_FRONTEND" = "noninteractive" ]; then
         echo "[Setup] WARNING: No cameras detected!"
         echo "=============================================="
         echo ""
@@ -336,7 +341,7 @@ if [ "$FORCE_LOCK" = true ]; then
         echo "[Setup] 'chattr' command not found. Skipping lock."
     fi
     echo "====================================================================="
-elif [ -t 0 ] && [ "$DEBIAN_FRONTEND" != "noninteractive" ]; then
+elif [ "$NON_INTERACTIVE" != true ] && [ -t 0 ] && [ "$DEBIAN_FRONTEND" != "noninteractive" ]; then
     echo ""
     echo "====================================================================="
     echo "[Setup] For maximum security against malicious background scripts,"

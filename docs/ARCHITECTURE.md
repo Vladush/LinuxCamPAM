@@ -81,6 +81,7 @@ C4Component
   Container_Boundary(daemon, "linuxcampamd") {
     Component(main, "Main / Entrypoint", "src/service/main.cpp", "Signal handling, daemon lifecycle, and setup.")
     Component(ipc_server, "IPC Server", "src/common/ipc_protocol.hpp", "Listens on UNIX socket, parses incoming commands.")
+    Component(request_handler, "Request Handler", "src/service/request_handler.cpp", "Rate limit, permission checks, and command dispatch.")
     Component(auth_engine, "Auth Engine", "src/service/auth_engine.cpp", "Orchestrates face detection, alignment, recognition, and matching logic.")
     Component(camera_mgr, "Camera Manager", "src/service/camera.cpp", "Interfaces with V4L2 to control hardware, read frames, and manage exposure.")
     Component(config_mgr, "Config Manager", "src/service/config.cpp", "Parses and provides configuration state.")
@@ -94,7 +95,8 @@ C4Component
   Rel(main, ipc_server, "Initializes")
   Rel(main, hardware_mgr, "Initializes sensor")
   Rel(main, tripwire, "Starts presence polling")
-  Rel(ipc_server, auth_engine, "Dispatches tasks to")
+  Rel(ipc_server, request_handler, "Passes requests to")
+  Rel(request_handler, auth_engine, "Dispatches tasks to")
   
   Rel(auth_engine, camera_mgr, "Requests frames")
   Rel(auth_engine, config_mgr, "Reads policy")

@@ -1,8 +1,11 @@
 #include "deadline_worker.hpp"
 #include "../common/ipc_protocol.hpp"
+#include "../common/spawn_guards.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <climits>
+#include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -16,30 +19,37 @@ bool DeadlineWorker::start() {
   std::array<int, 2> sockets{};
   if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets.data()) != 0) return false;
   linuxcampam::FileDescriptor parent(sockets.at(0)), child(sockets.at(1));
-  posix_spawn_file_actions_t actions;
-  if (posix_spawn_file_actions_init(&actions) != 0) return false;
-  posix_spawnattr_t attributes;
-  if (posix_spawnattr_init(&attributes) != 0) {
-    posix_spawn_file_actions_destroy(&actions);
-    return false;
+
+  // dup2(fd, fd) is a no-op and preserves FD_CLOEXEC on Linux. Move the child
+  // end away from CHANNEL_FD before installing the channel descriptor.
+  if (child.get() == CHANNEL_FD) {
+    const int moved = fcntl(child.get(), F_DUPFD_CLOEXEC, CHANNEL_FD + 1);
+    if (moved < 0) return false;
+    child = linuxcampam::FileDescriptor(moved);
   }
-  int error = posix_spawn_file_actions_adddup2(&actions, child.get(), CHANNEL_FD);
-  if (!error && parent.get() != CHANNEL_FD)
-    error = posix_spawn_file_actions_addclose(&actions, parent.get());
-  if (!error && child.get() != CHANNEL_FD)
-    error = posix_spawn_file_actions_addclose(&actions, child.get());
-  if (!error) error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
-  if (!error) error = posix_spawnattr_setpgroup(&attributes, 0);
+
+  linuxcampam::spawn::SpawnFileActionsGuard actions;
+  linuxcampam::spawn::SpawnAttrGuard attributes;
+  if (!actions.init() || !attributes.init()) return false;
+
+  int error =
+      posix_spawn_file_actions_adddup2(actions.get(), child.get(), CHANNEL_FD);
+  if (!error) error = linuxcampam::spawn::addCloseFrom(actions.get(), CHANNEL_FD + 1);
+  if (!error)
+    error = posix_spawnattr_setflags(attributes.get(), POSIX_SPAWN_SETPGROUP);
+  if (!error) error = posix_spawnattr_setpgroup(attributes.get(), 0);
+
   std::vector<char *> arguments;
   arguments.reserve(command_.size() + 1);
-  for (size_t i = 0; i < command_.size(); ++i) {
-    arguments.push_back(command_.at(i).data());
+  // cppcheck-suppress constVariableReference
+  for (auto &part : command_) {
+    // cppcheck-suppress useStlAlgorithm
+    arguments.push_back(part.data());
   }
   arguments.push_back(nullptr);
   if (!error)
-    error = posix_spawn(&pid_, arguments.at(0), &actions, &attributes, arguments.data(), environ);
-  posix_spawnattr_destroy(&attributes);
-  posix_spawn_file_actions_destroy(&actions);
+    error = posix_spawn(&pid_, arguments.front(), actions.get(),
+                        attributes.get(), arguments.data(), environ);
   if (error) { pid_ = -1; return false; }
   channel_ = std::move(parent);
   return true;
@@ -64,7 +74,10 @@ std::optional<std::string> DeadlineWorker::request(const std::string &message,
   pollfd client{client_fd, POLLRDHUP, 0};
   if (client_fd >= 0 && poll(&client, 1, 0) > 0 && client.revents) return std::nullopt;
   if (timeout_ms <= 0 || (pid_ < 0 && !start())) return std::nullopt;
-  auto remaining = [&] { return static_cast<int>(std::max<int64_t>(0, deadline - _now_ms())); };
+  auto remaining = [&] {
+    const int64_t rem = std::max<int64_t>(0, deadline - _now_ms());
+    return static_cast<int>(std::min<int64_t>(rem, INT_MAX));
+  };
   if (send_message(channel_.get(), message, remaining())) {
     while (remaining() > 0) {
       std::array<pollfd, 2> descriptors{{{channel_.get(), POLLIN, 0}, {client_fd, POLLRDHUP, 0}}};
