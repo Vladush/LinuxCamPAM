@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import pty
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -276,6 +277,106 @@ class IrEmitterSetupTest(unittest.TestCase):
         self.assertIn("Skipping installation", result.stdout)
         self.assertNotIn("AUR", result.stdout)
         self.assert_cameras_saved()
+
+
+class IrEmitterInstallerTest(unittest.TestCase):
+    """Runs install_ir_emitter.sh with mock tools. Nothing is downloaded, built or installed."""
+
+    COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="linuxcampam-installer-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        script = (REPO / "scripts/install_ir_emitter.sh").read_text()
+        root_check = 'if [ "$EUID" -ne 0 ]; then'
+        self.assertIn(root_check, script)
+        self.script = self.root / "install.sh"
+        self.script.write_text(script.replace(root_check, "if false; then"))  # the tests also run without root
+        self.build_log = self.root / "cargo.cwd"
+        self.parent = self.root / "parent"
+        self.parent.mkdir()
+        # Only these commands exist, so nothing of the host is fetched, built or installed.
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        for tool in ["bash", "chmod", "mkdir", "mktemp", "readlink", "rm", "stat"]:
+            (self.bin / tool).symlink_to(shutil.which(tool))
+        for tool in ["apt-get", "install", "meson", "ninja"]:
+            self.mock(tool, "exit 0")
+        # A checkout of a Rust version: cargo is the tool that reads settings from parent directories.
+        self.mock("git", 'case "$1" in\n'
+                         'init) mkdir -p "$3" && : > "$3/Cargo.toml" ;;\n'
+                         f'-C) if [ "$3" = rev-parse ]; then echo {self.COMMIT}; fi ;;\n'
+                         'esac')
+        self.mock("cargo", f'pwd > "{self.build_log}"')
+
+    def mock(self, name, body):
+        file = self.bin / name
+        file.unlink(missing_ok=True)  # never write through a link to a host tool
+        file.write_text("#!/bin/bash\n" + body + "\n")
+        file.chmod(0o755)
+
+    def run_installer(self, parent=None):
+        env = {"PATH": str(self.bin)}
+        if parent is not None:
+            env["LINUXCAMPAM_BUILD_PARENT"] = str(parent)
+        return subprocess.run([str(self.bin / "bash"), str(self.script), self.COMMIT], cwd=self.root, env=env,
+                              capture_output=True, text=True, timeout=20)
+
+    def assert_refused(self, result):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("can be written by another user", result.stderr)
+        self.assertFalse(self.build_log.exists(), "nothing may be built there")
+
+    # The tests cannot chown, so stat reports the owner, the group and the mode. With the
+    # real values a test that does not run as root would be refused for its owner alone.
+
+    def test_build_directory_that_others_can_write_is_refused(self):
+        self.mock("stat", 'echo "0 0 777"')
+        self.assert_refused(self.run_installer(self.parent))
+
+    def test_build_directory_of_another_user_or_group_is_refused(self):
+        for owner_group_mode in ["1000 0 755", "0 1000 775"]:
+            with self.subTest(stat=owner_group_mode):
+                self.mock("stat", f'echo "{owner_group_mode}"')
+                self.assert_refused(self.run_installer(self.parent))
+
+    def test_build_directory_below_a_shared_directory_is_refused(self):
+        # As below /tmp: the directory itself is private, the one above it is not.
+        shared = self.root / "shared"
+        shared.mkdir()
+        private = shared / "private"
+        private.mkdir(mode=0o700)
+        self.mock("stat", f'if [ "${{!#}}" = "{private}" ]; then echo "0 0 700"; else echo "0 0 1777"; fi')
+        self.assert_refused(self.run_installer(private))
+
+    def test_build_directory_behind_a_link_is_used_by_its_real_path(self):
+        self.mock("stat", 'echo "0 0 755"')
+        link = self.root / "link"
+        link.symlink_to(self.parent)
+        result = self.run_installer(link)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(Path(self.build_log.read_text().strip()).parent.parent, self.parent)
+
+    def test_build_runs_inside_a_directory_that_only_root_can_write(self):
+        self.mock("stat", 'echo "0 0 755"')  # the tests cannot chown
+        result = self.run_installer(self.parent)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        build = Path(self.build_log.read_text().strip())
+        self.assertEqual(build.name, "src")
+        self.assertEqual(build.parent.parent, self.parent)
+        self.assertEqual(list(self.parent.iterdir()), [], "the build directory is removed at the end")
+
+    def test_default_build_directory_is_below_the_home_of_root(self):
+        result = self.run_installer()
+        if os.geteuid() == 0:
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertTrue(self.build_log.read_text().startswith("/root/linuxcampam-ir-emitter."))
+        else:
+            # Only root can create it, and no other place is tried.
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("/root", result.stderr)
+            self.assertFalse(self.build_log.exists())
 
 
 if __name__ == "__main__":
