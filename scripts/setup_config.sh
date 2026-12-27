@@ -4,6 +4,38 @@ set -e
 CONFIG_FILE="/etc/linuxcampam/config.ini"
 LINUXCAMPAM_CLI=$(command -v linuxcampam || echo /usr/bin/linuxcampam)
 
+# True when $1 is not a symbolic link, is owned by root or by uid $2, and is
+# not writable by all users.
+trusted_path() {
+    local info owner mode
+    [ ! -L "$1" ] || return 1
+    info=$(stat -c '%u %a' -- "$1" 2>/dev/null) || return 1
+    owner=${info% *}
+    mode=${info#* }
+    [ "$owner" = 0 ] || [ "$owner" = "$2" ] || return 1
+    (( (8#$mode & 8#002) == 0 ))
+}
+
+# Prints the IR emitter installer that may run as root. It is looked for next to
+# this script (a source checkout) and in the package directory, never in the
+# current directory and never on the network.
+find_ir_installer() {
+    local script script_uid candidate
+    script=$(readlink -f -- "${BASH_SOURCE[0]}") || return 1
+    script_uid=$(stat -c %u -- "$script") || return 1
+    for candidate in "${script%/*}/install_ir_emitter.sh" \
+                     /usr/share/linuxcampam/install_ir_emitter.sh; do
+        [ -f "$candidate" ] || continue
+        if trusted_path "${candidate%/*}" "$script_uid" &&
+           trusted_path "$candidate" "$script_uid"; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+        echo "[Setup] Not running $candidate: it or its directory has another owner or is writable by all users." >&2
+    done
+    return 1
+}
+
 configure_kde() (
     # A subshell scopes EXIT/signal traps to this operation, including set -e failures.
     local mode=$1 dir tmp="" backup was_immutable=false
@@ -157,26 +189,14 @@ if [ -n "$IR_CAM" ]; then
         elif [ "$NON_INTERACTIVE" != true ] && [ -t 0 ]; then
             read -p "[Setup] Would you like to download and install it now? [y/N] " -n 1 -r
             echo
-            if [[ $REPLY =~ ^[Yy]$ ]]; then
-                echo "[Setup] Fetching install script..."
-                # Never stage the installer at a fixed /tmp path: this runs as root,
-                # and another local user could pre-create and rewrite that file.
-                if [ -f "./scripts/install_ir_emitter.sh" ]; then
-                    echo "[Setup] Using local script (./scripts/install_ir_emitter.sh) for installation."
-                    bash "./scripts/install_ir_emitter.sh"
-                elif [ -f "/usr/share/linuxcampam/install_ir_emitter.sh" ]; then
-                    echo "[Setup] Using package script (/usr/share/linuxcampam/install_ir_emitter.sh) for installation."
-                    bash "/usr/share/linuxcampam/install_ir_emitter.sh"
-                else
-                    echo "[Setup] Downloading script from GitHub..."
-                    (
-                        ire_dir=$(mktemp -d)
-                        trap 'rm -rf -- "$ire_dir"' EXIT
-                        curl -fsSL https://raw.githubusercontent.com/Vladush/LinuxCamPAM/master/scripts/install_ir_emitter.sh \
-                            -o "$ire_dir/install_ir_emitter.sh"
-                        bash "$ire_dir/install_ir_emitter.sh"
-                    )
-                fi
+            if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+                echo "[Setup] Skipping installation."
+            elif ! installer=$(find_ir_installer); then
+                echo "[Setup] No usable install_ir_emitter.sh was found. Nothing was installed."
+                echo "        Reinstall the linuxcampam package, or run the setup from a source checkout."
+            else
+                echo "[Setup] Using $installer for installation."
+                bash "$installer"
                 echo ""
                 IRE_VERSION=$(linux-enable-ir-emitter -V 2>/dev/null || echo "linux-enable-ir-emitter")
                 echo "[Setup] $IRE_VERSION installed successfully."
@@ -194,8 +214,6 @@ if [ -n "$IR_CAM" ]; then
                 else
                     echo "[Setup] You can configure it later by running: sudo linux-enable-ir-emitter configure"
                 fi
-            else
-                echo "[Setup] Skipping installation."
             fi
         else
             echo "[Setup] Running non-interactively (e.g. package install)."

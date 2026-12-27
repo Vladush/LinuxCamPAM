@@ -98,6 +98,7 @@ If the saved frame is nearly black, your IR lights are not turning on.
 
    ```bash
    sudo apt install linux-enable-ir-emitter
+   # or, on Debian and Ubuntu, let the setup build it: sudo linuxcampam-setup-config
    # or from source: https://github.com/EmixamPP/linux-enable-ir-emitter
    ```
 

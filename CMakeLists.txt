@@ -398,6 +398,12 @@ install(PROGRAMS ${CMAKE_SOURCE_DIR}/scripts/setup_config.sh
     RENAME linuxcampam-setup-config
 )
 
+# The IR emitter installer that linuxcampam-setup-config offers to run. The
+# destination is the fixed directory that the script looks in, for every prefix.
+install(PROGRAMS ${CMAKE_SOURCE_DIR}/scripts/install_ir_emitter.sh
+    DESTINATION /usr/share/linuxcampam
+)
+
 install(PROGRAMS ${CMAKE_SOURCE_DIR}/scripts/detect_opencl.sh
     DESTINATION bin
 )

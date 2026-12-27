@@ -9,8 +9,7 @@ depends=('bash' 'glibc' 'gcc-libs' 'pam' 'v4l-utils' 'hidapi' 'systemd'
          'sudo' 'libjpeg-turbo' 'libpng' 'zlib')
 makedepends=('git' 'cmake' 'ninja' 'nlohmann-json' 'gtest' 'pkgconf' 'unzip')
 optdepends=('linux-enable-ir-emitter: IR illumination on supported cameras'
-            'ocl-icd: OpenCL acceleration with a suitable GPU driver'
-            'curl: download the optional IR emitter installer')
+            'ocl-icd: OpenCL acceleration with a suitable GPU driver')
 
 _opencv_ver=4.12.0
 _models_rev=47534e27c9851bb1128ccc0102f1145e27f23f98

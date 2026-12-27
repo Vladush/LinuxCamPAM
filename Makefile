@@ -44,6 +44,7 @@ uninstall:
 	@sudo rm -f /lib/x86_64-linux-gnu/security/pam_linuxcampam.so
 	@sudo rm -f /lib/systemd/system/linuxcampam.service
 	@sudo rm -f /usr/share/pam-configs/linuxcampam
+	@sudo rm -f /usr/share/linuxcampam/install_ir_emitter.sh
 	@sudo systemctl daemon-reload 2>/dev/null || true
 	@if [ "$(CONFIRM_PURGE)" != "1" ]; then \
 		echo "Keeping /etc/linuxcampam (config and enrolled biometrics)."; \

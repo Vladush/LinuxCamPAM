@@ -10,6 +10,7 @@ grep -q 'pam_linuxcampam.so' /etc/pam.d/common-auth
 
 test -s /usr/share/linuxcampam/models/face_detection_yunet_2023mar.onnx
 test -s /usr/share/linuxcampam/models/face_recognition_sface_2021dec.onnx
+test -s /usr/share/linuxcampam/install_ir_emitter.sh
 pam_so="$(find /lib /usr/lib -name pam_linuxcampam.so 2>/dev/null | head -n 1)"
 test -n "$pam_so"
 for binary in \
@@ -78,6 +79,7 @@ fi
 dpkg --remove linuxcampam
 cmp /tmp/expected.ini /etc/linuxcampam/config.ini
 test ! -e /usr/bin/linuxcampam
+test ! -e /usr/share/linuxcampam/install_ir_emitter.sh
 ! grep -q 'pam_linuxcampam.so' /etc/pam.d/common-auth
 dpkg --purge linuxcampam
 test ! -e /etc/linuxcampam/config.ini

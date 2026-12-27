@@ -90,16 +90,19 @@ class IrEmitterSetupTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="linuxcampam-setup-")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.config = self.root / "config.ini"
         self.config.write_text("[Hardware]\ncamera_path_ir = old\ncamera_path_rgb = old\n"
                                "[Performance]\nmodel_keep_alive_sec = 0\n[General]\nlog_file =\n")
         for name in ["video0", "video2"]:
             (self.root / name).touch()
+        self.packaged = self.root / "share" / "install_ir_emitter.sh"
+        self.installer_log = self.root / "installer.log"
+        self.network_log = self.root / "network.log"
         script = (REPO / "scripts/setup_config.sh").read_text()
         for old, new in [('CONFIG_FILE="/etc/linuxcampam/config.ini"', f'CONFIG_FILE="{self.config}"'),
                          ("in /dev/video*;", f"in {self.root}/video*;"),
-                         ("/usr/share/linuxcampam/install_ir_emitter.sh", f"{self.root}/no-installer")]:
+                         ("/usr/share/linuxcampam/install_ir_emitter.sh", str(self.packaged))]:
             self.assertIn(old, script)
             script = script.replace(old, new)
         self.script = self.root / "setup.sh"
@@ -107,26 +110,52 @@ class IrEmitterSetupTest(unittest.TestCase):
         # Only these commands exist, so the host's apt-get and emitter tool are hidden.
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for tool in ["awk", "bash", "cat", "cut", "grep", "mktemp", "rm", "sed", "tee"]:
+        for tool in ["awk", "bash", "cat", "cut", "grep", "mktemp", "readlink", "rm", "sed", "stat", "tee"]:
             (self.bin / tool).symlink_to(shutil.which(tool))
         self.mock("sudo", 'exec "$@"')
-        self.mock("curl", "exit 22")  # never download anything
+        # Nothing may be downloaded. A call is recorded.
+        for tool in ["curl", "wget"]:
+            self.mock(tool, f'echo "$@" >> "{self.network_log}"; exit 22')
         self.mock("v4l2-ctl", 'case "$2" in *video2) echo GREY ;; *) echo YUYV ;; esac')
 
     def mock(self, name, body):
         file = self.bin / name
+        file.unlink(missing_ok=True)  # never write through a link to a host tool
         file.write_text("#!/bin/bash\n" + body + "\n")
         file.chmod(0o755)
 
-    def run_setup(self, answer):
+    def installer(self, path, name):
+        """Writes an installer that only records that it ran."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.chmod(0o755)
+        path.write_text(f'echo {name} >> "{self.installer_log}"\n')
+        path.chmod(0o644)
+
+    def installers_run(self):
+        return self.installer_log.read_text().split() if self.installer_log.exists() else []
+
+    def shared_directory(self):
+        """A working directory with what another user could have put there."""
+        shared = self.root / "shared"
+        self.installer(shared / "scripts" / "install_ir_emitter.sh", "planted")
+        return shared
+
+    def report_owner(self, path, uid):
+        """Makes stat report another owner for one path. The tests cannot chown."""
+        real = shutil.which("stat")
+        self.mock("stat", f'if [ "$2" = "%u %a" ] && [ "${{!#}}" = "{path}" ]; then echo "{uid} 755"; '
+                          f'else exec {real} "$@"; fi')
+
+    def run_setup(self, answer, **kwargs):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
         os.write(master, answer)
-        return self.run_script(slave)
+        return self.run_script(slave, **kwargs)
 
-    def run_script(self, stdin):
-        return subprocess.run([str(self.bin / "bash"), str(self.script)], stdin=stdin, cwd=self.root,
+    def run_script(self, stdin, script=None, cwd=None):
+        return subprocess.run([str(self.bin / "bash"), str(script or self.script)], stdin=stdin,
+                              cwd=cwd or self.root,
                               env={"PATH": str(self.bin), "DEBIAN_FRONTEND": "noninteractive"},  # no lock prompt
                               capture_output=True, text=True, timeout=20)
 
@@ -134,10 +163,84 @@ class IrEmitterSetupTest(unittest.TestCase):
         self.assertIn(f"camera_path_ir = {self.root}/video2", self.config.read_text())
         self.assertIn(f"camera_path_rgb = {self.root}/video0", self.config.read_text())
 
+    def install_and_skip_configuration(self, **kwargs):
+        """Answers "y" to the installation and "n" to the configuration."""
+        self.mock("apt-get", "exit 1")
+        result = self.run_setup(b"yn\n", **kwargs)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.network_log.exists(), "the setup must not download anything")
+        self.assert_cameras_saved()
+        return result
+
+    def assert_refused(self):
+        result = self.install_and_skip_configuration()
+        self.assertEqual(self.installers_run(), [])
+        self.assertIn("Not running", result.stderr)
+        self.assertIn("Nothing was installed", result.stdout)
+
+    def test_installer_in_the_current_directory_is_not_run(self):
+        result = self.install_and_skip_configuration(cwd=self.shared_directory())
+        self.assertEqual(self.installers_run(), [])
+        self.assertIn("Nothing was installed", result.stdout)
+        self.assertNotIn("installed successfully", result.stdout)
+
+    def test_packaged_installer_is_run(self):
+        self.installer(self.packaged, "packaged")
+        self.install_and_skip_configuration(cwd=self.shared_directory())
+        self.assertEqual(self.installers_run(), ["packaged"])
+
+    def test_installer_next_to_the_resolved_script_is_run(self):
+        shared = self.shared_directory()
+        link = shared / "linuxcampam-setup-config"
+        link.symlink_to(self.script)
+        self.installer(shared / "install_ir_emitter.sh", "next-to-link")
+        self.installer(self.root / "install_ir_emitter.sh", "checkout")
+        self.installer(self.packaged, "packaged")
+        self.install_and_skip_configuration(script=link, cwd=shared)
+        self.assertEqual(self.installers_run(), ["checkout"])
+
+    def test_world_writable_installer_is_not_run(self):
+        self.installer(self.packaged, "packaged")
+        self.packaged.chmod(0o646)
+        self.assert_refused()
+
+    def test_installer_in_a_world_writable_directory_is_not_run(self):
+        self.installer(self.packaged, "packaged")
+        self.packaged.parent.chmod(0o1777)  # like /tmp
+        self.assert_refused()
+
+    def test_linked_installer_is_not_run(self):
+        target = self.root / "elsewhere" / "real.sh"
+        self.installer(target, "linked")
+        self.packaged.parent.mkdir()
+        self.packaged.parent.chmod(0o755)
+        self.packaged.symlink_to(target)
+        self.assert_refused()
+
+    def test_installer_or_directory_of_another_user_is_not_run(self):
+        self.installer(self.packaged, "packaged")
+        for path in [self.packaged, self.packaged.parent]:
+            with self.subTest(path=path.name):
+                self.report_owner(path, os.getuid() + 1)
+                self.assert_refused()
+
+    def test_root_owned_installer_is_run_by_a_users_script(self):
+        self.installer(self.packaged, "packaged")
+        # The setup script belongs to a user who is not root and not the one who runs the test,
+        # and the package files belong to root. This also holds when the test itself runs as root.
+        real, uid = shutil.which("stat"), os.getuid() + 1
+        self.mock("stat", f'if [ "$2" = "%u" ]; then echo {uid}; exit; fi\n'
+                          f'case "${{!#}}" in "{self.packaged}") echo "0 644"; exit ;; '
+                          f'"{self.packaged.parent}") echo "0 755"; exit ;; esac\n'
+                          f'exec {real} "$@"')
+        self.install_and_skip_configuration()
+        self.assertEqual(self.installers_run(), ["packaged"])
+
     def test_without_apt_points_to_the_package_and_finishes(self):
         result = self.run_setup(b"y\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn("Fetching install script", result.stdout)
+        self.assertNotIn("for installation", result.stdout)
+        self.assertNotIn("install_ir_emitter.sh", result.stdout)
         self.assertIn("AUR", result.stdout)
         self.assertIn("ir_emitter_path", result.stdout)
         self.assert_cameras_saved()

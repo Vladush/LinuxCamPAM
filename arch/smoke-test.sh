@@ -35,7 +35,8 @@ for required in \
     usr/lib/systemd/system/linuxcampam.service \
     etc/linuxcampam/config.ini \
     usr/share/linuxcampam/models/face_detection_yunet_2023mar.onnx \
-    usr/share/linuxcampam/models/face_recognition_sface_2021dec.onnx; do
+    usr/share/linuxcampam/models/face_recognition_sface_2021dec.onnx \
+    usr/share/linuxcampam/install_ir_emitter.sh; do
     if ! grep -qxF "$required" <<< "$contents"; then
         echo "Required file is missing from package: $required" >&2
         exit 1
