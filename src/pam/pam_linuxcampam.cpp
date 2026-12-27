@@ -5,6 +5,7 @@
 #include "pam_config.hpp"
 #include "kde_lockscreen.hpp"
 #include "remote_session.hpp"
+#include "logind_session.hpp"
 #include "caller_identity.hpp"
 
 #include <algorithm>
@@ -184,12 +185,14 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
       if (gethostname(hostname.data(), hostname.size() - 1) != 0) {
         hostname.front() = '\0';
       }
-      if (linuxcampam::pam::is_remote_session(service ? service : "",
-                                              rhost ? rhost : "",
-                                              hostname.data())) {
+      const bool remote_request = linuxcampam::pam::is_remote_session(
+          service ? service : "", rhost ? rhost : "", hostname.data());
+      // sudo inside an SSH session names no remote host; logind knows it.
+      if (remote_request || linuxcampam::pam::caller_session_is_remote(*uid)) {
         pam_syslog(pamh, LOG_INFO,
-                   "Skipping face auth for remote session: service=%s rhost=%s",
-                   service ? service : "unknown", rhost ? rhost : "");
+                   "Skipping face auth for remote session: service=%s rhost=%s%s",
+                   service ? service : "unknown", rhost ? rhost : "",
+                   remote_request ? "" : " (remote session found by logind)");
         return PAM_IGNORE;
       }
     }

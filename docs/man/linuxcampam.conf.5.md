@@ -74,7 +74,7 @@ The file is in standard INI format. Sections and keys are case-insensitive.
     (Default: `true`).
 
 **allow_remote_sessions** = *BOOL*
-:   Allow face authentication for remote logins. When `false`, the module returns `PAM_IGNORE` for `sshd`, `remote`, `cockpit` and `xrdp-sesman`, and for any session whose `PAM_RHOST` is not this machine, so the password is used instead.
+:   Allow face authentication for remote logins. When `false`, the module returns `PAM_IGNORE` for `sshd`, `remote`, `cockpit` and `xrdp-sesman`, for any session whose `PAM_RHOST` is not this machine, and for a program such as `sudo` that runs inside a remote session according to logind, so the password is used instead. A program that does not belong to a login at the machine (a session of a person with a seat) is treated as remote while the user has a remote session open.
     (Default: `false`).
 
     Known limitation: If sudoers enables both `pam_rhost` and `fqdn`, `sudo` can pass the machine's canonical hostname (such as `mybox.example`) as `PAM_RHOST` while `gethostname()` returns `mybox`. The names don't match, so face authentication is skipped for local `sudo` and the password is used instead. Default Linux `sudo` configurations aren't affected. To restore face authentication, add `Defaults !pam_rhost` to sudoers with `visudo`, rather than setting `allow_remote_sessions = true`, which would re-enable it for real remote logins.

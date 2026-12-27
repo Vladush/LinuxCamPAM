@@ -21,10 +21,12 @@
 #endif
 
 namespace {
-// Two users that exist only through the lookup below. The daemon can take the
-// name of the first. It cannot take the name of the second.
+// Users that exist only through the lookup below. The daemon can take the
+// name of the first. It cannot take the name of the second. The third has
+// another UID than the user who runs the tests.
 constexpr const char *kLookupUser = "linuxcampam_it_user";
 constexpr const char *kSpaceUser = "john smith";
+constexpr const char *kOtherUser = "linuxcampam_it_other";
 } // namespace
 
 // The PAM module asks getpwnam_r() whether the user exists. The PAM library
@@ -39,7 +41,7 @@ extern "C" int getpwnam_r(const char *name, struct passwd *pwd, char *buf,
   static const auto next_lookup =
       reinterpret_cast<Lookup>(dlsym(RTLD_NEXT, "getpwnam_r")); // NOLINT
   const std::string_view wanted(name);
-  if (wanted != kLookupUser && wanted != kSpaceUser) {
+  if (wanted != kLookupUser && wanted != kSpaceUser && wanted != kOtherUser) {
     if (next_lookup == nullptr) {
       *result = nullptr;
       return ENOENT;
@@ -55,7 +57,7 @@ extern "C" int getpwnam_r(const char *name, struct passwd *pwd, char *buf,
   *pwd = passwd{};
   pwd->pw_name = buf;
   pwd->pw_passwd = static_cast<char *>(empty);
-  pwd->pw_uid = getuid();
+  pwd->pw_uid = getuid() + (wanted == kOtherUser ? 1U : 0U);
   pwd->pw_gid = getgid();
   pwd->pw_gecos = static_cast<char *>(empty);
   pwd->pw_dir = static_cast<char *>(empty);
@@ -192,6 +194,39 @@ protected:
     etc << "auth required  pam_permit.so\n";
     etc << "auth optional  " << PAM_IT_DIR << "/modules/pam_kwallet5.so\n";
     etc.close();
+  }
+
+  void TearDown() override {
+    set_logind(nullptr, nullptr);
+    unsetenv("FAKE_LOGIND_ASKED");
+  }
+
+  // What the fake logind library answers, see fake_logind.cpp. own: the
+  // session of this process; of_user: the online session of the user;
+  // own_class: the class of the own session. Null means that there is none,
+  // and for the class that it is "user".
+  static void set_logind(const char *own, const char *of_user,
+                         const char *own_class = nullptr) {
+    set_or_unset("FAKE_LOGIND_OWN", own);
+    set_or_unset("FAKE_LOGIND_USER", of_user);
+    set_or_unset("FAKE_LOGIND_CLASS", own_class);
+  }
+
+  static void set_or_unset(const char *name, const char *value) {
+    if (value != nullptr) {
+      setenv(name, value, 1);
+    } else {
+      unsetenv(name);
+    }
+  }
+
+  // sudo with the face module first and the password module after it.
+  static void write_sudo_stack() {
+    std::ofstream etc(std::string(PAM_IT_DIR) + "/etc/sudo");
+    etc << "auth [success=2 default=ignore] " << PAM_IT_DIR << "/modules/pam_linuxcampam_it.so no_welcome\n";
+    etc << "auth [success=1 default=ignore] " << PAM_IT_DIR << "/modules/pam_fake_unix.so\n";
+    etc << "auth requisite pam_deny.so\n";
+    etc << "auth required  pam_permit.so\n";
   }
 
   void write_config(const std::string &kde_lockscreen, const std::string &extra = "") {
@@ -396,6 +431,98 @@ TEST_F(PamIntegrationTest, RequestFromTheSameUserStillUsesFace) {
   const std::string self = current_user();
   ScriptedConversation c{{"", "secret"}};
   EXPECT_EQ(run_pam(c, "kde", self.c_str()), PAM_SUCCESS);
+  EXPECT_EQ(d.get_requests(), 1);
+}
+
+// --- sudo inside a remote session ---
+// The confirmation prompt is off, so every request that is allowed reaches the
+// daemon at once and is counted.
+
+TEST_F(PamIntegrationTest, SudoInsideARemoteSessionSkipsFace) {
+  write_config("legacy", "require_confirmation=false\n");
+  write_sudo_stack();
+  set_logind("remote", nullptr);
+  FakeDaemon d;
+  ScriptedConversation c{{"secret"}};
+  EXPECT_EQ(run_pam(c, "sudo"), PAM_SUCCESS);
+  EXPECT_EQ(d.get_requests(), 0);
+  EXPECT_EQ(c.prompts, 1); // the password
+}
+
+TEST_F(PamIntegrationTest, SudoOutsideASessionSkipsFaceWhileTheUserIsRemote) {
+  // `systemd-run --user sudo` typed in an SSH session: the process itself is
+  // in no session.
+  write_config("legacy", "require_confirmation=false\n");
+  write_sudo_stack();
+  set_logind(nullptr, "remote");
+  FakeDaemon d;
+  ScriptedConversation c{{"secret"}};
+  EXPECT_EQ(run_pam(c, "sudo"), PAM_SUCCESS);
+  EXPECT_EQ(d.get_requests(), 0);
+  EXPECT_EQ(c.prompts, 1);
+}
+
+TEST_F(PamIntegrationTest, SudoInsideALocalSessionUsesFace) {
+  // Also while the same user has a remote session open somewhere else.
+  write_config("legacy", "require_confirmation=false\n");
+  write_sudo_stack();
+  set_logind("local", "remote");
+  FakeDaemon d;
+  ScriptedConversation c;
+  EXPECT_EQ(run_pam(c, "sudo"), PAM_SUCCESS);
+  EXPECT_EQ(d.get_requests(), 1);
+  EXPECT_EQ(c.prompts, 0);
+}
+
+TEST_F(PamIntegrationTest, SudoInACronSessionSkipsFaceWhileTheUserIsRemote) {
+  // A cron or at job can have a session of its own, which logind calls
+  // local. Started by somebody who is logged in over SSH, it must not count
+  // as a local login.
+  write_config("legacy", "require_confirmation=false\n");
+  write_sudo_stack();
+  set_logind("local", "remote", "background");
+  FakeDaemon d;
+  ScriptedConversation c{{"secret"}};
+  EXPECT_EQ(run_pam(c, "sudo"), PAM_SUCCESS);
+  EXPECT_EQ(d.get_requests(), 0);
+  EXPECT_EQ(c.prompts, 1);
+}
+
+TEST_F(PamIntegrationTest, SudoInASessionWithoutASeatSkipsFaceWhileTheUserIsRemote) {
+  // The session of such a job can also have the class of a login of a
+  // person. It has no seat, and only a login at the machine has one.
+  write_config("legacy", "require_confirmation=false\n");
+  write_sudo_stack();
+  set_logind("job", "remote");
+  FakeDaemon d;
+  ScriptedConversation c{{"secret"}};
+  EXPECT_EQ(run_pam(c, "sudo"), PAM_SUCCESS);
+  EXPECT_EQ(d.get_requests(), 0);
+  EXPECT_EQ(c.prompts, 1);
+}
+
+TEST_F(PamIntegrationTest, LogindIsAskedAboutTheTargetUser) {
+  // The sessions that count are those of the user who is to be authenticated,
+  // not those of the user who runs the program: sudo and su run as root.
+  write_config("legacy", "require_confirmation=false\n");
+  write_sudo_stack();
+  unsetenv("FAKE_LOGIND_ASKED");
+  FakeDaemon d;
+  ScriptedConversation c{{"secret"}};
+  EXPECT_EQ(run_pam(c, "sudo", nullptr, kOtherUser), PAM_SUCCESS);
+  const char *asked = getenv("FAKE_LOGIND_ASKED");
+  ASSERT_NE(asked, nullptr);
+  EXPECT_EQ(std::to_string(getuid() + 1U), asked);
+}
+
+TEST_F(PamIntegrationTest, AllowRemoteSessionsCoversTheLogindCheck) {
+  write_config("legacy",
+               "require_confirmation=false\nallow_remote_sessions=true\n");
+  write_sudo_stack();
+  set_logind("remote", "remote");
+  FakeDaemon d;
+  ScriptedConversation c;
+  EXPECT_EQ(run_pam(c, "sudo"), PAM_SUCCESS);
   EXPECT_EQ(d.get_requests(), 1);
 }
 

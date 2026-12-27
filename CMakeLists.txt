@@ -168,7 +168,7 @@ configure_file(${CMAKE_SOURCE_DIR}/config/config.ini ${CMAKE_BINARY_DIR}/config.
 # PAM Module
 add_library(pam_linuxcampam SHARED src/pam/pam_linuxcampam.cpp)
 target_include_directories(pam_linuxcampam PRIVATE include src/common ${PAM_INCLUDE_DIR})
-target_link_libraries(pam_linuxcampam PRIVATE ${PAM_LIBRARY})
+target_link_libraries(pam_linuxcampam PRIVATE ${PAM_LIBRARY} ${CMAKE_DL_LIBS})
 set_target_properties(pam_linuxcampam PROPERTIES PREFIX "") # pam_ modules often don't want strict lib prefix, though standard is usually ok. PAM expects filename to match config.
 
 # Service Core Library (Shared between Service and Tests)
@@ -301,6 +301,7 @@ if(TARGET gtest)
     target_link_libraries(linuxcampam_tests PRIVATE
         gtest gtest_main gmock
         service_core
+        ${CMAKE_DL_LIBS} # test_pam_logic.cpp loads a library as the PAM module does
     )
 
     # Expose private lockout methods for testing.
@@ -323,15 +324,18 @@ if(TARGET gtest)
     add_library(pam_linuxcampam_it MODULE src/pam/pam_linuxcampam.cpp)
     target_include_directories(pam_linuxcampam_it PRIVATE
         include src/common ${PAM_INCLUDE_DIR})
-    target_link_libraries(pam_linuxcampam_it PRIVATE ${PAM_LIBRARY})
+    target_link_libraries(pam_linuxcampam_it PRIVATE ${PAM_LIBRARY} ${CMAKE_DL_LIBS})
     target_compile_definitions(pam_linuxcampam_it PRIVATE
         LINUXCAMPAM_TEST_PAM_DIR="${PAM_IT_DIR}"
         LINUXCAMPAM_TEST_SOCKET_PATH="${PAM_IT_DIR}/socket"
-        LINUXCAMPAM_TEST_CONFIG_PATH="${PAM_IT_DIR}/config.ini")
+        LINUXCAMPAM_TEST_CONFIG_PATH="${PAM_IT_DIR}/config.ini"
+        LINUXCAMPAM_TEST_LOGIND_LIBRARY="${PAM_IT_DIR}/modules/fake_logind.so")
 
     add_library(pam_fake_kwallet MODULE tests/pam_it/pam_fake_kwallet.cpp)
     add_library(pam_fake_unix MODULE tests/pam_it/pam_fake_unix.cpp)
-    set_target_properties(pam_linuxcampam_it pam_fake_kwallet pam_fake_unix
+    # Answers for the PAM module in place of libsystemd, see fake_logind.cpp.
+    add_library(fake_logind MODULE tests/pam_it/fake_logind.cpp)
+    set_target_properties(pam_linuxcampam_it pam_fake_kwallet pam_fake_unix fake_logind
         PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY ${PAM_IT_DIR}/modules)
     set_target_properties(pam_fake_kwallet PROPERTIES OUTPUT_NAME pam_kwallet5)
     target_link_libraries(pam_fake_kwallet PRIVATE ${PAM_LIBRARY})
@@ -346,7 +350,7 @@ if(TARGET gtest)
     target_compile_definitions(pam_integration_tests PRIVATE
         PAM_IT_DIR="${PAM_IT_DIR}")
     add_dependencies(pam_integration_tests
-        pam_linuxcampam_it pam_fake_kwallet pam_fake_unix)
+        pam_linuxcampam_it pam_fake_kwallet pam_fake_unix fake_logind)
     add_test(NAME PamIntegration COMMAND pam_integration_tests)
 endif()
 
