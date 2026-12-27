@@ -30,7 +30,15 @@ if [ "$1" = "configure" ]; then
     # Run Camera Config Detection (only on fresh install, $2 is empty)
     if [ -z "$2" ] && [ -x /usr/bin/linuxcampam-setup-config ]; then
         echo "Auto-configuring cameras..."
-        timeout 30 /usr/bin/linuxcampam-setup-config || true
+        # The setup must ask nothing here. "timeout" puts it into a background
+        # process group, where a read from the terminal stops it until the
+        # timeout kills it; so the flag turns the questions off and the
+        # terminal is not its input. The limit is only for a camera driver
+        # that hangs.
+        timeout 60 /usr/bin/linuxcampam-setup-config --non-interactive \
+            < /dev/null || true
+        echo "Run 'sudo linuxcampam-setup-config' later for the IR emitter setup"
+        echo "and to lock the configuration file."
     fi
 
     echo "Registering LinuxCamPAM with PAM..."

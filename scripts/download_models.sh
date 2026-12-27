@@ -25,7 +25,12 @@ ensure_verified_model() {
     tmp="$(mktemp "${dest}.tmp.XXXXXX")"
     trap 'rm -f "$tmp"' RETURN
     echo "Downloading $(basename "$dest")..."
-    wget -q --https-only --timeout=30 --tries=3 -O "$tmp" "$url"
+    # Inside "if", a failure does not end the script at once, so the RETURN
+    # trap still removes the partial file. --no-verbose keeps the reason.
+    if ! wget --no-verbose --https-only --timeout=30 --tries=3 -O "$tmp" "$url"; then
+        echo "ERROR: download failed for $(basename "$dest")" >&2
+        return 1
+    fi
     if ! verify_sha256 "$tmp" "$sha"; then
         echo "ERROR: SHA-256 mismatch for $(basename "$dest")" >&2
         return 1
