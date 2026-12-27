@@ -106,9 +106,14 @@ std::string handleRequest(const std::string &request, uid_t caller_uid,
       return caller_uid == *target_uid;
     };
 
-    if (req.cmd != Command::GET_VERSION &&
-        req.cmd != Command::GET_LOG_LEVEL &&
-        !context.limiter.allow(caller_uid, context.now())) {
+    // The limit protects the camera, so only the commands that use it count.
+    // With one bucket for all commands, "list" right before "test" made the
+    // second one fail.
+    const bool uses_camera =
+        req.cmd == Command::AUTH_REQUEST || req.cmd == Command::TEST_AUTH ||
+        req.cmd == Command::ADD_USER || req.cmd == Command::TRAIN_USER ||
+        req.cmd == Command::TRAIN_NEW;
+    if (uses_camera && !context.limiter.allow(caller_uid, context.now())) {
       response = "ERROR Rate limited";
       req.cmd = Command::UNKNOWN;
     }

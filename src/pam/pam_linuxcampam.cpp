@@ -338,12 +338,24 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
 
         pam_syslog(pamh, LOG_INFO, "Authentication successful for user: %s", user);
         return PAM_SUCCESS;
+      } else if (resp.rfind("ERROR", 0) == 0) {
+        // The daemon did not carry out the request (rate limit, malformed
+        // request, an error of its own). No face was compared, so this is
+        // "service not available", not "authentication error".
+        pam_syslog(pamh, LOG_NOTICE,
+                   "linuxcampamd did not process the request for user: %s (Response: %s)",
+                   user, resp.c_str());
+        return PAM_AUTHINFO_UNAVAIL;
       } else {
         pam_syslog(pamh, LOG_NOTICE, "Authentication failed for user: %s (Response: %s)",
                user, resp.c_str());
       }
     } else {
+      // No answer: the daemon closed the connection (too many connections,
+      // another protocol version) or did not answer in time. No face was
+      // compared here either, as when the connection or the send fails.
       pam_syslog(pamh, LOG_ERR, "Failed to read response from service");
+      return PAM_AUTHINFO_UNAVAIL;
     }
   } catch (const std::exception &e) {
     pam_syslog(pamh, LOG_ERR, "LinuxCamPAM: Exception during authentication: %s",

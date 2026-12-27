@@ -13,7 +13,8 @@
 
 namespace linuxcampam {
 
-// Minimum gap between two requests of one non-root UID.
+// Minimum gap between two requests of one non-root UID that use the camera.
+// The other commands are not counted.
 class RequestRateLimiter {
 public:
   using Clock = std::chrono::steady_clock;

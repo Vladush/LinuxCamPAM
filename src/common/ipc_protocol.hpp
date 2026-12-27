@@ -150,6 +150,51 @@ constexpr int kDefaultIpcTimeoutMs = 2000;
 constexpr size_t kHeaderSize = 5;
 constexpr uint32_t kMaxFrameSize = 1024 * 1024;
 
+// How far a frame that arrives piece by piece has come.
+enum class FrameState : std::uint8_t {
+  Incomplete, // more bytes are needed
+  Complete,   // header and payload are there
+  BadVersion, // the first byte is not PROTOCOL_VERSION
+  TooLong     // the payload is longer than the reader takes
+};
+
+struct FrameCheck {
+  FrameState state = FrameState::Incomplete;
+  // The size of the whole frame as far as it is known: the header alone
+  // until the length has arrived.
+  size_t total = kHeaderSize;
+};
+
+// Looks at the first bytes of a frame and reads nothing itself. A reader that
+// must not wait for a slow sender collects the bytes without blocking and
+// asks here how many it still needs. Another version shows at the first byte.
+inline FrameCheck checkFrame(std::string_view received,
+                             uint32_t max_payload = kMaxFrameSize) {
+  FrameCheck check;
+  if (received.empty()) {
+    return check;
+  }
+  if (static_cast<uint8_t>(received.front()) != PROTOCOL_VERSION) {
+    check.state = FrameState::BadVersion;
+    return check;
+  }
+  if (received.size() < kHeaderSize) {
+    return check;
+  }
+  uint32_t len_net = 0;
+  std::memcpy(&len_net, received.data() + 1, sizeof(len_net));
+  const uint32_t len = ntohl(len_net);
+  if (len > max_payload) {
+    check.state = FrameState::TooLong;
+    return check;
+  }
+  check.total = kHeaderSize + len;
+  if (received.size() >= check.total) {
+    check.state = FrameState::Complete;
+  }
+  return check;
+}
+
 inline int64_t _now_ms() {
     struct timespec ts{};
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {

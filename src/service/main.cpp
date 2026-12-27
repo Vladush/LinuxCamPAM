@@ -6,6 +6,7 @@
 #include "ipc_protocol.hpp"
 #include "json.hpp"
 #include "logger.hpp"
+#include "pending_clients.hpp"
 #include "request_handler.hpp"
 #include "../pam/pam_config.hpp"
 #include "HardwareManager.hpp"
@@ -33,6 +34,7 @@
 #include <sys/un.h>
 #include <unordered_map>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 using json = nlohmann::json;
@@ -46,7 +48,6 @@ std::atomic<bool> g_proximity_present(true); // Default to true so auth works if
 
 constexpr int SOCKET_PERMS = 0666; // File permissions for the UNIX socket (world-readable/writable)
 constexpr int BACKLOG = 32;
-constexpr int kClientReadTimeoutMs = 100;
 constexpr int kClientWriteTimeoutMs = 2000;
 constexpr int kWorkerIpcTimeoutMs = 2000;
 constexpr int kWorkerPollIntervalMs = 1000;
@@ -60,6 +61,18 @@ std::string sanitizeForLog(std::string_view input) {
   }
   return sanitized;
 }
+
+// Writes how many clients were dropped for one reason. Any local user can
+// cause these on purpose, so each reason has its own throttle.
+void reportDroppedClients(linuxcampam::EventLogThrottle &throttle,
+                          std::size_t events,
+                          linuxcampam::EventLogThrottle::Clock::time_point now,
+                          std::string_view what) {
+  const std::size_t count = throttle.take(events, now);
+  if (count > 0) {
+    log_warn(std::to_string(count) + std::string(what));
+  }
+}
 } // namespace
 
 static_assert(std::atomic<bool>::is_always_lock_free,
@@ -69,26 +82,15 @@ void signal_handler(int) noexcept {
   g_running.store(false, std::memory_order_relaxed);
 }
 
-void handle_client(int fd, AuthEngine &engine,
+// Serves one request. It was read completely, and the UID of the client was
+// taken, before this call: nothing here waits for the client to send.
+void handle_client(const linuxcampam::FileDescriptor &client_fd, uid_t uid,
+                   const std::string &request, AuthEngine &engine,
                    linuxcampam::RequestContext &context) {
-  linuxcampam::FileDescriptor client_fd(fd);
-  std::string request;
-  if (!linuxcampam::protocol::recv_message(client_fd.get(), request,
-                                           kClientReadTimeoutMs)) {
-    return;
-  }
-
   log_debug("Received Request: " + sanitizeForLog(request));
 
-  struct ucred cred{};
-  socklen_t len = sizeof(struct ucred);
-  if (getsockopt(client_fd.get(), SOL_SOCKET, SO_PEERCRED, &cred, &len) == -1) {
-    log_error("Failed to retrieve peer credentials.");
-    return;
-  }
-
   const std::string response =
-      linuxcampam::handleRequest(request, cred.uid, engine, context);
+      linuxcampam::handleRequest(request, uid, engine, context);
   linuxcampam::protocol::send_message(client_fd.get(), response,
                                       kClientWriteTimeoutMs);
 }
@@ -455,29 +457,75 @@ int main(int argc, const char *const argv[]) {
 
   log_info("Listening on " + socket_path);
 
+  // Clients that have connected and whose request is not complete yet. They
+  // are polled together with the listening socket and read without waiting,
+  // so one that stays silent, or sends only a part, holds nobody up.
+  linuxcampam::PendingClients pending;
+  linuxcampam::EventLogThrottle idle_log;
+  linuxcampam::EventLogThrottle version_log;
+  linuxcampam::EventLogThrottle oversize_log;
+  constexpr int kIdlePollMs = 1000;
+  constexpr int kPendingPollMs = 200;
+
   while (g_running) {
-    pollfd server_poll{server_fd.get(), POLLIN, 0};
-    const int activity = poll(&server_poll, 1, 1000);
+    std::vector<pollfd> fds;
+    fds.push_back(pollfd{server_fd.get(), POLLIN, 0});
+    pending.appendPollFds(fds);
+    // With waiting clients, wake up often enough to drop the silent ones.
+    const int activity = poll(fds.data(), fds.size(),
+                              pending.size() == 0 ? kIdlePollMs : kPendingPollMs);
     if (activity < 0) {
       if (errno == EINTR) continue;
       log_error("poll failed: " + std::string(std::strerror(errno)));
       break;
     }
+    const auto polled_at = linuxcampam::PendingClients::Clock::now();
 
-    if (g_running && activity > 0 && (server_poll.revents & POLLIN) != 0) {
-      int new_socket = -1;
+    // First the clients of this poll, then a new connection: the list must
+    // still be the one that was polled.
+    const linuxcampam::PendingClients::Round round = pending.readReady(fds, 1);
+    reportDroppedClients(
+        idle_log, pending.dropIdle(polled_at), polled_at,
+        " client connection(s) sent no complete request in time; dropped.");
+    reportDroppedClients(
+        version_log, round.bad_version, polled_at,
+        " client request(s) of another protocol version refused. A program "
+        "that loaded the PAM module before an upgrade has to be restarted.");
+    reportDroppedClients(oversize_log, round.too_long, polled_at,
+                         " client request(s) over the size limit refused.");
+    if (round.hung_up > 0) {
+      log_debug(std::to_string(round.hung_up) +
+                " client(s) left before they were served.");
+    }
+
+    if (g_running && activity > 0 && (fds.front().revents & POLLIN) != 0) {
       socklen_t addrlen = sizeof(address);
       // NOLINTBEGIN(cppcoreguidelines-pro-type-reinterpret-cast)
-      new_socket =
+      linuxcampam::FileDescriptor new_socket(
           accept4(server_fd.get(), reinterpret_cast<struct sockaddr *>(&address),
-                  &addrlen, SOCK_CLOEXEC);
+                  &addrlen, SOCK_CLOEXEC));
       // NOLINTEND(cppcoreguidelines-pro-type-reinterpret-cast)
-      if (new_socket >= 0) {
-        // Blocking execution is utilized; the camera enforces single-access exclusively.
-        active_client.store(new_socket);
-        handle_client(new_socket, engine, request_context);
-        active_client.store(-1);
+      if (new_socket.isValid()) {
+        // Who connects is known at once, before anything is read from it.
+        struct ucred cred{};
+        socklen_t cred_len = sizeof(struct ucred);
+        if (getsockopt(new_socket.get(), SOL_SOCKET, SO_PEERCRED, &cred,
+                       &cred_len) == -1) {
+          log_error("Failed to retrieve peer credentials.");
+        } else if (!pending.add(std::move(new_socket), cred.uid, polled_at)) {
+          log_debug("Connection of UID " + std::to_string(cred.uid) +
+                    " refused: too many open connections.");
+        }
       }
+    }
+
+    for (const auto &client : round.ready) {
+      if (!g_running) break;
+      // Blocking execution is utilized; the camera enforces single-access exclusively.
+      active_client.store(client.fd.get());
+      handle_client(client.fd, client.uid, client.request, engine,
+                    request_context);
+      active_client.store(-1);
     }
 
     // Always evaluate maintenance and walk-away lock timeout regardless of socket activity

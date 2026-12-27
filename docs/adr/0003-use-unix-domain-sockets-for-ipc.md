@@ -29,4 +29,4 @@ We chose to use standard **UNIX Domain Sockets** (`/run/linuxcampam/socket`) wit
 * **Positive:** Extremely fast and robust. Works perfectly in early-boot (GDM) and headless environments (SSH).
 * **Positive:** Zero dependencies on external message buses (like `dbus-daemon`).
 * **Negative:** The `0666` permission means any local user can ping the socket.
-* **Mitigation:** The daemon strictly sanitizes all inputs, does not return sensitive data (only `AUTH_SUCCESS` or `AUTH_FAIL`), and rate-limits requests to prevent local DoS attacks. Real face data remains securely shielded behind the daemon.
+* **Mitigation:** The daemon strictly sanitizes all inputs, does not return sensitive data (only `AUTH_SUCCESS` or `AUTH_FAIL`), and rate-limits the requests that use the camera, and limits the waiting connections of a user, to prevent local DoS attacks. Real face data remains securely shielded behind the daemon.

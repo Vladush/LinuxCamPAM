@@ -20,7 +20,7 @@ pam_linuxcampam - PAM module for face authentication
 
 **pam_linuxcampam** is a Pluggable Authentication Module (PAM) that authenticates users via face recognition.
 
-It communicates with the `linuxcampamd` service to perform the actual biometric verification. If the service is unreachable or authentication fails, it returns `PAM_AUTH_ERR`, typically allowing the PAM stack to fall back to password authentication (if configured as `sufficient`).
+It communicates with the `linuxcampamd` service to perform the actual biometric verification. If the face does not match, or the service denies the request (for example during a lockout), it returns `PAM_AUTH_ERR`. If the service is unreachable, gives no answer, or answers with an error (for example its rate limit), it returns `PAM_AUTHINFO_UNAVAIL`. Both typically allow the PAM stack to fall back to password authentication (if configured as `sufficient`).
 
 # MODULE ARGUMENTS
 

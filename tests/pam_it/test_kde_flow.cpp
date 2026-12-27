@@ -137,6 +137,8 @@ public:
   FakeDaemon& operator=(FakeDaemon&&) = delete;
 
   void set_response(const std::string &r) { response = r; }
+  // The daemon reads the request and closes the connection without a reply.
+  void set_no_reply() { reply = false; }
   int get_requests() const { return requests; }
 
 private:
@@ -148,7 +150,8 @@ private:
       if (client >= 0) {
         requests++;
         std::string req;
-        if (linuxcampam::protocol::recv_message(client, req, kIpcTimeoutMs)) {
+        if (linuxcampam::protocol::recv_message(client, req, kIpcTimeoutMs) &&
+            reply) {
           linuxcampam::protocol::send_message(client, response, kIpcTimeoutMs);
         }
         close(client);
@@ -160,6 +163,7 @@ private:
   std::thread t;
   std::atomic<bool> running;
   std::string response = "AUTH_SUCCESS";
+  std::atomic<bool> reply{true};
   std::atomic<int> requests{0};
 };
 
@@ -334,6 +338,47 @@ TEST_F(PamIntegrationTest, RequestFromTheSameUserStillUsesFace) {
   ScriptedConversation c{{"", "secret"}};
   EXPECT_EQ(run_pam(c, "kde", self.c_str()), PAM_SUCCESS);
   EXPECT_EQ(d.get_requests(), 1);
+}
+
+// --- A reply that is not about the face ---
+
+TEST_F(PamIntegrationTest, RefusedRequestIsServiceUnavailableNotAuthError) {
+  // This stack tells the two results apart: "service not available" is
+  // ignored and the next module decides; any other failure ends the stack.
+  {
+    std::ofstream etc(std::string(PAM_IT_DIR) + "/etc/refusal");
+    etc << "auth [success=done authinfo_unavail=ignore default=die] "
+        << PAM_IT_DIR << "/modules/pam_linuxcampam_it.so no_welcome\n";
+    etc << "auth required pam_permit.so\n";
+  }
+  write_config("legacy");
+
+  // The daemon did not take the request, for example because of its rate
+  // limit. Nobody failed an authentication.
+  {
+    FakeDaemon d;
+    d.set_response("ERROR Rate limited");
+    ScriptedConversation c{{""}};
+    EXPECT_EQ(run_pam(c, "refusal"), PAM_SUCCESS);
+    EXPECT_EQ(d.get_requests(), 1);
+  }
+  // The daemon closed the connection without a reply, as it does for a
+  // client over its connection limit or of another protocol version.
+  {
+    FakeDaemon d;
+    d.set_no_reply();
+    ScriptedConversation c{{""}};
+    EXPECT_EQ(run_pam(c, "refusal"), PAM_SUCCESS);
+    EXPECT_EQ(d.get_requests(), 1);
+  }
+  // A face that did not match stays an authentication error.
+  {
+    FakeDaemon d;
+    d.set_response("AUTH_FAIL");
+    ScriptedConversation c{{""}};
+    EXPECT_EQ(run_pam(c, "refusal"), PAM_AUTH_ERR);
+    EXPECT_EQ(d.get_requests(), 1);
+  }
 }
 
 // --- A user name that the daemon cannot take ---

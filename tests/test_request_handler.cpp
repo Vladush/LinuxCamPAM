@@ -118,6 +118,20 @@ TEST_F(RequestHandlerTest, VersionAndLogLevelQueriesAreNotRateLimited) {
   EXPECT_EQ(sendNow("AUTH_REQUEST alice", kAlice), kRateLimited);
 }
 
+TEST_F(RequestHandlerTest, OnlyCommandsThatUseTheCameraAreRateLimited) {
+  // "linuxcampam list" right before "linuxcampam test" must not make the
+  // second one fail.
+  EXPECT_NE(sendNow("LIST_EMBEDDINGS alice", kAlice), kRateLimited);
+  EXPECT_EQ(sendNow("TEST_AUTH alice", kAlice), "HW_OK | AUTH_SUCCESS");
+  EXPECT_EQ(verifications, 1);
+
+  // And a listing inside the gap of a camera command is still answered.
+  EXPECT_NE(sendNow("LIST_EMBEDDINGS alice", kAlice), kRateLimited);
+  // The camera commands share one gap.
+  EXPECT_EQ(sendNow("AUTH_REQUEST alice", kAlice), kRateLimited);
+  EXPECT_EQ(verifications, 1);
+}
+
 TEST_F(RequestHandlerTest, GetConfigIsRootOnly) {
   EXPECT_EQ(send("GET_CONFIG", kAlice), kDenied);
   EXPECT_NE(send("GET_CONFIG", kRoot).find("Active Configuration"),

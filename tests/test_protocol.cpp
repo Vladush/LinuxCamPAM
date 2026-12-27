@@ -180,3 +180,40 @@ TEST(ProtocolTest, FrameOfThisVersionPasses) {
   (void)close(fds.at(0));
   (void)close(fds.at(1));
 }
+
+TEST(ProtocolTest, FrameIsCheckedPieceByPiece) {
+  const std::string payload = "GET_VERSION";
+  std::string frame(kHeaderSize, '\0');
+  frame.at(0) = static_cast<char>(PROTOCOL_VERSION);
+  const uint32_t length = htonl(static_cast<uint32_t>(payload.size()));
+  std::memcpy(frame.data() + 1, &length, sizeof(length));
+  const std::string header = frame;
+  frame += payload;
+
+  // Nothing yet, or a part of the header: only the header is asked for.
+  EXPECT_EQ(checkFrame("").state, FrameState::Incomplete);
+  EXPECT_EQ(checkFrame("").total, kHeaderSize);
+  EXPECT_EQ(checkFrame(header.substr(0, kHeaderSize - 1)).state,
+            FrameState::Incomplete);
+  // With the header the size of the whole frame is known.
+  const FrameCheck with_header = checkFrame(header);
+  EXPECT_EQ(with_header.state, FrameState::Incomplete);
+  EXPECT_EQ(with_header.total, frame.size());
+  EXPECT_EQ(checkFrame(frame.substr(0, frame.size() - 1)).state,
+            FrameState::Incomplete);
+  EXPECT_EQ(checkFrame(frame).state, FrameState::Complete);
+
+  // A frame without a payload is complete with its header.
+  std::string empty_frame(kHeaderSize, '\0');
+  empty_frame.at(0) = static_cast<char>(PROTOCOL_VERSION);
+  EXPECT_EQ(checkFrame(empty_frame).state, FrameState::Complete);
+
+  // Another version shows at the first byte.
+  const std::string other_version(1, static_cast<char>(PROTOCOL_VERSION - 1));
+  EXPECT_EQ(checkFrame(other_version).state, FrameState::BadVersion);
+
+  // A payload over the limit of the reader is refused by the header alone.
+  const auto limit = static_cast<uint32_t>(payload.size());
+  EXPECT_EQ(checkFrame(header, limit).state, FrameState::Incomplete);
+  EXPECT_EQ(checkFrame(header, limit - 1).state, FrameState::TooLong);
+}
