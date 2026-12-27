@@ -47,9 +47,16 @@ RUN if [ -d "/app/opencv_static_cached" ]; then \
     if [ ! -f "/app/opencv_static/lib/libopencv_core.a" ]; then \
         chmod +x /app/scripts/build_opencv.sh && \
         mkdir -p /opencv_build && cd /opencv_build && \
-        SKIP_DEPS=1 MAKE_JOBS=2 INSTALL_DIR="/app/opencv_static" /app/scripts/build_opencv.sh && \
+        OPENCV_SRC="" && \
+        if [ -f "/app/opencv_source_cached/opencv-4.12.0.zip" ]; then \
+            echo "fa3faf7581f1fa943c9e670cf57dd6ba1c5b4178f363a188a2c8bff1eb28b7e4  /app/opencv_source_cached/opencv-4.12.0.zip" | sha256sum -c --status && \
+            unzip -q /app/opencv_source_cached/opencv-4.12.0.zip -d /opencv_build && \
+            OPENCV_SRC="/opencv_build/opencv-4.12.0"; \
+        fi && \
+        SKIP_DEPS=1 MAKE_JOBS=2 INSTALL_DIR="/app/opencv_static" OPENCV_SOURCE_DIR="$OPENCV_SRC" /app/scripts/build_opencv.sh && \
         cd / && rm -rf /opencv_build; \
-    fi
+    fi && \
+    rm -rf /app/opencv_source_cached
 
 # Download models to include in the package
 RUN ./scripts/download_models.sh \

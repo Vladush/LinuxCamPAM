@@ -30,7 +30,11 @@ case "$mode" in
             package=$(realpath "$package")
             test -f "$package"
             # Maintainer scripts modify PAM: run only in a disposable container.
-            docker run --rm --init \
+            docker_args=(run --rm --init)
+            if [[ -n "${DEBIAN_TEST_PLATFORM:-}" ]]; then
+                docker_args+=(--platform "$DEBIAN_TEST_PLATFORM")
+            fi
+            docker "${docker_args[@]}" \
                 -e DEBIAN_FRONTEND=noninteractive \
                 --mount "type=bind,src=$package,dst=/package.deb,readonly" \
                 --mount "type=bind,src=$repo/tests/debian_lifecycle_container.sh,dst=/test.sh,readonly" \
