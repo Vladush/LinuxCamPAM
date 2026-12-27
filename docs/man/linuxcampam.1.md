@@ -37,7 +37,7 @@ linuxcampam - Command line interface for LinuxCamPAM face authentication system
     :   Add a new embedding variant for the user.
 
 **test** [*USERNAME*]
-:   Test camera capture and authentication. If *USERNAME* is provided, verifies against that user's embeddings. If omitted, tests basic camera functionality.
+:   Test camera capture and authentication. If *USERNAME* is provided, verifies against that user's embeddings. If omitted, your own user is tested.
 
     *Note:* Testing another user **requires root privileges**.
 

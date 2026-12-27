@@ -60,6 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Stalled camera**: A capture stops at the first read that times out (a read that fails after one second or more). Before, the warm-up, the bursts, the averaging and the HDR capture went on reading, and each read waited for the timeout again. A single dropped frame is still tolerated as before (#95).
+- **Enrollment and training have a deadline**: `linuxcampam add`, `linuxcampam train` and the camera test without a user name now run in the worker process that also does the verification (`linuxcampam test` normally sends your user name, and that is a verification with the normal timeout). They are ended after 60 seconds, or at once when the command is stopped with Ctrl-C. Before, they ran in the main process without a limit, and a camera that hung blocked face login for everybody, also after the command had given up. Face login still waits while a face is enrolled, but not longer than this. The command waits four seconds longer than the daemon, so it shows how the request ended (#95).
+
 - **Daemon Availability**: Prevented unbounded lock-command waits, fixed model reload poisoning, made diagnostic-image writes atomic, and replaced throwing startup filesystem calls with error-code paths.
 - **Auth Integrity**: Credential lockouts reset after expiry, hardware/timeout failures no longer trip credential lockout, zero-norm embeddings are rejected, and partial enrollment state is validated before promotion.
 - **Model failures and the lockout**: An error of the detection or recognition model during a verification is reported as "Recognition error" and no longer counts toward the lockout. Before, it looked like a frame without a face or like a failed match.

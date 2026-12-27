@@ -91,6 +91,19 @@ public:
                                               bool diagnostic) const;
   [[nodiscard]] AuthResult readWorkerReply(const std::string &reply);
 
+  // For the supervisor: enrollment, training and the camera test need the
+  // camera and the models too. With a runner set, enrollUser(), trainUser()
+  // and testCameraAndAuth() leave that work to the worker. The runner sends
+  // the request to it and returns what readWorkerReply() makes of the reply.
+  using JobRunner = std::function<AuthResult(const std::string &request)>;
+  void setJobRunner(JobRunner runner) { job_runner_ = std::move(runner); }
+  // For the worker: does the work of such a request. It does not throw for a
+  // profile that cannot be used.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+  [[nodiscard]] AuthResult runJob(std::string_view job,
+                                  std::string_view username,
+                                  std::string_view label);
+
   // Operations
   [[nodiscard]] bool verifyUser(std::string_view username);
   // diagnostic selects the CLI-style log lines and image names only; the
@@ -153,11 +166,16 @@ private:
   const linuxcampam::ICameraBackend *camera_backend_ = nullptr;
   CameraTypes seen_camera_types_;
   VerificationRunner verification_runner_;
+  JobRunner job_runner_;
   bool helpers_share_process_group_ = false;
   std::string worker_provider_;
   // True after generateEmbedding() when the models failed, not the face.
   bool embedding_error_ = false;
   AuthResult verifyAndLog(std::string_view username, bool diagnostic);
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+  [[nodiscard]] std::string makeJobRequest(std::string_view job,
+                                           std::string_view username,
+                                           std::string_view label) const;
 
   cv::Ptr<cv::FaceDetectorYN> detector;
   cv::Ptr<cv::FaceRecognizerSF> recognizer;

@@ -137,7 +137,7 @@ static int verification_worker(const char *config_path, std::string_view supervi
     try {
       auto data = json::parse(request);
       const auto user = data.at("user").get<std::string>();
-      const bool diagnostic = data.at("diagnostic").get<bool>();
+      const bool diagnostic = data.value("diagnostic", false);
       const int raw_level = data.at("log_level").get<int>();
       if (raw_level < static_cast<int>(LogLevel::DEBUG) ||
           raw_level > static_cast<int>(LogLevel::ERROR)) {
@@ -151,7 +151,12 @@ static int verification_worker(const char *config_path, std::string_view supervi
       // Return the reason for normal requests too. The supervisor decides from
       // it which failures count toward the lockout, and its counter is the one
       // that survives a restart of this worker.
-      const AuthResult result = engine.verifyUserWithDetails(user, diagnostic);
+      // A request with a job is an enrollment, a training or a camera test.
+      const AuthResult result =
+          data.contains("job")
+              ? engine.runJob(data.at("job").get<std::string>(), user,
+                              data.at("label").get<std::string>())
+              : engine.verifyUserWithDetails(user, diagnostic);
       // The provider goes along, because only this process loads the models
       // for verification; show-config of the supervisor prints it.
       json response = {{"success", result.success}, {"reason", result.reason}, {"score", result.best_score},
@@ -331,6 +336,20 @@ int main(int argc, const char *const argv[]) {
     if (cfg.proximity_enforce && !g_proximity_present.load())
       return {false, "Proximity sensor reports no human present", 0.0f};
     return result;
+  });
+  // Enrollment, training and the camera test use the same worker, with a
+  // longer deadline. One request is served at a time, so face login waits
+  // meanwhile, but not longer than this.
+  engine.setJobRunner([&](const std::string &request) -> AuthResult {
+    const auto response = verification.request(
+        request, std::chrono::milliseconds(linuxcampam::ENROLL_TIMEOUT_MS),
+        active_client.load());
+    if (!response) {
+      log_warn("Enrollment, training or camera test stopped: it took too long, "
+               "the client went away, or the worker failed.");
+      return {false, "Timeout or worker failure", 0.0f};
+    }
+    return engine.readWorkerReply(*response);
   });
   configure_logging(cfg);
 

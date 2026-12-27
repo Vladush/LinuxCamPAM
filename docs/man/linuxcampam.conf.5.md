@@ -49,6 +49,7 @@ The file is in standard INI format. Sections and keys are case-insensitive.
     Valid range: `1` to `60000`; default: `3000`.
     The daemon terminates a timed-out verification worker and its IR helper processes.
     PAM waits for this deadline plus a short IPC allowance.
+    Enrollment and training have a fixed deadline of 60 seconds.
 
 **policy** = *MODE*
 :   Authentication policy.

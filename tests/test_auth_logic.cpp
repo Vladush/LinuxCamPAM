@@ -2073,6 +2073,67 @@ TEST_F(DetectedCamerasTest, LabelIsSetForACameraThatWentAwayAfterTheCapture) {
   EXPECT_FALSE(readProfile("again").contains("_pending_ir"));
 }
 
+TEST_F(DetectedCamerasTest, EnrollmentInTheWorkerKeepsTheSeenCameras) {
+  AuthEngine supervisor;
+  start(supervisor);
+  // The IR camera is gone, and the worker that starts now has never seen it.
+  cameras.ir = false;
+  AuthEngine worker;
+  start(worker);
+  AuthEngine late_supervisor;
+  start(late_supervisor);
+
+  // As the daemon does it, without the process in between.
+  for (AuthEngine *engine : {&supervisor, &late_supervisor}) {
+    engine->setJobRunner([engine, &worker](const std::string &request) {
+      const auto data = nlohmann::json::parse(request);
+      worker.noteSeenCameras(
+          data.at("seen_cameras").get<std::vector<std::string>>());
+      const AuthResult result = worker.runJob(
+          data.at("job").get<std::string>(), data.at("user").get<std::string>(),
+          data.at("label").get<std::string>());
+      const nlohmann::json reply = {{"success", result.success},
+                                    {"reason", result.reason},
+                                    {"score", result.best_score},
+                                    {"seen_cameras", worker.seenCameraTypes()}};
+      return engine->readWorkerReply(reply.dump());
+    });
+  }
+
+  // The worker knows from the request that a camera is missing.
+  const auto [enrolled, message] = supervisor.enrollUser("no_ir");
+  EXPECT_FALSE(enrolled);
+  EXPECT_EQ(message, kIrMissing);
+  EXPECT_FALSE(fs::exists("/tmp/linuxcampam_test_users/no_ir.json"));
+
+  // The other way round: the worker finds a camera that this supervisor has
+  // never seen, and the supervisor sets the label for its data too.
+  cameras.ir = true;
+  ASSERT_EQ(late_supervisor.seenCameraTypes(),
+            (AuthEngine::CameraTypes{"rgb"}));
+  ASSERT_TRUE(late_supervisor.enrollUser("late").first);
+  EXPECT_EQ(late_supervisor.seenCameraTypes(),
+            (AuthEngine::CameraTypes{"ir", "rgb"}));
+  ASSERT_TRUE(late_supervisor.setLabel("late", "desk"));
+  EXPECT_EQ(readProfile("late").at("embeddings_ir").size(), 1U);
+  EXPECT_EQ(readProfile("late").at("embeddings_rgb").size(), 1U);
+
+  ASSERT_TRUE(late_supervisor.trainUser("late", "second", true));
+  EXPECT_EQ(readProfile("late").at("embeddings_ir").size(), 2U);
+}
+
+TEST_F(DetectedCamerasTest, AMalformedProfileDoesNotEndTheWorker) {
+  AuthEngine worker;
+  start(worker);
+  writeProfile("broken", {{"embeddings_ir", 5}, {"embeddings_rgb", 5}});
+  // An exception would end the worker process, and the next verification
+  // would have to load the models again.
+  AuthResult result{true, "", 0.0F};
+  EXPECT_NO_THROW({ result = worker.runJob("train", "broken", "default"); });
+  EXPECT_FALSE(result.success);
+  EXPECT_FALSE(result.reason.empty());
+}
+
 TEST_F(DetectedCamerasTest, HardwareTestFindsACameraThatCameBack) {
   cameras.ir = false;
   cameras.rgb = false;

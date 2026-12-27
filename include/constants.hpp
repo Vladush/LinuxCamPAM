@@ -37,10 +37,14 @@ inline constexpr uid_t DEFAULT_MIN_UID = 1000;
 inline constexpr int DEFAULT_AUTH_TIMEOUT_MS = 3000;
 inline constexpr int MAX_AUTH_TIMEOUT_MS = 60000;
 inline constexpr int AUTH_IPC_MARGIN_MS = 4000;
+// Deadline for enrollment, training and the camera test.
+inline constexpr int ENROLL_TIMEOUT_MS = 60000;
 
 // Camera & Auth constants
 inline constexpr int CAMERA_WARMUP_FRAMES = 10;
 inline constexpr int CAMERA_WARMUP_DELAY_MS = 100;
+// A read that fails after this time or later is a stall, not a dropped frame.
+inline constexpr int CAMERA_READ_STALL_MS = 1000;
 inline constexpr int CAMERA_AVERAGE_FRAMES = 5;
 inline constexpr int MIN_AVERAGE_FRAMES = 1;
 inline constexpr int MAX_AVERAGE_FRAMES = 15;

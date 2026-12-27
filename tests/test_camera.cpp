@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <gtest/gtest.h>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -327,6 +328,10 @@ struct SessionState {
   bool exposure_restored = false;
   bool fail_read_leave_stale = false;
   bool mismatch_second_exposure_size = false;
+  // Every read takes this long.
+  int read_delay_ms = 0;
+  // After this many reads none succeeds any more; negative means never.
+  int fail_after_reads = -1;
   int open_count = 0;
   int detect_query_count = 0;
   int grab_count = 0;
@@ -367,6 +372,16 @@ public:
   bool read(cv::Mat &frame) override {
     EXPECT_TRUE(opened_);
     state_->read_count++;
+
+    if (state_->read_delay_ms > 0) {
+      std::this_thread::sleep_for(
+          std::chrono::milliseconds(state_->read_delay_ms));
+    }
+    if (state_->fail_after_reads >= 0 &&
+        state_->read_count > state_->fail_after_reads) {
+      frame = cv::Mat();
+      return false;
+    }
 
     if (state_->throw_after_manual_exposure &&
         state_->manual_exposure_active &&
@@ -798,6 +813,50 @@ TEST_F(CameraTest, IrAveragedCaptureFailsClosedWhenBothBurstsFail) {
               linuxcampam::CAMERA_WARMUP_FRAMES +
                   linuxcampam::IR_BURST_RETRY_ATTEMPTS * kBurstReads);
     EXPECT_EQ(state->read_seq_idx, state->read_results.size());
+  }
+}
+
+TEST_F(CameraTest, AStalledReadEndsTheReadsOfEveryCapture) {
+  // Every read takes longer than the stall limit. The good ones must not
+  // count as a stall; the first bad one must be the last read.
+  constexpr int kReadDelayMs = 5;
+  constexpr int kStallMs = 2;
+  using Route = std::function<cv::Mat(Camera &)>;
+  const std::array<Route, 4> routes = {{
+      [](Camera &cam) { return cam.capture(); },
+      [](Camera &cam) { return cam.captureAveraged(kTestAverageFrames3); },
+      [](Camera &cam) { return cam.captureHDR(); },
+      [](Camera &cam) {
+        return cam.captureEnrollment("off", true, kTestAverageFrames3);
+      },
+  }};
+
+  for (const bool is_ir : {false, true}) {
+    // The camera stalls in the warm-up, and right after it.
+    for (const int good_reads : {0, linuxcampam::CAMERA_WARMUP_FRAMES}) {
+      for (size_t i = 0; i < routes.size(); ++i) {
+        SCOPED_TRACE(::testing::Message() << "ir=" << is_ir << " good_reads="
+                                          << good_reads << " route=" << i);
+        auto state = std::make_shared<SessionState>();
+        state->mock_exposure_support = true;
+        state->read_delay_ms = kReadDelayMs;
+        state->fail_after_reads = good_reads;
+
+        EmitterRecordingCamera cam(
+            kRequestedDevice, is_ir, "",
+            [state]() { return std::make_unique<MockCameraSession>(state); },
+            resolveMockDevice);
+        cam.setReadStallMs(kStallMs);
+
+        EXPECT_TRUE(routes.at(i)(cam).empty());
+        EXPECT_EQ(state->read_count, good_reads + 1);
+        if (good_reads == 0) {
+          EXPECT_EQ(state->grab_count, 0);
+        }
+        // HDR has changed the exposure mode; it must be back.
+        EXPECT_FALSE(state->manual_exposure_active);
+      }
+    }
   }
 }
 

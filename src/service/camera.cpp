@@ -6,6 +6,7 @@
 #include "../common/device_validator.hpp"
 #include "../common/spawn_guards.hpp"
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <fcntl.h>
 #include <filesystem>
@@ -105,6 +106,81 @@ public:
 
 private:
   cv::VideoCapture cap_;
+};
+
+// Ends the reads of one capture after a stall. A camera that sends no frames
+// any more makes every read wait for the timeout of the capture library,
+// which is several seconds, and the capture loops read dozens of frames. A
+// read that fails at once, such as a damaged first frame, is not a stall: the
+// loops go on after it.
+class StallGuardSession : public ICameraSession {
+public:
+  StallGuardSession(std::unique_ptr<ICameraSession> inner,
+                    std::chrono::milliseconds stall_limit)
+      : inner_(std::move(inner)), stall_limit_(stall_limit) {}
+  ~StallGuardSession() override = default;
+  StallGuardSession(const StallGuardSession &) = delete;
+  StallGuardSession &operator=(const StallGuardSession &) = delete;
+  StallGuardSession(StallGuardSession &&) = delete;
+  StallGuardSession &operator=(StallGuardSession &&) = delete;
+
+  bool open(std::string_view path) override { return inner_->open(path); }
+
+  [[nodiscard]] bool isOpened() const override { return inner_->isOpened(); }
+
+  [[nodiscard]] bool detectExposureSupport(std::string_view path) override {
+    return inner_->detectExposureSupport(path);
+  }
+
+  bool read(cv::Mat &frame) override {
+    if (stalled_) {
+      frame.release();
+      return false;
+    }
+    const auto start = Clock::now();
+    const bool ok = inner_->read(frame);
+    noteRead(ok, start);
+    return ok;
+  }
+
+  bool grab() override {
+    if (stalled_) {
+      return false;
+    }
+    const auto start = Clock::now();
+    const bool ok = inner_->grab();
+    noteRead(ok, start);
+    return ok;
+  }
+
+  [[nodiscard]] double getProperty(int prop_id) const override {
+    return inner_->getProperty(prop_id);
+  }
+
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+  bool setProperty(int prop_id, double value) override {
+    return inner_->setProperty(prop_id, value);
+  }
+
+  void sleepMs(int ms) override { inner_->sleepMs(ms); }
+
+private:
+  using Clock = std::chrono::steady_clock;
+
+  void noteRead(bool ok, Clock::time_point start) {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now() - start);
+    if (ok || elapsed < stall_limit_) {
+      return;
+    }
+    stalled_ = true;
+    log_warn("[Camera] A read failed after " + std::to_string(elapsed.count()) +
+             " ms. The camera has stalled; this capture reads no more frames.");
+  }
+
+  std::unique_ptr<ICameraSession> inner_;
+  std::chrono::milliseconds stall_limit_;
+  bool stalled_ = false;
 };
 
 class ExposureRestoreGuard {
@@ -324,10 +400,17 @@ Camera::Camera(std::string_view device_path, bool is_ir,
 }
 
 std::unique_ptr<ICameraSession> Camera::createSession() const {
+  std::unique_ptr<ICameraSession> session;
   if (session_factory_) {
-    return session_factory_();
+    session = session_factory_();
+  } else {
+    session = std::make_unique<DefaultCameraSession>();
   }
-  return std::make_unique<DefaultCameraSession>();
+  if (!session) {
+    return nullptr;
+  }
+  return std::make_unique<StallGuardSession>(
+      std::move(session), std::chrono::milliseconds(read_stall_ms_));
 }
 
 std::optional<linuxcampam::CameraPathInfo> Camera::resolveDevice() const {

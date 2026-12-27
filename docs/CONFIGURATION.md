@@ -283,6 +283,8 @@ The next verification starts a fresh worker; lockout counters stay in the daemon
 PAM waits for the configured deadline plus four seconds for IPC. Walk-away locking
 uses an independent timer and continues during verification, enrollment, or training.
 
+Enrollment (`add`), training (`train`) and the camera test without a user name run in the same worker. `linuxcampam test` normally sends your user name; that is a verification with the timeout above. The deadline of enrollment, training and the camera test without a user name is 60 seconds and has no setting. The daemon also ends them when the command is stopped, for example with Ctrl-C. The daemon serves one camera request at a time, so face login waits while a face is enrolled; PAM falls back to the password after its own deadline.
+
 Malformed INI syntax, invalid recognized values, and configuration read errors reject
 the new configuration. A missing configuration file continues to use defaults.
 `sudo linuxcampamd --check-config` says whether the daemon and the PAM module accept the

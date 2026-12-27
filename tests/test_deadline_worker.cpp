@@ -1,3 +1,4 @@
+#include "service/auth_engine.hpp"
 #include "service/deadline_worker.hpp"
 #include "constants.hpp"
 #include <gtest/gtest.h>
@@ -31,6 +32,15 @@ constexpr auto kPollInterval = std::chrono::milliseconds(5);
 constexpr auto kDisconnectDelay = std::chrono::milliseconds(30);
 constexpr auto kMaxWaitDuration = std::chrono::milliseconds(500);
 constexpr auto kModelLoadThreshold = std::chrono::milliseconds(700);
+
+// What the verification worker sends after a match.
+nlohmann::json successReply() {
+  return {{"success", true},
+          {"reason", ""},
+          {"score", 0.75F},
+          {"provider", "OpenCL"},
+          {"seen_cameras", nlohmann::json::array({"ir"})}};
+}
 } // namespace
 
 TEST(DeadlineWorkerTest, ReusesWorkerAndReapsItOnDestruction) {
@@ -231,4 +241,49 @@ TEST(DeadlineWorkerTest, ClientDisconnectCancelsVerificationBeforeDeadline) {
   disconnect.join();
   EXPECT_LT(std::chrono::steady_clock::now() - start, kMaxWaitDuration);
   EXPECT_EQ(kill(std::stoi(pid.value()), 0), -1);
+}
+
+TEST(DeadlineWorkerTest, ActualVerificationWorkerAlsoRunsEnrollmentAndTraining) {
+  std::string pattern = "/tmp/linuxcampam-worker-job-XXXXXX";
+  char *directory = mkdtemp(pattern.data());
+  ASSERT_NE(directory, nullptr);
+  const std::filesystem::path root(directory);
+  struct Cleanup {
+    std::filesystem::path path;
+    Cleanup(const Cleanup &) = delete;
+    Cleanup &operator=(const Cleanup &) = delete;
+    Cleanup(Cleanup &&) = delete;
+    Cleanup &operator=(Cleanup &&) = delete;
+    ~Cleanup() { std::filesystem::remove_all(path); }
+  } cleanup{root};
+  const auto config = root / "config.ini";
+  { std::ofstream file(config);
+    file << "[Paths]\nusers_dir=" << root.string()
+         << "\nmodels_dir=" << root.string()
+         << "\n[Cameras]\nnames=invalid\n[Camera.invalid]\npath=/dev/video9999\ntype=rgb"
+         << "\n[Hardware]\nprovider_priority=CPU\n";
+  }
+  DeadlineWorker worker({LINUXCAMPAMD_EXECUTABLE, "--verification-worker", config.string(), std::to_string(getpid())});
+  struct JobCase {
+    const char *job;
+    const char *user;
+    const char *reason;
+  };
+  // All of them end before a model or a camera is needed.
+  const std::array<JobCase, 3> cases = {{
+      {"enroll", "not/a/user", "Invalid username (security restriction)."},
+      {"train", "nobody", ""},
+      {"something_else", "nobody", "Unknown worker request"},
+  }};
+  for (const auto &job_case : cases) {
+    const nlohmann::json request = {{"job", job_case.job}, {"user", job_case.user}, {"label", "default"},
+                                    {"log_level", 3}, {"seen_cameras", nlohmann::json::array({"ir"})}};
+    const auto reply = worker.request(request.dump(), kWorkerReplyTimeoutMs);
+    ASSERT_TRUE(reply.has_value()) << "no reply for " << job_case.job;
+    if (!reply.has_value()) return;
+    const auto data = nlohmann::json::parse(reply.value());
+    EXPECT_FALSE(data.at("success").get<bool>()) << job_case.job;
+    EXPECT_EQ(data.at("reason").get<std::string>(), job_case.reason);
+    EXPECT_EQ(data.at("seen_cameras"), nlohmann::json::array({"ir"}));
+  }
 }

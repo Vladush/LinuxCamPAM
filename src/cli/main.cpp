@@ -165,7 +165,10 @@ bool response_has_label(const std::string &response, const std::string &label) {
 }
 
 constexpr int kDefaultCmdTimeoutMs = 5000;
-constexpr int kLongCmdTimeoutMs = 60000;
+// The deadline of the daemon for enrollment and training, plus time for the
+// reply, so that the CLI can say how it ended.
+constexpr int kLongCmdTimeoutMs =
+    linuxcampam::ENROLL_TIMEOUT_MS + linuxcampam::AUTH_IPC_MARGIN_MS;
 
 std::string send_cmd(const std::string &cmd, int timeout_ms = kDefaultCmdTimeoutMs) {
   auto sock = linuxcampam::connectUnixSocket(linuxcampam::SOCKET_PATH, timeout_ms);

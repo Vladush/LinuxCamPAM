@@ -1,5 +1,6 @@
 #include "service/request_handler.hpp"
 #include "service/logger.hpp"
+#include "json.hpp"
 
 #include <gtest/gtest.h>
 
@@ -11,6 +12,7 @@
 #include <string_view>
 #include <sys/types.h>
 #include <utility>
+#include <vector>
 
 namespace {
 constexpr uid_t kRoot = 0;
@@ -197,6 +199,50 @@ TEST_F(RequestHandlerTest, ProximityEnforcementRefusesWhenNobodyIsPresent) {
   EXPECT_EQ(send("AUTH_REQUEST alice", kAlice), "AUTH_SUCCESS");
   EXPECT_EQ(verifications, 1);
 }
+
+TEST_F(RequestHandlerTest, CameraWorkOfEnrollmentIsLeftToTheWorker) {
+  std::vector<std::string> jobs;
+  engine.setJobRunner([&](const std::string &request) {
+    const auto data = nlohmann::json::parse(request);
+    std::string job = data.at("job").get<std::string>();
+    job += '|';
+    job += data.at("user").get<std::string>();
+    job += '|';
+    job += data.at("label").get<std::string>();
+    jobs.push_back(job);
+    return next_result;
+  });
+
+  // The engine of this test has no models and no camera, so a success can
+  // only come from the runner.
+  EXPECT_EQ(send("ADD_USER alice", kRoot), "ENROLL_SUCCESS");
+  EXPECT_EQ(send("TRAIN_USER alice", kRoot), "TRAIN_SUCCESS");
+  EXPECT_EQ(send("TRAIN_NEW alice desk", kRoot), "TRAIN_SUCCESS");
+  EXPECT_EQ(send("TEST_AUTH", kRoot), "HW_OK");
+  EXPECT_EQ(jobs, (std::vector<std::string>{"enroll|alice|",
+                                            "train|alice|default",
+                                            "train_new|alice|desk",
+                                            "test_cameras||"}));
+
+  // What the daemon answers at the deadline.
+  next_result = {false, "Timeout or worker failure", 0.0F};
+  EXPECT_EQ(send("ADD_USER alice", kRoot),
+            "ENROLL_FAIL Timeout or worker failure");
+  EXPECT_EQ(send("TRAIN_USER alice", kRoot), "TRAIN_FAIL");
+  EXPECT_EQ(send("TEST_AUTH", kRoot), "HW_FAIL");
+
+  // A caller without the right never gets as far as the worker.
+  jobs.clear();
+  EXPECT_EQ(send("ADD_USER alice", kAlice), kDenied);
+  EXPECT_EQ(send("TRAIN_NEW alice desk", kAlice), kDenied);
+  EXPECT_TRUE(jobs.empty());
+}
+
+TEST_F(RequestHandlerTest, EmbeddingsOfAnotherUserCannotBeListedOrRemoved) {
+  EXPECT_EQ(send("LIST_EMBEDDINGS alice", kBob), kDenied);
+  EXPECT_EQ(send("REMOVE_EMBEDDING alice work", kBob), kDenied);
+}
+
 
 TEST_F(RequestHandlerTest, EnrollmentCommandsAreRootOnlyAlsoForTheOwnAccount) {
   EXPECT_EQ(send("ADD_USER alice", kAlice), kDenied);

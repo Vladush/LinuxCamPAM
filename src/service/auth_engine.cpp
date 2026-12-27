@@ -1195,6 +1195,49 @@ AuthResult AuthEngine::readWorkerReply(const std::string &reply) {
           data.at("score").get<float>()};
 }
 
+// What the worker does besides a verification, as the request names it.
+static constexpr std::string_view kEnrollJob = "enroll";
+static constexpr std::string_view kTrainJob = "train";
+static constexpr std::string_view kTrainNewJob = "train_new";
+static constexpr std::string_view kCameraTestJob = "test_cameras";
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+std::string AuthEngine::makeJobRequest(std::string_view job,
+                                       std::string_view username,
+                                       std::string_view label) const {
+  const json request = {{"job", job},
+                        {"user", username},
+                        {"label", label},
+                        {"log_level", static_cast<int>(Logger::getLevel())},
+                        {"seen_cameras", seen_camera_types_}};
+  // A label that is not valid UTF-8 must not throw here. No profile holds
+  // such a label, so the worker refuses the replacement text.
+  return request.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+AuthResult AuthEngine::runJob(std::string_view job, std::string_view username,
+                              std::string_view label) {
+  try {
+    if (job == kEnrollJob) {
+      const auto [success, message] = enrollUser(username);
+      return {success, message, 0.0f};
+    }
+    if (job == kTrainJob || job == kTrainNewJob) {
+      return {trainUser(username, label, job == kTrainNewJob), "", 0.0f};
+    }
+    if (job == kCameraTestJob) {
+      return {testCameraAndAuth(), "", 0.0f};
+    }
+  } catch (const std::exception &error) {
+    // For example a malformed profile. The worker itself can go on.
+    log_error("Worker request '" + std::string(job) +
+              "' failed: " + error.what());
+    return {false, "Internal error, see the log of the daemon", 0.0f};
+  }
+  return {false, "Unknown worker request", 0.0f};
+}
+
 AuthFailureKind classifyAuthFailure(const AuthResult &result) {
   if (result.success) {
     return AuthFailureKind::None;
@@ -1313,6 +1356,16 @@ static std::string writeJsonAtomic(const fs::path &final_path,
 
 std::pair<bool, std::string>
 AuthEngine::enrollUser(std::string_view username) {
+  if (!linuxcampam::isValidUsername(username)) {
+    log_warn("Security Warn: Invalid username string: " +
+             std::string(username));
+    return {false, "Invalid username (security restriction)."};
+  }
+  if (job_runner_) {
+    const AuthResult result =
+        job_runner_(makeJobRequest(kEnrollJob, username, ""));
+    return {result.success, result.reason};
+  }
   if (!ensureModelsLoaded())
     return {false, "Failed to load AI models."};
   if (!linuxcampam::isValidUsername(username)) {
@@ -1554,6 +1607,10 @@ bool AuthEngine::trainUser(std::string_view username,
   }
   if (create_new && !linuxcampam::isValidLabel(effective_label)) {
     return false;
+  }
+  if (job_runner_) {
+    const std::string_view job = create_new ? kTrainNewJob : kTrainJob;
+    return job_runner_(makeJobRequest(job, username, effective_label)).success;
   }
 
   fs::path user_file = config.users_dir / (std::string(username) + ".json");
@@ -1824,6 +1881,9 @@ bool AuthEngine::removeEmbedding(std::string_view username,
 }
 
 bool AuthEngine::testCameraAndAuth() {
+  if (job_runner_) {
+    return job_runner_(makeJobRequest(kCameraTestJob, "", "")).success;
+  }
   if (!ensureModelsLoaded())
     return false;
   // The cameras may have changed since the last search.
