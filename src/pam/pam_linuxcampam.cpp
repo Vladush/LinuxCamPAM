@@ -272,9 +272,21 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
             pam_syslog(pamh, LOG_ERR, "Authentication confirmation failed or canceled for service: %s", service ? service : "unknown");
             return PAM_AUTH_ERR;
           }
-          if (resp_pam && resp_pam[0].resp && std::strlen(resp_pam[0].resp) > 0) {
+          // Enter on an empty line gives an empty string. No string at all
+          // means that nobody answered: misc_conv() (su, chsh) reports
+          // success with a NULL response at the end of its input, for example
+          // after Ctrl+D or with </dev/null. That is not a confirmation.
+          const char *answer = resp_pam != nullptr ? resp_pam[0].resp : nullptr;
+          if (answer == nullptr) {
+            pam_syslog(pamh, LOG_NOTICE,
+                       "No answer to the confirmation prompt for service: %s; "
+                       "skipping face auth",
+                       service ? service : "unknown");
+            return PAM_AUTH_ERR;
+          }
+          if (answer[0] != '\0') {
             pam_syslog(pamh, LOG_INFO, "User provided password input, skipping face auth to allow fallback.");
-            if (pam_set_item(pamh, PAM_AUTHTOK, resp_pam[0].resp) != PAM_SUCCESS) {
+            if (pam_set_item(pamh, PAM_AUTHTOK, answer) != PAM_SUCCESS) {
               pam_syslog(pamh, LOG_ERR, "Failed to relay password token to PAM stack");
               return PAM_AUTH_ERR;
             }

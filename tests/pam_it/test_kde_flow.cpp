@@ -70,6 +70,10 @@ extern "C" int pam_start_confdir(const char *service_name, const char *user,
                                  const char *confdir, pam_handle_t **pamh);
 
 struct ScriptedConversation {
+  // One answer for each prompt. Three values stand for something else:
+  // "ABORT" is a conversation that fails, "EOF" is success with a NULL
+  // response string (misc_conv() at the end of its input), and "NO_ARRAY" is
+  // success without a response array.
   std::vector<std::string> responses;
   size_t index = 0;
   int prompts = 0;
@@ -98,7 +102,14 @@ struct ScriptedConversation {
             free(responses); // NOLINT
             return PAM_CONV_ERR;
           }
-          responses[i].resp = strdup(r.c_str());
+          if (r == "NO_ARRAY") {
+            free(responses); // NOLINT
+            *resp = nullptr;
+            return PAM_SUCCESS;
+          }
+          if (r != "EOF") {
+            responses[i].resp = strdup(r.c_str());
+          }
         }
       }
     }
@@ -287,6 +298,54 @@ TEST_F(PamIntegrationTest, CancelledConfirmation) {
   ScriptedConversation c{{"ABORT"}};
   EXPECT_NE(run_pam(c), PAM_SUCCESS);
   EXPECT_EQ(d.get_requests(), 0);
+}
+
+TEST_F(PamIntegrationTest, MissingAnswerIsNotAConfirmation) {
+  // In this stack "service not available" is ignored and pam_permit decides;
+  // any other failure of the face module ends the stack with its own code.
+  {
+    std::ofstream etc(std::string(PAM_IT_DIR) + "/etc/no_answer");
+    etc << "auth [success=done authinfo_unavail=ignore default=die] "
+        << PAM_IT_DIR << "/modules/pam_linuxcampam_it.so no_welcome\n";
+    etc << "auth required pam_permit.so\n";
+  }
+  write_config("legacy");
+
+  // The end of the input: success with a NULL response string.
+  {
+    FakeDaemon d;
+    ScriptedConversation c{{"EOF"}};
+    EXPECT_EQ(run_pam(c, "no_answer"), PAM_AUTH_ERR);
+    EXPECT_EQ(d.get_requests(), 0);
+    EXPECT_TRUE(c.saw_prompt("Press <Enter>"));
+  }
+  // Success without a response array.
+  {
+    FakeDaemon d;
+    ScriptedConversation c{{"NO_ARRAY"}};
+    EXPECT_EQ(run_pam(c, "no_answer"), PAM_AUTH_ERR);
+    EXPECT_EQ(d.get_requests(), 0);
+    EXPECT_TRUE(c.saw_prompt("Press <Enter>"));
+  }
+  // The control: Enter on an empty line is a confirmation.
+  {
+    FakeDaemon d;
+    ScriptedConversation c{{""}};
+    EXPECT_EQ(run_pam(c, "no_answer"), PAM_SUCCESS);
+    EXPECT_EQ(d.get_requests(), 1);
+  }
+}
+
+TEST_F(PamIntegrationTest, MissingAnswerFallsBackToPassword) {
+  write_config("single_enter");
+  FakeDaemon d;
+  // Nobody answers the face prompt. The daemon would accept the face, but it
+  // is not asked; the password module prompts next and decides.
+  ScriptedConversation c{{"EOF", "secret"}};
+  EXPECT_EQ(run_pam(c), PAM_SUCCESS);
+  EXPECT_EQ(d.get_requests(), 0);
+  EXPECT_EQ(c.prompts, 2);
+  EXPECT_EQ(last_kwallet_env, "password");
 }
 
 TEST_F(PamIntegrationTest, NonKdeServiceUntouched) {

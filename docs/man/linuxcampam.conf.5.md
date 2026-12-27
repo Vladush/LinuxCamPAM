@@ -70,7 +70,7 @@ The file is in standard INI format. Sections and keys are case-insensitive.
     (Default: `1000`).
 
 **require_confirmation** = *BOOL*
-:   Require user confirmation (pressing Enter/Authenticate) before camera check for all non-exempt services. This prevents silent privilege escalation (e.g., background sudo) by requiring explicit user intent.
+:   Require user confirmation (pressing Enter/Authenticate) before camera check for all non-exempt services. This prevents silent privilege escalation (e.g., background sudo) by requiring explicit user intent. A prompt that gets no answer (Ctrl+D, or input from /dev/null) is not a confirmation.
     (Default: `true`).
 
 **allow_remote_sessions** = *BOOL*

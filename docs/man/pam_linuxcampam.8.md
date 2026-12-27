@@ -22,6 +22,8 @@ pam_linuxcampam - PAM module for face authentication
 
 It communicates with the `linuxcampamd` service to perform the actual biometric verification. If the face does not match, or the service denies the request (for example during a lockout), it returns `PAM_AUTH_ERR`. If the service is unreachable, gives no answer, or answers with an error (for example its rate limit), it returns `PAM_AUTHINFO_UNAVAIL`. Both typically allow the PAM stack to fall back to password authentication (if configured as `sufficient`).
 
+For a service that needs confirmation (see `require_confirmation` in **linuxcampam.conf**(5)), the module first asks the user to press Enter or to type the password. A typed password is passed on to the next module, and the result is `PAM_IGNORE`. If the prompt is cancelled, or the application returns no answer (for example at the end of its input), the module returns `PAM_AUTH_ERR` and does not contact the service.
+
 # MODULE ARGUMENTS
 
 **no_welcome**
