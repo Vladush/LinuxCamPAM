@@ -7,4 +7,68 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     fi
 fi
 
+state_dir=/var/lib/linuxcampam
+config=/etc/linuxcampam/config.ini
+
+case "$1" in
+    remove)
+        # A purge deletes config.ini after this script, and dpkg cannot delete
+        # a file with the immutable flag. The next install sets the flag again.
+        if [ -f "$config" ] && command -v lsattr >/dev/null 2>&1 &&
+           lsattr "$config" 2>/dev/null | cut -c 5 | grep -q i; then
+            mkdir -p "$state_dir"
+            echo remove > "$state_dir/config-immutable"
+            chattr -i "$config" ||
+                echo "WARNING: cannot unlock $config, so a purge cannot delete it." >&2
+        elif [ -f "$state_dir/config-immutable" ]; then
+            echo remove > "$state_dir/config-immutable"
+        fi
+        rm -f "$state_dir/reinstall" "$state_dir/unit-moved" "$state_dir/unit-backup"
+        ;;
+    purge)
+        rm -rf "$state_dir" /var/backups/linuxcampam
+        # Face images that save_fail_images or save_success_images has written.
+        rm -rf /var/log/linuxcampam
+        # The log file that the setup names on a system without systemd.
+        rm -f /var/log/linuxcampam.log
+        if [ -n "$(ls -A /etc/linuxcampam/users 2>/dev/null)" ]; then
+            echo "Face data of enrolled users is kept in /etc/linuxcampam/users."
+            echo "It is biometric data. To delete it, run as root:"
+            echo "  rm -rf /etc/linuxcampam/users"
+        fi
+        ;;
+    abort-install|abort-upgrade)
+        # preinst cleared the flag, and the new version is not installed.
+        if [ -f "$state_dir/config-immutable" ] &&
+           [ "$(cat "$state_dir/config-immutable")" = preinst ]; then
+            if chattr +i "$config"; then
+                rm -f "$state_dir/config-immutable"
+            else
+                echo "WARNING: could not lock $config again." >&2
+            fi
+        fi
+        # preinst moved a unit of LinuxCamPAM aside. The old version stays
+        # installed, so the unit goes back to where the enable links point.
+        # A unit that starts a daemon in /usr/local/bin stays aside: preinst
+        # moved that daemon too, so the unit could not start.
+        unit=/etc/systemd/system/linuxcampam.service
+        if [ -f "$state_dir/unit-backup" ]; then
+            backup=$(cat "$state_dir/unit-backup")
+            case "$backup" in
+                "$unit".bak_*)
+                    if [ -f "$backup" ] && [ ! -e "$unit" ] &&
+                       ! grep -q '^ExecStart=.*/usr/local/bin/' "$backup"; then
+                        mv "$backup" "$unit"
+                        rm -f "$state_dir/unit-moved"
+                        if [ -d /run/systemd/system ]; then
+                            systemctl --system daemon-reload >/dev/null || true
+                        fi
+                    fi
+                    ;;
+            esac
+        fi
+        rm -f "$state_dir/unit-backup"
+        ;;
+esac
+
 exit 0

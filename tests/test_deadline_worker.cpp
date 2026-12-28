@@ -1,3 +1,4 @@
+#include "service/auth_engine.hpp"
 #include "service/deadline_worker.hpp"
 #include "constants.hpp"
 #include <gtest/gtest.h>
@@ -31,6 +32,15 @@ constexpr auto kPollInterval = std::chrono::milliseconds(5);
 constexpr auto kDisconnectDelay = std::chrono::milliseconds(30);
 constexpr auto kMaxWaitDuration = std::chrono::milliseconds(500);
 constexpr auto kModelLoadThreshold = std::chrono::milliseconds(700);
+
+// What the verification worker sends after a match.
+nlohmann::json successReply() {
+  return {{"success", true},
+          {"reason", ""},
+          {"score", 0.75F},
+          {"provider", "OpenCL"},
+          {"seen_cameras", nlohmann::json::array({"ir"})}};
+}
 } // namespace
 
 TEST(DeadlineWorkerTest, ReusesWorkerAndReapsItOnDestruction) {
@@ -165,7 +175,8 @@ TEST(DeadlineWorkerTest, ActualVerificationWorkerBoundsModelLoadingAndCapture) {
   { std::ofstream file(root / "enrolled.json"); file << "{}"; }
   DeadlineWorker worker({LINUXCAMPAMD_EXECUTABLE, "--verification-worker", config.string(), std::to_string(getpid())});
   const auto start = std::chrono::steady_clock::now();
-  nlohmann::json request = {{"user", "enrolled"}, {"diagnostic", true}, {"log_level", 3}};
+  nlohmann::json request = {{"user", "enrolled"}, {"diagnostic", true}, {"log_level", 3},
+                            {"seen_cameras", nlohmann::json::array()}};
   EXPECT_FALSE(worker.request(request.dump(), kShortTimeoutMs));
   EXPECT_LT(std::chrono::steady_clock::now() - start, kModelLoadThreshold);
 }
@@ -195,7 +206,8 @@ TEST(DeadlineWorkerTest, ActualVerificationWorkerReportsReasonForNormalRequest) 
   // reply is the same on every machine. The supervisor never sends such a
   // name; the test only needs a failure with a known reason.
   for (const bool diagnostic : {true, false}) {
-    const nlohmann::json request = {{"user", "not/a/user"}, {"diagnostic", diagnostic}, {"log_level", 3}};
+    const nlohmann::json request = {{"user", "not/a/user"}, {"diagnostic", diagnostic}, {"log_level", 3},
+                                    {"seen_cameras", nlohmann::json::array({"ir"})}};
     const auto reply = worker.request(request.dump(), kWorkerReplyTimeoutMs);
     ASSERT_TRUE(reply.has_value())
         << "no reply from the verification worker, diagnostic=" << diagnostic;
@@ -206,6 +218,100 @@ TEST(DeadlineWorkerTest, ActualVerificationWorkerReportsReasonForNormalRequest) 
     // so a normal request must carry it like a diagnostic one.
     EXPECT_EQ(data.at("reason").get<std::string>(), "Invalid username")
         << "diagnostic=" << diagnostic;
+    // The worker took over what the supervisor had seen. Its own configuration
+    // names a camera, so the type can only come from the request.
+    EXPECT_EQ(data.at("seen_cameras"), nlohmann::json::array({"ir"}));
+  }
+
+  // Once more with the code of the supervisor on its side of the channel, so
+  // both sides must use the same names.
+  AuthEngine supervisor;
+  const auto round_trip = worker.request(
+      supervisor.makeWorkerRequest("not/a/user", false), kWorkerReplyTimeoutMs);
+  ASSERT_TRUE(round_trip.has_value());
+  if (!round_trip.has_value()) return;
+  const AuthResult result = supervisor.readWorkerReply(round_trip.value());
+  EXPECT_FALSE(result.success);
+  EXPECT_EQ(result.reason, "Invalid username");
+}
+
+TEST(DeadlineWorkerTest, ActualVerificationWorkerAlsoRunsEnrollmentAndTraining) {
+  std::string pattern = "/tmp/linuxcampam-worker-job-XXXXXX";
+  char *directory = mkdtemp(pattern.data());
+  ASSERT_NE(directory, nullptr);
+  const std::filesystem::path root(directory);
+  struct Cleanup {
+    std::filesystem::path path;
+    Cleanup(const Cleanup &) = delete;
+    Cleanup &operator=(const Cleanup &) = delete;
+    Cleanup(Cleanup &&) = delete;
+    Cleanup &operator=(Cleanup &&) = delete;
+    ~Cleanup() { std::filesystem::remove_all(path); }
+  } cleanup{root};
+  const auto config = root / "config.ini";
+  { std::ofstream file(config);
+    file << "[Paths]\nusers_dir=" << root.string()
+         << "\nmodels_dir=" << root.string()
+         << "\n[Cameras]\nnames=invalid\n[Camera.invalid]\npath=/dev/video9999\ntype=rgb"
+         << "\n[Hardware]\nprovider_priority=CPU\n";
+  }
+  DeadlineWorker worker({LINUXCAMPAMD_EXECUTABLE, "--verification-worker", config.string(), std::to_string(getpid())});
+  struct JobCase {
+    const char *job;
+    const char *user;
+    const char *reason;
+  };
+  // All of them end before a model or a camera is needed.
+  const std::array<JobCase, 3> cases = {{
+      {"enroll", "not/a/user", "Invalid username (security restriction)."},
+      {"train", "nobody", ""},
+      {"something_else", "nobody", "Unknown worker request"},
+  }};
+  for (const auto &job_case : cases) {
+    const nlohmann::json request = {{"job", job_case.job}, {"user", job_case.user}, {"label", "default"},
+                                    {"log_level", 3}, {"seen_cameras", nlohmann::json::array({"ir"})}};
+    const auto reply = worker.request(request.dump(), kWorkerReplyTimeoutMs);
+    ASSERT_TRUE(reply.has_value()) << "no reply for " << job_case.job;
+    if (!reply.has_value()) return;
+    const auto data = nlohmann::json::parse(reply.value());
+    EXPECT_FALSE(data.at("success").get<bool>()) << job_case.job;
+    EXPECT_EQ(data.at("reason").get<std::string>(), job_case.reason);
+    EXPECT_EQ(data.at("seen_cameras"), nlohmann::json::array({"ir"}));
+  }
+}
+
+TEST(DeadlineWorkerTest, SuccessfulReplyReachesTheSupervisor) {
+  AuthEngine supervisor;
+  DeadlineWorker worker({DEADLINE_WORKER_FIXTURE});
+  // The fixture answers with the text in place of the user name.
+  const auto reply = worker.request(
+      supervisor.makeWorkerRequest(successReply().dump(), false),
+      kWorkerReplyTimeoutMs);
+  ASSERT_TRUE(reply.has_value());
+  if (!reply.has_value()) return;
+
+  const AuthResult result = supervisor.readWorkerReply(reply.value());
+  EXPECT_TRUE(result.success);
+  EXPECT_TRUE(result.reason.empty());
+  EXPECT_FLOAT_EQ(result.best_score, 0.75F);
+  EXPECT_NE(supervisor.getConfigString().find("Active Provider: OpenCL"),
+            std::string::npos);
+  EXPECT_EQ(supervisor.seenCameraTypes().count("ir"), 1U);
+}
+
+TEST(DeadlineWorkerTest, MalformedReplyIsNeverASuccess) {
+  // The request handler answers "ERROR Exception" when this throws.
+  AuthEngine supervisor;
+  for (const char *reply :
+       {"", "AUTH_SUCCESS", "true", "[]", "{}", R"({"success":true})",
+        R"({"success":"true","reason":"","score":1.0,"seen_cameras":[]})",
+        R"({"success":1,"reason":"","score":1.0,"seen_cameras":[]})",
+        R"({"success":true,"reason":null,"score":1.0,"seen_cameras":[]})",
+        R"({"success":true,"reason":"","score":null,"seen_cameras":[]})",
+        R"({"success":true,"reason":"","score":1.0})"}) {
+    EXPECT_THROW((void)supervisor.readWorkerReply(reply),
+                 nlohmann::json::exception)
+        << reply;
   }
 }
 

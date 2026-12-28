@@ -1,16 +1,19 @@
 #include "service/request_handler.hpp"
 #include "service/logger.hpp"
+#include "json.hpp"
 
 #include <gtest/gtest.h>
 
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <sys/types.h>
 #include <utility>
+#include <vector>
 
 namespace {
 constexpr uid_t kRoot = 0;
@@ -205,9 +208,85 @@ TEST_F(RequestHandlerTest, EnrollmentCommandsAreRootOnlyAlsoForTheOwnAccount) {
   EXPECT_EQ(send("SET_LABEL alice work", kAlice), kDenied);
 }
 
+TEST_F(RequestHandlerTest, CameraWorkOfEnrollmentIsLeftToTheWorker) {
+  std::vector<std::string> jobs;
+  engine.setJobRunner([&](const std::string &request) {
+    const auto data = nlohmann::json::parse(request);
+    std::string job = data.at("job").get<std::string>();
+    job += '|';
+    job += data.at("user").get<std::string>();
+    job += '|';
+    job += data.at("label").get<std::string>();
+    jobs.push_back(job);
+    return next_result;
+  });
+
+  // The engine of this test has no models and no camera, so a success can
+  // only come from the runner.
+  EXPECT_EQ(send("ADD_USER alice", kRoot), "ENROLL_SUCCESS");
+  EXPECT_EQ(send("TRAIN_USER alice", kRoot), "TRAIN_SUCCESS");
+  EXPECT_EQ(send("TRAIN_NEW alice desk", kRoot), "TRAIN_SUCCESS");
+  EXPECT_EQ(send("TEST_AUTH", kRoot), "HW_OK");
+  EXPECT_EQ(jobs, (std::vector<std::string>{"enroll|alice|",
+                                            "train|alice|default",
+                                            "train_new|alice|desk",
+                                            "test_cameras||"}));
+
+  // What the daemon answers at the deadline.
+  next_result = {false, "Timeout or worker failure", 0.0F};
+  EXPECT_EQ(send("ADD_USER alice", kRoot),
+            "ENROLL_FAIL Timeout or worker failure");
+  EXPECT_EQ(send("TRAIN_USER alice", kRoot), "TRAIN_FAIL");
+  EXPECT_EQ(send("TEST_AUTH", kRoot), "HW_FAIL");
+
+  // A caller without the right never gets as far as the worker.
+  jobs.clear();
+  EXPECT_EQ(send("ADD_USER alice", kAlice), kDenied);
+  EXPECT_EQ(send("TRAIN_NEW alice desk", kAlice), kDenied);
+  EXPECT_TRUE(jobs.empty());
+}
+
 TEST_F(RequestHandlerTest, EmbeddingsOfAnotherUserCannotBeListedOrRemoved) {
   EXPECT_EQ(send("LIST_EMBEDDINGS alice", kBob), kDenied);
   EXPECT_EQ(send("REMOVE_EMBEDDING alice work", kBob), kDenied);
+}
+
+TEST_F(RequestHandlerTest, DiscardingAPendingCaptureIsRootOnly) {
+  // The same privilege as SET_LABEL, also for the own account.
+  EXPECT_EQ(send("DISCARD_PENDING alice", kAlice), kDenied);
+  EXPECT_EQ(send("DISCARD_PENDING alice", kBob), kDenied);
+}
+
+TEST_F(RequestHandlerTest, DiscardPendingRemovesTheWaitingCapture) {
+  const std::string users_dir = "/tmp/linuxcampam_request_handler_discard";
+  std::filesystem::create_directories(users_dir);
+  // Declared first, so it is removed last, when it is empty.
+  const TempFile directory(users_dir);
+  const TempFile profile(users_dir + "/alice.json");
+  const TempFile config("/tmp/linuxcampam_request_handler_discard.ini");
+  {
+    std::ofstream file(config.path);
+    file << "[Paths]\nusers_dir=" << users_dir << "\n\n"
+         << "[Cameras]\nnames=mock_cam\n\n"
+         << "[Camera.mock_cam]\npath=/dev/video9999\ntype=rgb\n";
+    std::ofstream waiting(profile.path);
+    waiting << "{\"_pending_rgb\": [0.5]}";
+  }
+  ASSERT_TRUE(engine.init(config.path, false));
+
+  EXPECT_EQ(send("DISCARD_PENDING alice", kRoot), "DISCARDED");
+  std::ifstream in(profile.path);
+  const std::string saved((std::istreambuf_iterator<char>(in)),
+                          std::istreambuf_iterator<char>());
+  EXPECT_FALSE(saved.empty());
+  EXPECT_EQ(saved.find("_pending_rgb"), std::string::npos);
+
+  // Nothing waits any more, which is fine too.
+  EXPECT_EQ(send("DISCARD_PENDING alice", kRoot), "DISCARDED");
+  EXPECT_EQ(send("DISCARD_PENDING ghost", kRoot), "DISCARD_FAIL");
+  EXPECT_EQ(send("DISCARD_PENDING", kRoot), "ERROR Invalid Arguments");
+  EXPECT_EQ(send("DISCARD_PENDING alice smith", kRoot),
+            "ERROR Invalid Arguments");
 }
 
 TEST_F(RequestHandlerTest, SetLogLevelIsRootOnly) {
@@ -383,7 +462,9 @@ TEST(ClassifyAuthFailureTest, SortsTheReasonsOfAVerification) {
         "Camera ir failed to capture", "Mandatory Camera ir too dark",
         "No cameras participated", "Failed to load models",
         "Proximity sensor reports no human present",
-        "Client disconnected late", "Recognition error"}) {
+        "Client disconnected late", "Recognition error",
+        "IR camera not found. Connect it. If it was removed for good, set "
+        "camera_path_rgb in config.ini and restart the service"}) {
     EXPECT_EQ(classifyAuthFailure({false, reason, 0.0F}),
               AuthFailureKind::Capture)
         << reason;

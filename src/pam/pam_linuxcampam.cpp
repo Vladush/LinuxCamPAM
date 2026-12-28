@@ -5,6 +5,7 @@
 #include "pam_config.hpp"
 #include "kde_lockscreen.hpp"
 #include "remote_session.hpp"
+#include "logind_session.hpp"
 #include "caller_identity.hpp"
 
 #include <algorithm>
@@ -184,12 +185,14 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
       if (gethostname(hostname.data(), hostname.size() - 1) != 0) {
         hostname.front() = '\0';
       }
-      if (linuxcampam::pam::is_remote_session(service ? service : "",
-                                              rhost ? rhost : "",
-                                              hostname.data())) {
+      const bool remote_request = linuxcampam::pam::is_remote_session(
+          service ? service : "", rhost ? rhost : "", hostname.data());
+      // sudo inside an SSH session names no remote host; logind knows it.
+      if (remote_request || linuxcampam::pam::caller_session_is_remote(*uid)) {
         pam_syslog(pamh, LOG_INFO,
-                   "Skipping face auth for remote session: service=%s rhost=%s",
-                   service ? service : "unknown", rhost ? rhost : "");
+                   "Skipping face auth for remote session: service=%s rhost=%s%s",
+                   service ? service : "unknown", rhost ? rhost : "",
+                   remote_request ? "" : " (remote session found by logind)");
         return PAM_IGNORE;
       }
     }
@@ -272,9 +275,21 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh,
             pam_syslog(pamh, LOG_ERR, "Authentication confirmation failed or canceled for service: %s", service ? service : "unknown");
             return PAM_AUTH_ERR;
           }
-          if (resp_pam && resp_pam[0].resp && std::strlen(resp_pam[0].resp) > 0) {
+          // Enter on an empty line gives an empty string. No string at all
+          // means that nobody answered: misc_conv() (su, chsh) reports
+          // success with a NULL response at the end of its input, for example
+          // after Ctrl+D or with </dev/null. That is not a confirmation.
+          const char *answer = resp_pam != nullptr ? resp_pam[0].resp : nullptr;
+          if (answer == nullptr) {
+            pam_syslog(pamh, LOG_NOTICE,
+                       "No answer to the confirmation prompt for service: %s; "
+                       "skipping face auth",
+                       service ? service : "unknown");
+            return PAM_AUTH_ERR;
+          }
+          if (answer[0] != '\0') {
             pam_syslog(pamh, LOG_INFO, "User provided password input, skipping face auth to allow fallback.");
-            if (pam_set_item(pamh, PAM_AUTHTOK, resp_pam[0].resp) != PAM_SUCCESS) {
+            if (pam_set_item(pamh, PAM_AUTHTOK, answer) != PAM_SUCCESS) {
               pam_syslog(pamh, LOG_ERR, "Failed to relay password token to PAM stack");
               return PAM_AUTH_ERR;
             }

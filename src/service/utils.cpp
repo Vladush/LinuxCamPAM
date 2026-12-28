@@ -132,6 +132,17 @@ enumerateCameras(const ICameraBackend &backend) {
   return cameras;
 }
 
+std::string describeCameras(const ICameraBackend &backend) {
+  std::string text;
+  for (const auto &[device, type] : enumerateCameras(backend)) {
+    text += type;
+    text += ' ';
+    text += device;
+    text += '\n';
+  }
+  return text;
+}
+
 // --- Default Overloads ---
 
 std::string classifyCameraType(std::string_view device_path) {
@@ -142,6 +153,11 @@ std::string classifyCameraType(std::string_view device_path) {
 std::vector<std::pair<std::string, std::string>> enumerateCameras() {
   RealCameraBackend backend;
   return enumerateCameras(backend);
+}
+
+std::string describeCameras() {
+  RealCameraBackend backend;
+  return describeCameras(backend);
 }
 
 int poll_remaining_ms(std::chrono::steady_clock::time_point deadline,

@@ -2,7 +2,7 @@
 title: LINUXCAMPAM.CONF
 section: 5
 header: LinuxCamPAM Configuration File
-footer: LinuxCamPAM 0.9.7.5
+footer: LinuxCamPAM 0.10.0
 date: June 2026
 ---
 
@@ -20,7 +20,11 @@ linuxcampam.conf - Configuration file for LinuxCamPAM
 
 The **linuxcampam.conf** file (located at `/etc/linuxcampam/config.ini`) controls the behavior of the **linuxcampamd**(8) service and the **pam_linuxcampam**(8) module.
 
-The file is in standard INI format. Sections and keys are case-insensitive.
+The file must belong to root and have mode 0644. A screen locker runs the PAM module as the user and must be able to read the file. Do not put secrets into it.
+
+The file is in standard INI format. Sections and keys are case-insensitive; the same key must not appear twice in a section, also not in another case. The daemon logs a warning at start for each setting that is not used, for example a misspelled one; `linuxcampamd --check-config` prints the same warning.
+
+A `;` or `#` starts a comment, unless it is inside single or double quotes. A single quote counts as a quote only at the start of a word, so `it's` needs no quotes. A quote that is not closed is an error. Double quotes around the whole value are removed; single quotes are kept.
 
 # SECTIONS
 
@@ -49,6 +53,7 @@ The file is in standard INI format. Sections and keys are case-insensitive.
     Valid range: `1` to `60000`; default: `3000`.
     The daemon terminates a timed-out verification worker and its IR helper processes.
     PAM waits for this deadline plus a short IPC allowance.
+    Enrollment and training have a fixed deadline of 60 seconds.
 
 **policy** = *MODE*
 :   Authentication policy.
@@ -70,11 +75,11 @@ The file is in standard INI format. Sections and keys are case-insensitive.
     (Default: `1000`).
 
 **require_confirmation** = *BOOL*
-:   Require user confirmation (pressing Enter/Authenticate) before camera check for all non-exempt services. This prevents silent privilege escalation (e.g., background sudo) by requiring explicit user intent.
+:   Require user confirmation (pressing Enter/Authenticate) before camera check for all non-exempt services. This prevents silent privilege escalation (e.g., background sudo) by requiring explicit user intent. A prompt that gets no answer (Ctrl+D, or input from /dev/null) is not a confirmation.
     (Default: `true`).
 
 **allow_remote_sessions** = *BOOL*
-:   Allow face authentication for remote logins. When `false`, the module returns `PAM_IGNORE` for `sshd`, `remote`, `cockpit` and `xrdp-sesman`, and for any session whose `PAM_RHOST` is not this machine, so the password is used instead.
+:   Allow face authentication for remote logins. When `false`, the module returns `PAM_IGNORE` for `sshd`, `remote`, `cockpit` and `xrdp-sesman`, for any session whose `PAM_RHOST` is not this machine, and for a program such as `sudo` that runs inside a remote session according to logind, so the password is used instead. A program that does not belong to a login at the machine (a session of a person with a seat) is treated as remote while the user has a remote session open.
     (Default: `false`).
 
     Known limitation: If sudoers enables both `pam_rhost` and `fqdn`, `sudo` can pass the machine's canonical hostname (such as `mybox.example`) as `PAM_RHOST` while `gethostname()` returns `mybox`. The names don't match, so face authentication is skipped for local `sudo` and the password is used instead. Default Linux `sudo` configurations aren't affected. To restore face authentication, add `Defaults !pam_rhost` to sudoers with `visudo`, rather than setting `allow_remote_sessions = true`, which would re-enable it for real remote logins.
@@ -101,16 +106,26 @@ The file is in standard INI format. Sections and keys are case-insensitive.
 :   Comma-separated list of hardware backends to try.
     (Default: `OpenCL,CPU`).
 
+**preferred_camera_ir** = *PATH*, **preferred_camera_rgb** = *PATH*
+:   The camera that the automatic search takes first when it finds several of this type (a `/dev/v4l/by-id/...` or `/dev/v4l/by-path/...` symlink, or `/dev/videoN`). `linuxcampam-setup-config` writes these settings.
+    They do not name the cameras: the search and its checks go on, and a preferred camera that is absent or of the other type is not used. They have no effect when this file names cameras (`camera_path_ir`, `camera_path_rgb` or `[Cameras] names`).
+
+**preferred_camera_strict** = *BOOL*
+:   When `true`, no other camera stands in for a preferred camera that the search does not find. That type of camera is then missing for the daemon, and the checks for a missing camera apply: while the preferred IR camera is not connected, face login is refused (not under `lenient`) and `linuxcampam add` is refused (`train` still works with the cameras that are left).
+    The daemon then searches again before each request. Write the preferred cameras as `/dev/v4l/` names: a device number can belong to another camera.
+    (Default: `false`).
+
 **camera_path_ir** = *PATH*
 :   Path to IR camera (e.g., `/dev/video2`, or persistent `/dev/v4l/by-path/...` or `/dev/v4l/by-id/...` symlink).
 
 **camera_path_rgb** = *PATH*
 :   Path to RGB camera (e.g., `/dev/video0`, or persistent `/dev/v4l/by-path/...` or `/dev/v4l/by-id/...` symlink).
+    When no camera is named in this file, the cameras are detected automatically, and a missing IR camera makes verification fail for users with IR face data. Set only this key after an IR camera was removed for good.
 
 ## [Cameras]
 
 **names** = *LIST*
-:   Comma-separated list of camera identifiers (e.g., `ir,rgb`), each corresponding to a `[Camera.NAME]` section.
+:   Comma-separated list of camera identifiers (e.g., `ir,rgb`), each corresponding to a `[Camera.NAME]` section. The daemon does not start when such a section is missing or empty.
 
 ## [Camera.NAME]
 
@@ -175,6 +190,9 @@ The file is in standard INI format. Sections and keys are case-insensitive.
 
 **save_fail_images** = *BOOL*
 :   Save images of failed attempts for debugging.
+    The images show faces. They are written to `/var/log/linuxcampam`.
+    `apt purge` removes this directory. Earlier packages set this to `true`
+    in `config.ini`.
     (Default: `false`).
 
 **save_success_images** = *BOOL*

@@ -26,6 +26,7 @@ enum class Command : std::uint8_t {
   TRAIN_USER,
   TEST_AUTH,
   SET_LABEL,
+  DISCARD_PENDING,
   TRAIN_NEW,
   LIST_EMBEDDINGS,
   REMOVE_EMBEDDING,
@@ -48,6 +49,8 @@ inline std::string commandToString(Command cmd) {
     return "TEST_AUTH";
   case Command::SET_LABEL:
     return "SET_LABEL";
+  case Command::DISCARD_PENDING:
+    return "DISCARD_PENDING";
   case Command::TRAIN_NEW:
     return "TRAIN_NEW";
   case Command::LIST_EMBEDDINGS:
@@ -78,6 +81,8 @@ inline Command stringToCommand(std::string_view str) {
     return Command::TEST_AUTH;
   if (str == "SET_LABEL")
     return Command::SET_LABEL;
+  if (str == "DISCARD_PENDING")
+    return Command::DISCARD_PENDING;
   if (str == "TRAIN_NEW")
     return Command::TRAIN_NEW;
   if (str == "LIST_EMBEDDINGS")

@@ -10,6 +10,11 @@ namespace linuxcampam::pam {
 inline constexpr std::array<std::string_view, 4> REMOTE_SERVICES = {
     "sshd", "remote", "cockpit", "xrdp-sesman"};
 
+[[nodiscard]] inline bool is_remote_service(std::string_view service) {
+  return std::find(REMOTE_SERVICES.begin(), REMOTE_SERVICES.end(), service) !=
+         REMOTE_SERVICES.end();
+}
+
 // PAM_RHOST values that still mean "this machine". sudo can set PAM_RHOST to
 // the local hostname, so that counts as local too.
 // Known limitation: with sudoers pam_rhost and fqdn enabled, sudo can pass a
@@ -34,9 +39,7 @@ inline constexpr std::array<std::string_view, 4> REMOTE_SERVICES = {
 [[nodiscard]] inline bool is_remote_session(std::string_view service,
                                             std::string_view rhost,
                                             std::string_view hostname) {
-  if (std::find(REMOTE_SERVICES.begin(), REMOTE_SERVICES.end(), service) !=
-      REMOTE_SERVICES.end())
-    return true;
+  if (is_remote_service(service)) return true;
   return !is_local_rhost(rhost, hostname);
 }
 

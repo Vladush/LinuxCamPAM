@@ -1,13 +1,15 @@
 cmake_minimum_required(VERSION 3.14)
-project(LinuxCamPAM VERSION 0.9.7.5 LANGUAGES C CXX)
+project(LinuxCamPAM VERSION 0.10.0 LANGUAGES C CXX)
 
-# --- Automatic Git Hook Installation ---
-# Installs/Updates the pre-push hook to prevent accidental pushes to master.
+# --- Optional Git Hook Installation ---
+# Installs the pre-push hook to prevent accidental pushes to master. Off by
+# default. A hook that differs from the one of this project is never replaced.
 # Only for a checkout of this repository itself: the source directory must be
 # the top level of its git work tree, and git must use the hooks directory of
 # that repository. A tarball or a copy inside another repository, or a shared
 # core.hooksPath, would otherwise get somebody else's hook replaced.
-if(EXISTS "${CMAKE_SOURCE_DIR}/scripts/hooks/pre-push")
+option(INSTALL_GIT_HOOKS "Install the pre-push hook into the git directory of this checkout" OFF)
+if(INSTALL_GIT_HOOKS AND EXISTS "${CMAKE_SOURCE_DIR}/scripts/hooks/pre-push")
     execute_process(
         COMMAND git rev-parse --show-toplevel
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
@@ -47,15 +49,29 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/scripts/hooks/pre-push")
         if(NOT IS_ABSOLUTE "${GIT_HOOKS_DIR}")
             set(GIT_HOOKS_DIR "${CMAKE_SOURCE_DIR}/${GIT_HOOKS_DIR}")
         endif()
-        message(STATUS "Installing git pre-push hook...")
-        execute_process(
-            COMMAND ${CMAKE_COMMAND} -E copy
-            "${CMAKE_SOURCE_DIR}/scripts/hooks/pre-push"
-            "${GIT_HOOKS_DIR}/pre-push"
-        )
-        execute_process(
-            COMMAND chmod +x "${GIT_HOOKS_DIR}/pre-push"
-        )
+        set(GIT_HOOK_SOURCE "${CMAKE_SOURCE_DIR}/scripts/hooks/pre-push")
+        set(GIT_HOOK_TARGET "${GIT_HOOKS_DIR}/pre-push")
+        if(NOT EXISTS "${GIT_HOOK_TARGET}" AND NOT IS_SYMLINK "${GIT_HOOK_TARGET}")
+            message(STATUS "Installing git pre-push hook...")
+            execute_process(
+                COMMAND ${CMAKE_COMMAND} -E copy
+                "${GIT_HOOK_SOURCE}" "${GIT_HOOK_TARGET}"
+            )
+            execute_process(
+                COMMAND chmod +x "${GIT_HOOK_TARGET}"
+            )
+        else()
+            execute_process(
+                COMMAND ${CMAKE_COMMAND} -E compare_files
+                "${GIT_HOOK_SOURCE}" "${GIT_HOOK_TARGET}"
+                RESULT_VARIABLE GIT_HOOK_DIFFERS
+                OUTPUT_QUIET
+                ERROR_QUIET
+            )
+            if(GIT_HOOK_DIFFERS)
+                message(WARNING "Not replacing ${GIT_HOOK_TARGET}: it differs from scripts/hooks/pre-push.")
+            endif()
+        endif()
     endif()
 endif()
 
@@ -168,7 +184,7 @@ configure_file(${CMAKE_SOURCE_DIR}/config/config.ini ${CMAKE_BINARY_DIR}/config.
 # PAM Module
 add_library(pam_linuxcampam SHARED src/pam/pam_linuxcampam.cpp)
 target_include_directories(pam_linuxcampam PRIVATE include src/common ${PAM_INCLUDE_DIR})
-target_link_libraries(pam_linuxcampam PRIVATE ${PAM_LIBRARY})
+target_link_libraries(pam_linuxcampam PRIVATE ${PAM_LIBRARY} ${CMAKE_DL_LIBS})
 set_target_properties(pam_linuxcampam PROPERTIES PREFIX "") # pam_ modules often don't want strict lib prefix, though standard is usually ok. PAM expects filename to match config.
 
 # Service Core Library (Shared between Service and Tests)
@@ -222,6 +238,7 @@ enable_testing()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_test(NAME SetupConfig COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_setup_config.py)
 add_test(NAME BuildOpenCV COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_build_opencv.py)
+add_test(NAME InstallScripts COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_install_scripts.py)
 
 include(FetchContent)
 # Handle DOWNLOAD_EXTRACT_TIMESTAMP for CMake 3.24+
@@ -301,6 +318,7 @@ if(TARGET gtest)
     target_link_libraries(linuxcampam_tests PRIVATE
         gtest gtest_main gmock
         service_core
+        ${CMAKE_DL_LIBS} # test_pam_logic.cpp loads a library as the PAM module does
     )
 
     # Expose private lockout methods for testing.
@@ -323,15 +341,18 @@ if(TARGET gtest)
     add_library(pam_linuxcampam_it MODULE src/pam/pam_linuxcampam.cpp)
     target_include_directories(pam_linuxcampam_it PRIVATE
         include src/common ${PAM_INCLUDE_DIR})
-    target_link_libraries(pam_linuxcampam_it PRIVATE ${PAM_LIBRARY})
+    target_link_libraries(pam_linuxcampam_it PRIVATE ${PAM_LIBRARY} ${CMAKE_DL_LIBS})
     target_compile_definitions(pam_linuxcampam_it PRIVATE
         LINUXCAMPAM_TEST_PAM_DIR="${PAM_IT_DIR}"
         LINUXCAMPAM_TEST_SOCKET_PATH="${PAM_IT_DIR}/socket"
-        LINUXCAMPAM_TEST_CONFIG_PATH="${PAM_IT_DIR}/config.ini")
+        LINUXCAMPAM_TEST_CONFIG_PATH="${PAM_IT_DIR}/config.ini"
+        LINUXCAMPAM_TEST_LOGIND_LIBRARY="${PAM_IT_DIR}/modules/fake_logind.so")
 
     add_library(pam_fake_kwallet MODULE tests/pam_it/pam_fake_kwallet.cpp)
     add_library(pam_fake_unix MODULE tests/pam_it/pam_fake_unix.cpp)
-    set_target_properties(pam_linuxcampam_it pam_fake_kwallet pam_fake_unix
+    # Answers for the PAM module in place of libsystemd, see fake_logind.cpp.
+    add_library(fake_logind MODULE tests/pam_it/fake_logind.cpp)
+    set_target_properties(pam_linuxcampam_it pam_fake_kwallet pam_fake_unix fake_logind
         PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY ${PAM_IT_DIR}/modules)
     set_target_properties(pam_fake_kwallet PROPERTIES OUTPUT_NAME pam_kwallet5)
     target_link_libraries(pam_fake_kwallet PRIVATE ${PAM_LIBRARY})
@@ -346,7 +367,7 @@ if(TARGET gtest)
     target_compile_definitions(pam_integration_tests PRIVATE
         PAM_IT_DIR="${PAM_IT_DIR}")
     add_dependencies(pam_integration_tests
-        pam_linuxcampam_it pam_fake_kwallet pam_fake_unix)
+        pam_linuxcampam_it pam_fake_kwallet pam_fake_unix fake_logind)
     add_test(NAME PamIntegration COMMAND pam_integration_tests)
 endif()
 
@@ -392,6 +413,12 @@ install(FILES ${CMAKE_BINARY_DIR}/linuxcampam.service
 install(PROGRAMS ${CMAKE_SOURCE_DIR}/scripts/setup_config.sh
     DESTINATION bin
     RENAME linuxcampam-setup-config
+)
+
+# The IR emitter installer that linuxcampam-setup-config offers to run. The
+# destination is the fixed directory that the script looks in, for every prefix.
+install(PROGRAMS ${CMAKE_SOURCE_DIR}/scripts/install_ir_emitter.sh
+    DESTINATION /usr/share/linuxcampam
 )
 
 install(PROGRAMS ${CMAKE_SOURCE_DIR}/scripts/detect_opencl.sh

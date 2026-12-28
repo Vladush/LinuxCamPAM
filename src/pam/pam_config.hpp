@@ -14,6 +14,7 @@
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 enum class KdeLockscreenMode : std::uint8_t { Auto, SingleEnter, Legacy };
@@ -64,12 +65,21 @@ inline void process_pam_config_line(std::string_view line,
   config_parser::parse_ini_line(line, state.current_section, state.data);
 }
 
-[[nodiscard]] inline PamConfig resolve_pam_config(const PamConfigState &state) {
+// asked: when given, receives every name that is looked up, as "Section.key".
+[[nodiscard]] inline PamConfig
+resolve_pam_config(const PamConfigState &state,
+                   std::vector<std::string> *asked = nullptr) {
   PamConfig config;
 
   // Match daemon precedence: [Security] > [Auth] > [General].
   auto get_value = [&](const std::string &key) -> std::optional<std::string> {
     for (const char *section : {"Security", "Auth", "General", ""}) {
+      if (asked != nullptr) {
+        std::string name = section;
+        if (!name.empty()) name += '.';
+        name += key;
+        asked->push_back(std::move(name));
+      }
       auto sec_it = state.data.find(section);
       if (sec_it == state.data.end()) continue;
       auto kv_it = sec_it->second.find(key);
@@ -154,6 +164,15 @@ inline void process_pam_config_line(std::string_view line,
   return config;
 }
 
+// The settings that the PAM module reads. They come from the code that reads
+// them, so this list cannot get out of date. The daemon needs it to find the
+// settings that nothing reads.
+[[nodiscard]] inline std::vector<std::string> pam_setting_names() {
+  std::vector<std::string> names;
+  (void)resolve_pam_config(PamConfigState{}, &names);
+  return names;
+}
+
 // Avoid iostream in the PIC PAM module; read through a checked descriptor.
 [[nodiscard]] inline PamConfig load_pam_config(const char *path) {
   PamConfigState state;
@@ -167,6 +186,15 @@ inline void process_pam_config_line(std::string_view line,
   if (!fd.isValid()) {
     if (errno == ENOENT) {
       return resolve_pam_config(state);
+    }
+    if (errno == EACCES) {
+      // Screen lockers run this module as the user. Defaults are not used here:
+      // they could be weaker than what the file says.
+      std::string message = "Cannot read ";
+      message += path;
+      message += " as this user. The file must have mode 0644 and its"
+                 " directory mode 0755";
+      throw std::invalid_argument(message);
     }
     throw std::invalid_argument("Cannot open PAM configuration");
   }

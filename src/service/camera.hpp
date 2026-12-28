@@ -78,12 +78,19 @@ public:
     }
   }
 
+  // A read that fails after this time or later ends the reads of the capture.
+  void setReadStallMs(int stall_ms) {
+    if (stall_ms > 0) {
+      read_stall_ms_ = stall_ms;
+    }
+  }
+
   // False for the verification worker: the emitter then stays in the process
   // group of the worker, so the supervisor, which kills that group at the
   // deadline, also ends a hanging emitter. True (the default) gives the
   // emitter a group of its own.
   // Limit of false: when the emitter runs into its own timeout first (only
-  // with a verification deadline above that timeout), the emitter process
+  // with a deadline above that timeout, as enrollment has), the emitter process
   // alone is killed. Processes that it started stay until the supervisor
   // next stops the worker.
   void setIrEmitterOwnProcessGroup(bool own_group) {
@@ -97,6 +104,7 @@ private:
   bool is_ir_camera = false;
   bool supports_manual_exposure_ = false;
   int ir_emitter_timeout_ms_ = linuxcampam::IR_EMITTER_TRIGGER_TIMEOUT_MS;
+  int read_stall_ms_ = linuxcampam::CAMERA_READ_STALL_MS;
   bool ir_emitter_own_process_group_ = true;
   SessionFactory session_factory_;
   DeviceResolver device_resolver_;

@@ -4,6 +4,7 @@
 #include "utils.hpp"
 #include "../common/config_parser.hpp"
 #include "../common/device_validator.hpp"
+#include "../pam/pam_config.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,11 +12,13 @@
 #include <fcntl.h>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <unordered_map>
+#include <utility>
 
 namespace fs = std::filesystem;
 
@@ -63,10 +66,35 @@ constexpr int kMaxConfidence = 100;
   });
 }
 
+// The settings of the file as "Section.key". A lookup takes the name off the
+// list of unused ones, so the code that reads the settings is itself the list
+// of the known names.
+struct IniSettings {
+  std::map<std::string, std::string, config_parser::NameLess> values;
+  std::set<std::string, config_parser::NameLess> unused;
+
+  [[nodiscard]] bool count(const std::string &name) {
+    unused.erase(name);
+    return values.find(name) != values.end();
+  }
+
+  [[nodiscard]] const std::string &at(const std::string &name) const {
+    return values.at(name);
+  }
+
+  // True when the file has at least one setting in this section.
+  [[nodiscard]] bool has_section(const std::string &section) const {
+    std::string prefix = config_parser::to_lower(section);
+    prefix += '.';
+    const auto first = values.lower_bound(prefix);
+    return first != values.end() &&
+           config_parser::to_lower(first->first).rfind(prefix, 0) == 0;
+  }
+};
+
 // Helper to parse INI stream
-std::unordered_map<std::string, std::string>
-parse_ini_stream(std::istream &input) {
-  std::unordered_map<std::string, std::string> result;
+IniSettings parse_ini_stream(std::istream &input) {
+  IniSettings result;
   std::string line, current_section;
   config_parser::IniData data;
   size_t line_number = 0;
@@ -85,7 +113,8 @@ parse_ini_stream(std::istream &input) {
       std::string full_key = section;
       if (!full_key.empty()) full_key += '.';
       full_key += k;
-      result[full_key] = v;
+      result.unused.insert(full_key);
+      result.values[full_key] = v;
     }
   }
   return result;
@@ -354,6 +383,14 @@ void Configuration::parse_ini_into_self(
       if (!isSafeCameraId(id)) {
         throw std::invalid_argument("Invalid camera id: " + id);
       }
+      if (!ini.has_section("Camera." + id)) {
+        std::string msg = "Camera ";
+        msg += id;
+        msg += " is in [Cameras] names but has no settings in a section [Camera.";
+        msg += id;
+        msg += ']';
+        throw std::invalid_argument(msg);
+      }
       CameraDefinition def;
       def.id = id;
       std::string path_str = get("Camera." + id + ".path", "/dev/video0");
@@ -422,36 +459,27 @@ void Configuration::parse_ini_into_self(
       }
     } else {
       // Full auto detect
-      std::vector<std::pair<std::string, std::string>> detected;
-      if (backend) {
-        detected = linuxcampam::enumerateCameras(*backend);
-      } else {
-        detected = linuxcampam::enumerateCameras();
+      cameras_auto_detected = true;
+      // Read only here: with cameras named above they have no effect, and the
+      // warning for a setting that is not used says so.
+      preferred_camera_ir = get("Hardware.preferred_camera_ir", "");
+      if (!preferred_camera_ir.empty() &&
+          !linuxcampam::isValidCameraPath(preferred_camera_ir)) {
+        throw std::invalid_argument("Invalid camera device path for Hardware.preferred_camera_ir: " + preferred_camera_ir);
       }
-
-      if (!detected.empty()) {
-        std::string ir_p, rgb_p;
-        for (auto &[device_path, type] : detected) {
-          if (type == "ir" && ir_p.empty())
-            ir_p = device_path;
-          else if ((type == "rgb" || type == "generic") && rgb_p.empty())
-            rgb_p = device_path;
-        }
-        if (!ir_p.empty() && !rgb_p.empty()) {
-          camera_defs.push_back({"ir", ir_p, "ir", 0, true});
-          camera_defs.push_back(
-              {"rgb", rgb_p, "rgb", linuxcampam::CAMERA_RGB_WEIGHT, false});
-        } else if (!rgb_p.empty()) {
-          camera_defs.push_back({"rgb", rgb_p, "rgb", 0, true});
-        } else if (!ir_p.empty()) {
-          camera_defs.push_back({"ir", ir_p, "ir", 0, true});
-        } else {
-          camera_defs.push_back(
-              {"cam0", detected.front().first, "generic", 0, true});
-        }
-      } else {
-        log_warn("No cameras detected during config load.");
+      preferred_camera_rgb = get("Hardware.preferred_camera_rgb", "");
+      if (!preferred_camera_rgb.empty() &&
+          !linuxcampam::isValidCameraPath(preferred_camera_rgb)) {
+        throw std::invalid_argument("Invalid camera device path for Hardware.preferred_camera_rgb: " + preferred_camera_rgb);
       }
+      preferred_camera_strict =
+          get_bool("Hardware.preferred_camera_strict", "false");
+      // The option protects only a type that has a preferred camera.
+      if (preferred_camera_strict && preferred_camera_ir.empty()) {
+        log_warn("preferred_camera_strict is on without preferred_camera_ir: "
+                 "any IR camera is accepted.");
+      }
+      detectCameras(backend);
     }
   }
 
@@ -539,6 +567,90 @@ void Configuration::parse_ini_into_self(
 
   gpu_flush = get_bool("Performance.gpu_flush", "true");
   gpu_throttle_ms = get_int("Performance.gpu_throttle_ms", "20", 0);
+
+  // The PAM module reads other settings of the same file. What is left has no
+  // effect. The caller reports it: not here, because every verification worker
+  // loads the file again.
+  for (const auto &name : pam_setting_names()) {
+    ini.unused.erase(name);
+  }
+  unused_settings.assign(ini.unused.begin(), ini.unused.end());
+}
+
+void Configuration::detectCameras(const linuxcampam::ICameraBackend *backend) {
+  camera_defs.clear();
+
+  std::vector<std::pair<std::string, std::string>> detected;
+  if (backend) {
+    detected = linuxcampam::enumerateCameras(*backend);
+  } else {
+    detected = linuxcampam::enumerateCameras();
+  }
+  if (detected.empty()) {
+    log_warn("No cameras detected.");
+    return;
+  }
+
+  // The device of a preferred camera, if the search found it with the type
+  // that it is preferred for. A name from udev is a link to the device. So a
+  // preference can only choose among cameras that the search would accept.
+  const auto preferred = [&detected, strict = preferred_camera_strict](
+                             const std::string &wish,
+                             bool colour) -> std::string {
+    if (wish.empty()) {
+      return {};
+    }
+    std::string device;
+    if (const auto resolved = linuxcampam::resolveCameraPath(wish)) {
+      device = resolved->canonical_path;
+    }
+    const bool found = std::any_of(
+        detected.begin(), detected.end(), [&](const auto &camera) {
+          const bool right_type =
+              colour ? camera.second != "ir" : camera.second == "ir";
+          return right_type && camera.first == device;
+        });
+    if (!found) {
+      std::string msg = "The preferred camera ";
+      msg += wish;
+      msg += colour ? " was not found as a colour camera."
+                    : " was not found as an IR camera.";
+      msg += strict ? " No other camera of this type is used "
+                      "(preferred_camera_strict)."
+                    : " The search picks one.";
+      log_warn(msg);
+      return {};
+    }
+    return device;
+  };
+
+  std::string ir_p = preferred(preferred_camera_ir, false);
+  std::string rgb_p = preferred(preferred_camera_rgb, true);
+  // With preferred_camera_strict nothing stands in for a preferred camera that
+  // was not found. The type then has no camera, as if none were connected, and
+  // the checks for a missing camera apply.
+  const bool search_ir =
+      !(preferred_camera_strict && !preferred_camera_ir.empty());
+  const bool search_rgb =
+      !(preferred_camera_strict && !preferred_camera_rgb.empty());
+  for (const auto &[device_path, type] : detected) {
+    if (type == "ir" && search_ir && ir_p.empty())
+      ir_p = device_path;
+    else if ((type == "rgb" || type == "generic") && search_rgb &&
+             rgb_p.empty())
+      rgb_p = device_path;
+  }
+  if (!ir_p.empty() && !rgb_p.empty()) {
+    camera_defs.push_back({"ir", ir_p, "ir", 0, true});
+    camera_defs.push_back(
+        {"rgb", rgb_p, "rgb", linuxcampam::CAMERA_RGB_WEIGHT, false});
+  } else if (!rgb_p.empty()) {
+    camera_defs.push_back({"rgb", rgb_p, "rgb", 0, true});
+  } else if (!ir_p.empty()) {
+    camera_defs.push_back({"ir", ir_p, "ir", 0, true});
+  }
+  // Otherwise the strict option left a type without its preferred camera, and
+  // no other camera is taken in its place: the list stays empty.
 }
 
 std::string Configuration::toString() const {

@@ -31,7 +31,7 @@ jobs:
     name: Download Models
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Download models
         run: ./scripts/download_models.sh
@@ -42,7 +42,7 @@ jobs:
           test -s models/face_recognition_sface_2021dec.onnx
 
       - name: Upload models artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ai-models
           path: models/*.onnx
@@ -52,11 +52,11 @@ jobs:
     name: Download OpenCV Source
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Cache OpenCV source archive
         id: cache-opencv-source
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: opencv-source/opencv-4.12.0.zip
           key: opencv-source-4.12.0-fa3faf7581f1fa943c9e670cf57dd6ba1c5b4178f363a188a2c8bff1eb28b7e4
@@ -67,7 +67,7 @@ jobs:
           OPENCV_DOWNLOAD_ARCHIVE="$PWD/opencv-source/opencv-4.12.0.zip" ./scripts/build_opencv.sh
 
       - name: Upload OpenCV source artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: opencv-source
           path: opencv-source/opencv-4.12.0.zip
@@ -79,7 +79,7 @@ jobs:
     needs: [download-models, download-opencv-source]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install dependencies
         run: |
@@ -91,14 +91,14 @@ jobs:
 
       - name: Cache OpenCV Static
         id: cache-opencv
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: opencv_static
           key: ${{ runner.os }}-${{ runner.arch }}-opencv-4.12.0-static-asan-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Retrieve OpenCV source
         if: steps.cache-opencv.outputs.cache-hit != 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: opencv-source
           path: ${{ runner.temp }}/opencv-source
@@ -112,7 +112,7 @@ jobs:
           OPENCV_SOURCE_DIR="${{ runner.temp }}/opencv-source/opencv-4.12.0" ./scripts/build_opencv.sh
 
       - name: Retrieve models
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ai-models
           path: models
@@ -140,7 +140,7 @@ jobs:
     needs: [download-models, download-opencv-source]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install dependencies
         run: |
@@ -152,14 +152,14 @@ jobs:
 
       - name: Cache OpenCV Static
         id: cache-opencv
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: opencv_static
           key: clang-amd64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Retrieve OpenCV source
         if: steps.cache-opencv.outputs.cache-hit != 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: opencv-source
           path: ${{ runner.temp }}/opencv-source
@@ -177,7 +177,7 @@ jobs:
           OPENCV_SOURCE_DIR="${{ runner.temp }}/opencv-source/opencv-4.12.0" ./scripts/build_opencv.sh
 
       - name: Retrieve models
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ai-models
           path: models
@@ -210,57 +210,57 @@ jobs:
       matrix:
         include:
           - distro: ubuntu
-            build_image: ubuntu:22.04
+            build_image: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
             arch: amd64
             platform: linux/amd64
             runner: ubuntu-24.04
             use_qemu: false
-            test_images: "ubuntu:22.04 ubuntu:24.04 ubuntu:26.04"
+            test_images: "ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd"
             make_jobs: ""
             validate_cpack: true
           - distro: ubuntu
-            build_image: ubuntu:22.04
+            build_image: ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
             arch: arm64
             platform: linux/arm64
             runner: ubuntu-24.04-arm
             use_qemu: false
-            test_images: "ubuntu:22.04 ubuntu:24.04 ubuntu:26.04"
+            test_images: "ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd"
             make_jobs: ""
             validate_cpack: false
           - distro: debian
-            build_image: debian:bookworm
+            build_image: debian:bookworm@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6
             arch: amd64
             platform: linux/amd64
             runner: ubuntu-24.04
             use_qemu: false
-            test_images: "debian:bookworm debian:trixie"
+            test_images: "debian:bookworm@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6 debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c"
             make_jobs: ""
             validate_cpack: true
           - distro: debian
-            build_image: debian:bookworm
+            build_image: debian:bookworm@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6
             arch: arm64
             platform: linux/arm64
             runner: ubuntu-24.04-arm
             use_qemu: false
-            test_images: "debian:bookworm debian:trixie"
+            test_images: "debian:bookworm@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6 debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c"
             make_jobs: ""
             validate_cpack: false
           - distro: debian
-            build_image: debian:bookworm
+            build_image: debian:bookworm@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6
             arch: i386
             platform: linux/386
             runner: ubuntu-24.04
             use_qemu: true
-            test_images: "debian:bookworm debian:trixie"
+            test_images: "debian:bookworm@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6 debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c"
             make_jobs: "2"
             validate_cpack: false
           - distro: debian
-            build_image: debian:trixie
+            build_image: debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
             arch: riscv64
             platform: linux/riscv64
             runner: ubuntu-24.04
             use_qemu: true
-            test_images: "debian:trixie"
+            test_images: "debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c"
             make_jobs: "2"
             validate_cpack: false
     uses: ./.github/workflows/pkg-deb.yml
@@ -333,7 +333,7 @@ jobs:
     needs: [download-models, download-opencv-source]
     runs-on: ubuntu-latest
     container:
-      image: archlinux:base-devel
+      image: archlinux:base-devel@sha256:754e5935939a70ad97ee24578ecab61bd0d04575d9d6ad0a4063bda57c825d36
     defaults:
       run:
         shell: bash
@@ -341,24 +341,24 @@ jobs:
       - name: Update Arch and install Git
         run: pacman -Syu --noconfirm git
 
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
 
       - name: Retrieve models
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ai-models
           path: arch
 
       - name: Retrieve OpenCV source
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: opencv-source
           path: arch
 
       - name: Cache ccache
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: .ccache
           key: arch-x86_64-ccache-${{ hashFiles('scripts/build_opencv.sh', 'arch/PKGBUILD') }}-${{ github.sha }}
@@ -392,7 +392,7 @@ jobs:
           TEST_IN_DOCKER=1 ctest --test-dir arch/src/LinuxCamPAM/build --output-on-failure
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linuxcampam-pkg-arch-x86_64
           path: arch/*.pkg.tar.zst
@@ -404,15 +404,15 @@ jobs:
     needs: build-arch-linux
     runs-on: ubuntu-latest
     container:
-      image: archlinux:base
+      image: archlinux:base@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Retrieve package
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: linuxcampam-pkg-arch-x86_64
           path: arch-packages
@@ -468,7 +468,7 @@ jobs:
 
       - name: Download release artifacts
         if: steps.verify.outputs.publish == 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: linuxcampam-pkg-*
           path: release-assets
@@ -482,7 +482,7 @@ jobs:
 
       - name: Create GitHub Release
         if: steps.verify.outputs.publish == 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ github.ref_name }}
           files: |

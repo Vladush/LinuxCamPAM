@@ -14,6 +14,10 @@ namespace linuxcampam::cli {
   return reply == "LABEL_SET";
 }
 
+[[nodiscard]] inline bool capture_discarded(std::string_view reply) {
+  return reply == "DISCARDED";
+}
+
 [[nodiscard]] inline bool train_succeeded(std::string_view reply) {
   return reply == "TRAIN_SUCCESS";
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -13,7 +14,25 @@
 
 namespace config_parser {
 
-using IniData = std::map<std::string, std::map<std::string, std::string>>;
+// ASCII only, so the locale of the program that loads the PAM module does not
+// matter.
+inline std::string to_lower(std::string_view text) {
+  std::string lower(text);
+  std::transform(lower.begin(), lower.end(), lower.begin(), [](char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+  });
+  return lower;
+}
+
+// Section and key names are the same name in upper and lower case.
+struct NameLess {
+  bool operator()(std::string_view lhs, std::string_view rhs) const {
+    return to_lower(lhs) < to_lower(rhs);
+  }
+};
+
+using IniData =
+    std::map<std::string, std::map<std::string, std::string, NameLess>, NameLess>;
 
 inline std::string_view trim(std::string_view s) {
   auto start = s.find_first_not_of(" \t\r\n");
@@ -22,11 +41,14 @@ inline std::string_view trim(std::string_view s) {
   return s.substr(start, end - start + 1);
 }
 
+// Removes the double quotes around a value. A value of several words, such as
+// "/opt/my locker" --color "#000000", keeps its quotes: the first and the last
+// one do not belong together there.
 inline std::string_view unquote(std::string_view s) {
-  if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
-    return s.substr(1, s.size() - 2);
-  }
-  return s;
+  if (s.size() < 2 || s.front() != '"' || s.back() != '"') return s;
+  const size_t after = s.find('"', 1) + 1;
+  if (after < s.size() && (s.at(after) == ' ' || s.at(after) == '\t')) return s;
+  return s.substr(1, s.size() - 2);
 }
 
 inline std::vector<std::string> split_trimmed(std::string_view input, char delimiter = ',') {
@@ -41,19 +63,29 @@ inline std::vector<std::string> split_trimmed(std::string_view input, char delim
   return result;
 }
 
+// Cuts off the comment. A ';' or '#' inside quotes belongs to the value. A
+// single quote opens only at the start of a word: the one in "it's" is an
+// ordinary character.
 inline std::string_view strip_comments_and_trim(std::string_view sv) {
-  bool in_quotes = false;
+  constexpr std::string_view kBeforeWord = " \t=";
+  char open_quote = '\0';
+  char previous = '\0';
   size_t end_idx = sv.size();
   for (size_t i = 0; i < sv.size(); ++i) {
     const char c = sv.at(i);
-    if (c == '"') {
-      in_quotes = !in_quotes;
-    } else if (!in_quotes && (c == ';' || c == '#')) {
+    if (open_quote != '\0') {
+      if (c == open_quote) open_quote = '\0';
+    } else if (c == '"' ||
+               (c == '\'' &&
+                kBeforeWord.find(previous) != std::string_view::npos)) {
+      open_quote = c;
+    } else if (c == ';' || c == '#') {
       end_idx = i;
       break;
     }
+    previous = c;
   }
-  if (in_quotes) throw std::invalid_argument("Unterminated quoted value");
+  if (open_quote != '\0') throw std::invalid_argument("Unterminated quoted value");
   return trim(sv.substr(0, end_idx));
 }
 

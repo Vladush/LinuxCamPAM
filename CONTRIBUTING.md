@@ -41,9 +41,29 @@ make
 ./linuxcampam_tests
 ```
 
+### Git pre-push hook
+
+The hook in `scripts/hooks/pre-push` stops a direct push to `master`. CMake does not install it by default. To install it into your checkout, run:
+
+```bash
+cmake -B build -DINSTALL_GIT_HOOKS=ON
+```
+
+CMake never replaces a hook that differs from this one. It prints a warning instead. Merge the two by hand, or remove your hook and configure again. Nothing is installed when `core.hooksPath` is set.
+
 ### System Architecture
 
 Before diving into the code, we recommend reading the **[Architecture Documentation](docs/ARCHITECTURE.md)**. It contains diagrams showing how the PAM module, Daemon, and AI Engine interact, along with a "Source Code Map" to help you navigate the files.
+
+## CI action pins
+
+The workflows name each action by its full commit SHA. The comment after the SHA names the tag. Dependabot opens a pull request when an action has a new version (see `.github/dependabot.yml`). Pin a new action the same way. This command shows the SHA of a tag:
+
+```bash
+gh api repos/<owner>/<repo>/git/ref/tags/<tag>
+```
+
+If the answer has the type `tag`, run `gh api repos/<owner>/<repo>/git/tags/<sha>` and use the commit SHA from that answer. Container images in the workflows are pinned by SHA-256 digest (`<image>:<tag>@sha256:<digest>`).
 
 ## Security
 

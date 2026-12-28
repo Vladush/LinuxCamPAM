@@ -49,6 +49,17 @@ public:
 
   AuthPolicy policy = AuthPolicy::ADAPTIVE;
   std::vector<CameraDefinition> camera_defs{};
+  // True when the configuration names no camera and camera_defs is what a
+  // search found. A camera that is absent is not in the list then.
+  bool cameras_auto_detected = false;
+  // Cameras that the search takes first when it finds several of a type. They
+  // do not name the cameras: the search and its checks go on, and a preferred
+  // camera that is absent or of the other type is not used.
+  std::string preferred_camera_ir{};
+  std::string preferred_camera_rgb{};
+  // With this, no other camera stands in for a preferred camera that the
+  // search did not find: the type is then without a camera.
+  bool preferred_camera_strict = false;
 
   bool save_success = false;
   bool save_fail = false;
@@ -87,11 +98,17 @@ public:
   bool gpu_flush = true;
   int gpu_throttle_ms = DEFAULT_GPU_THROTTLE_MS;
 
+  // Settings of the file that neither the daemon nor the PAM module reads, as
+  // "Section.key": a misspelled name, or one that another setting replaces.
+  std::vector<std::string> unused_settings{};
+
   // Methods
   [[nodiscard]] bool load(const std::filesystem::path &config_path,
                           const linuxcampam::ICameraBackend *backend = nullptr);
   [[nodiscard]] bool load(std::istream &input,
                           const linuxcampam::ICameraBackend *backend = nullptr);
+  // Searches for cameras and replaces camera_defs with the result.
+  void detectCameras(const linuxcampam::ICameraBackend *backend = nullptr);
   [[nodiscard]] std::string toString() const;
 
 private:

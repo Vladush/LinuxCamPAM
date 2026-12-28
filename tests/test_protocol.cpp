@@ -1,13 +1,25 @@
 #include "ipc_protocol.hpp"
 #include "../src/cli/cli_result.hpp"
+#include "../src/cli/label_capture.hpp"
+#include "../src/common/resources.hpp"
+
+#include <csignal>
+#include <functional>
+#include <sstream>
+#include <streambuf>
+#include <vector>
 
 #include <arpa/inet.h>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 using namespace linuxcampam::protocol;
@@ -103,6 +115,100 @@ TEST(CliResultTest, OnlyExactSuccessRepliesCount) {
   EXPECT_FALSE(remove_succeeded("ERROR Permission Denied"));
 }
 
+// --- The label prompt of `linuxcampam add` ---
+
+namespace {
+// Stands in for the service and keeps what the CLI sends.
+struct FakeService {
+  std::vector<std::string> requests;
+  std::string label_reply = "LABEL_SET";
+
+  std::string operator()(const std::string &request) {
+    requests.push_back(request);
+    if (request.rfind("LIST_EMBEDDINGS ", 0) == 0) return "Labels: old";
+    if (request.rfind("SET_LABEL ", 0) == 0) return label_reply;
+    return "DISCARDED";
+  }
+};
+
+int runLabelPrompt(FakeService &service, const std::string &typed) {
+  std::istringstream in(typed);
+  std::ostringstream out;
+  std::ostringstream err;
+  const volatile std::sig_atomic_t interrupted = 0;
+  return linuxcampam::cli::label_capture("alice", in, out, err,
+                                         std::ref(service), interrupted);
+}
+
+// A terminal at which Ctrl-C is pressed while the label is read.
+class InterruptedInput : public std::streambuf {
+public:
+  volatile std::sig_atomic_t interrupted = 0;
+
+protected:
+  int_type underflow() override {
+    interrupted = 1;
+    return traits_type::eof();
+  }
+};
+
+const std::vector<std::string> kListedAndDiscarded = {"LIST_EMBEDDINGS alice",
+                                                      "DISCARD_PENDING alice"};
+} // namespace
+
+TEST(LabelCaptureTest, ASavedCaptureIsNotDiscarded) {
+  FakeService service;
+  EXPECT_EQ(runLabelPrompt(service, "desk\n"), 0);
+  EXPECT_EQ(service.requests,
+            (std::vector<std::string>{"LIST_EMBEDDINGS alice",
+                                      "SET_LABEL alice desk"}));
+}
+
+TEST(LabelCaptureTest, DecliningTheOverwriteDiscardsTheCapture) {
+  FakeService service;
+  EXPECT_EQ(runLabelPrompt(service, "old\nn\n"), 0);
+  EXPECT_EQ(service.requests, kListedAndDiscarded);
+}
+
+TEST(LabelCaptureTest, ALabelThatCannotBeSavedDiscardsTheCapture) {
+  FakeService service;
+  service.label_reply = "LABEL_FAIL";
+  EXPECT_EQ(runLabelPrompt(service, "desk\n"), 1);
+  EXPECT_EQ(service.requests,
+            (std::vector<std::string>{"LIST_EMBEDDINGS alice",
+                                      "SET_LABEL alice desk",
+                                      "DISCARD_PENDING alice"}));
+}
+
+TEST(LabelCaptureTest, EndOfInputAfterARefusedLabelDiscardsTheCapture) {
+  FakeService service;
+  EXPECT_EQ(runLabelPrompt(service, "bad label\n"), 1);
+  EXPECT_EQ(service.requests, kListedAndDiscarded);
+}
+
+TEST(LabelCaptureTest, CtrlCAtThePromptDiscardsAndSavesNothing) {
+  FakeService service;
+  InterruptedInput terminal;
+  std::istream in(&terminal);
+  std::ostringstream out;
+  std::ostringstream err;
+  EXPECT_EQ(linuxcampam::cli::label_capture("alice", in, out, err,
+                                            std::ref(service),
+                                            terminal.interrupted),
+            linuxcampam::cli::kExitInterrupted);
+  // Not taken for the end of the input, which would save "default".
+  EXPECT_EQ(service.requests, kListedAndDiscarded);
+}
+
+TEST(LabelCaptureTest, CtrlCIsNotedAndDoesNotRestartARead) {
+  const linuxcampam::cli::InterruptCatcher catcher;
+  struct sigaction current {};
+  ASSERT_EQ(sigaction(SIGINT, nullptr, &current), 0);
+  EXPECT_EQ(current.sa_flags & SA_RESTART, 0);
+  ASSERT_EQ(std::raise(SIGINT), 0);
+  EXPECT_EQ(static_cast<int>(linuxcampam::cli::interrupted_flag), 1);
+}
+
 TEST(CliResultTest, TestCommandNeedsHardwareAndAuthentication) {
   using namespace linuxcampam::cli;
   EXPECT_TRUE(test_succeeded("HW_OK"));
@@ -179,6 +285,110 @@ TEST(ProtocolTest, FrameOfThisVersionPasses) {
   EXPECT_EQ(received, payload);
   (void)close(fds.at(0));
   (void)close(fds.at(1));
+}
+
+namespace {
+// For calls that must end at once. Long, because some builds run the tests
+// under an emulator.
+constexpr int kReadyTimeoutMs = 10000;
+constexpr int kDeadlineMs = 100;
+
+struct SocketPair {
+  linuxcampam::FileDescriptor sender;
+  linuxcampam::FileDescriptor receiver;
+};
+
+SocketPair makeSocketPair() {
+  std::array<int, 2> fds{-1, -1};
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds.data()) != 0) {
+    return {};
+  }
+  return {linuxcampam::FileDescriptor(fds.at(0)),
+          linuxcampam::FileDescriptor(fds.at(1))};
+}
+
+// The header of a frame whose payload has this length.
+std::string headerFor(uint32_t length) {
+  std::string header(kHeaderSize, '\0');
+  header.at(0) = static_cast<char>(PROTOCOL_VERSION);
+  const uint32_t length_net = htonl(length);
+  std::memcpy(header.data() + 1, &length_net, sizeof(length_net));
+  return header;
+}
+} // namespace
+
+TEST(ProtocolTest, FrameOverTheSizeLimitIsRefusedByItsHeader) {
+  EXPECT_EQ(checkFrame(headerFor(kMaxFrameSize)).state, FrameState::Incomplete);
+  const std::string header = headerFor(kMaxFrameSize + 1U);
+  EXPECT_EQ(checkFrame(header).state, FrameState::TooLong);
+
+  const SocketPair sockets = makeSocketPair();
+  ASSERT_TRUE(sockets.sender.isValid());
+  ASSERT_EQ(send(sockets.sender.get(), header.data(), header.size(), MSG_NOSIGNAL),
+            static_cast<ssize_t>(header.size()));
+  // No payload follows. The header alone must end the call.
+  std::string received = "unchanged";
+  errno = 0;
+  EXPECT_FALSE(recv_message(sockets.receiver.get(), received, kReadyTimeoutMs));
+  EXPECT_EQ(errno, EMSGSIZE);
+  EXPECT_EQ(received, "unchanged");
+}
+
+TEST(ProtocolTest, MessageOverTheSizeLimitIsNotSent) {
+  const SocketPair sockets = makeSocketPair();
+  ASSERT_TRUE(sockets.sender.isValid());
+  const std::string too_long(size_t{kMaxFrameSize} + 1U, 'a');
+  errno = 0;
+  EXPECT_FALSE(send_message(sockets.sender.get(), too_long, kReadyTimeoutMs));
+  EXPECT_EQ(errno, EMSGSIZE);
+  // Not even the header went out.
+  char byte = 0;
+  EXPECT_EQ(recv(sockets.receiver.get(), &byte, 1, MSG_DONTWAIT), -1);
+}
+
+TEST(ProtocolTest, ReceiverStopsAtItsDeadline) {
+  const SocketPair sockets = makeSocketPair();
+  ASSERT_TRUE(sockets.sender.isValid());
+  std::string received;
+  // Nothing arrives.
+  errno = 0;
+  EXPECT_FALSE(recv_message(sockets.receiver.get(), received, kDeadlineMs));
+  EXPECT_EQ(errno, ETIMEDOUT);
+
+  // The deadline is for the whole message. A sender that goes on with one
+  // byte at a time must not move it. This frame needs at least ten seconds.
+  constexpr uint32_t kPayloadSize = 2000;
+  constexpr auto kByteGap = std::chrono::milliseconds(5);
+  std::string frame = headerFor(kPayloadSize);
+  frame.append(kPayloadSize, 'a');
+  std::atomic<bool> stop{false};
+  std::thread slow_sender([&] {
+    for (size_t i = 0; i < frame.size() && !stop; ++i) {
+      (void)send(sockets.sender.get(), &frame.at(i), 1, MSG_NOSIGNAL);
+      std::this_thread::sleep_for(kByteGap);
+    }
+  });
+  errno = 0;
+  const bool complete =
+      recv_message(sockets.receiver.get(), received, kDeadlineMs);
+  const int error = errno;
+  stop = true;
+  slow_sender.join();
+  EXPECT_FALSE(complete);
+  EXPECT_EQ(error, ETIMEDOUT);
+}
+
+TEST(ProtocolTest, SenderStopsAtItsDeadlineWhenNobodyReads) {
+  const SocketPair sockets = makeSocketPair();
+  ASSERT_TRUE(sockets.sender.isValid());
+  const int small_buffer = 4096;
+  ASSERT_EQ(setsockopt(sockets.sender.get(), SOL_SOCKET, SO_SNDBUF,
+                       &small_buffer, sizeof(small_buffer)),
+            0);
+  const std::string message(kMaxFrameSize, 'a');
+  errno = 0;
+  EXPECT_FALSE(send_message(sockets.sender.get(), message, kDeadlineMs));
+  EXPECT_EQ(errno, ETIMEDOUT);
 }
 
 TEST(ProtocolTest, FrameIsCheckedPieceByPiece) {

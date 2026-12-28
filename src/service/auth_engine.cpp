@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <opencv2/core/ocl.hpp>
 #include <sstream>
 #include <stdexcept>
@@ -273,6 +274,33 @@ static std::optional<std::string> tryGetEntryLabel(const json &entry) {
   return it->get<std::string>();
 }
 
+static constexpr std::string_view kIrType = "ir";
+static constexpr std::string_view kRgbType = "rgb";
+static constexpr std::string_view kGenericType = "generic";
+
+// True when the profile ever got face data from a camera of this type. An
+// empty or malformed entry counts too: a user can remove own labels without
+// root, which leaves an empty list, and that must not end the need for the
+// camera.
+static bool profileUsedCamera(const json &profile, std::string_view type) {
+  std::string array_key = "embeddings_";
+  array_key += type;
+  std::string legacy_key = "embedding_";
+  legacy_key += type;
+  return profile.contains(array_key) || profile.contains(legacy_key);
+}
+
+// classifyAuthFailure() takes this as a capture failure: it starts a pause and
+// does not count toward the lockout.
+static std::string missingCameraReason(std::string_view type) {
+  const bool is_ir = type == kIrType;
+  std::string reason = is_ir ? "IR" : "RGB";
+  reason += " camera not found. Connect it. If it was removed for good, set ";
+  reason += is_ir ? "camera_path_rgb" : "camera_path_ir";
+  reason += " in config.ini and restart the service";
+  return reason;
+}
+
 inline void gpuSync(bool do_flush, int delay_ms) {
   if (!cv::ocl::useOpenCL()) {
     return;
@@ -316,10 +344,23 @@ void AuthEngine::setCameraFactory(CameraFactory factory) {
 }
 
 bool AuthEngine::init(const fs::path &config_path, bool preload_models) {
-  if (!config.load(config_path)) {
+  if (!config.load(config_path, camera_backend_)) {
     log_error("Failed to load config from " + config_path.string() +
               ". Refusing to start with invalid configuration.");
     return false;
+  }
+
+  // A strict preference says that this machine has the camera. So its type
+  // counts as seen from the start: while the camera is missing no face is
+  // enrolled, and the checks for a missing camera apply also to a user whose
+  // face data does not need it.
+  if (config.preferred_camera_strict) {
+    if (!config.preferred_camera_ir.empty()) {
+      seen_camera_types_.insert(std::string(kIrType));
+    }
+    if (!config.preferred_camera_rgb.empty()) {
+      seen_camera_types_.insert(std::string(kRgbType));
+    }
   }
 
   // Initialize last activity
@@ -380,7 +421,84 @@ void AuthEngine::initializeActiveCameras() {
           ac.cam = camera_factory_(def);
           return ac;
         });
+    if (config.cameras_auto_detected) {
+      std::transform(
+          active_cameras.begin(), active_cameras.end(),
+          std::inserter(seen_camera_types_, seen_camera_types_.end()),
+          [](const ActiveCamera &ac) { return ac.config.type; });
+    }
   }
+}
+
+void AuthEngine::redetectCameras() {
+  if (!config.cameras_auto_detected) {
+    return;
+  }
+  log_info("Searching for cameras again.");
+  config.detectCameras(camera_backend_);
+  active_cameras.clear();
+  initializeActiveCameras();
+}
+
+bool AuthEngine::hasActiveCamera(std::string_view type) const {
+  return std::any_of(
+      active_cameras.begin(), active_cameras.end(),
+      [&](const ActiveCamera &ac) { return ac.config.type == type; });
+}
+
+bool AuthEngine::activeCamerasChanged() const {
+  // The list holds device numbers, and after an unplug another camera can have
+  // the number of a preferred one. Only a search looks at the preferred names
+  // again, so the strict option asks for one before each request.
+  if (config.preferred_camera_strict) {
+    return true;
+  }
+  return std::any_of(
+      active_cameras.begin(), active_cameras.end(),
+      [&](const ActiveCamera &ac) {
+        const std::string found =
+            camera_backend_ != nullptr
+                ? linuxcampam::classifyCameraType(ac.config.path,
+                                                  *camera_backend_)
+                : linuxcampam::classifyCameraType(ac.config.path);
+        // The search takes a camera without a known colour format as RGB.
+        const bool same_kind =
+            found == ac.config.type ||
+            (ac.config.type == kRgbType && found == kGenericType);
+        return !same_kind;
+      });
+}
+
+std::string_view AuthEngine::missingSeenCamera() const {
+  const auto is_missing = [&](std::string_view type) {
+    return seen_camera_types_.count(type) != 0 && !hasActiveCamera(type);
+  };
+  if (is_missing(kIrType)) return kIrType;
+  if (is_missing(kRgbType)) return kRgbType;
+  return {};
+}
+
+std::vector<std::string> AuthEngine::faceDataTypes() const {
+  std::vector<std::string> types;
+  types.reserve(active_cameras.size() + seen_camera_types_.size());
+  std::transform(active_cameras.begin(), active_cameras.end(),
+                 std::back_inserter(types),
+                 [](const ActiveCamera &ac) { return ac.config.type; });
+  const auto add_missing = [&types](std::string_view type) {
+    if (std::find(types.begin(), types.end(), type) == types.end()) {
+      types.emplace_back(type);
+    }
+  };
+  // An automatic search leaves out a camera that is absent. Its face data
+  // must stay visible and removable all the same, also after a restart of the
+  // daemon without that camera.
+  if (config.cameras_auto_detected) {
+    add_missing(kIrType);
+    add_missing(kRgbType);
+  }
+  std::for_each(seen_camera_types_.begin(), seen_camera_types_.end(),
+                add_missing);
+  return types;
 }
 
 bool AuthEngine::loadModels() {
@@ -770,6 +888,44 @@ AuthResult AuthEngine::verifyUserCore(std::string_view username,
   }
   json j = std::move(*j_opt);
 
+  // An automatic search leaves out a camera that is absent. Without this check
+  // a machine with IR and RGB would be verified on RGB alone, which a photo
+  // can pass. A camera that the configuration names stays in the list, and its
+  // capture fails.
+  if (config.cameras_auto_detected) {
+    const auto is_missing = [&](std::string_view type) {
+      const bool needed = seen_camera_types_.count(type) != 0 ||
+                          profileUsedCamera(j, type);
+      return needed && !hasActiveCamera(type);
+    };
+    const auto missing_camera = [&]() -> std::string_view {
+      // One matching camera is enough for this policy by definition.
+      if (config.policy == Configuration::AuthPolicy::LENIENT_ANY) return {};
+      if (is_missing(kIrType)) return kIrType;
+      if (config.policy == Configuration::AuthPolicy::STRICT_ALL &&
+          is_missing(kRgbType)) {
+        return kRgbType;
+      }
+      return {};
+    };
+    // Search again when a camera is missing (it may be back by now, for
+    // example after a resume; this also holds for a camera that the policy
+    // does not need), and when a camera of the list is no longer a camera of
+    // the kind that was found: unplugged, or its device number now belongs to
+    // a camera of another kind. Without the last check a running worker would
+    // go on to use a colour camera on the number of the IR camera as "ir".
+    if (active_cameras.empty() || activeCamerasChanged() ||
+        !missingSeenCamera().empty() || !missing_camera().empty()) {
+      redetectCameras();
+    }
+    if (const std::string_view missing = missing_camera(); !missing.empty()) {
+      result.reason = missingCameraReason(missing);
+      log_warn("Verification of " + std::string(username) +
+               " refused: " + result.reason);
+      return result;
+    }
+  }
+
   int participants = 0;
   int successes = 0;
   int failures = 0;
@@ -1038,6 +1194,69 @@ AuthResult AuthEngine::verifyUserWithDetails(std::string_view username,
   return verifyAndLog(username, diagnostic);
 }
 
+std::string AuthEngine::makeWorkerRequest(std::string_view username,
+                                          bool diagnostic) const {
+  const json request = {{"user", username},
+                        {"diagnostic", diagnostic},
+                        {"log_level", static_cast<int>(Logger::getLevel())},
+                        {"seen_cameras", seen_camera_types_}};
+  return request.dump();
+}
+
+AuthResult AuthEngine::readWorkerReply(const std::string &reply) {
+  const json data = json::parse(reply);
+  if (data.contains("provider") && data.at("provider").is_string()) {
+    setWorkerProvider(data.at("provider").get<std::string>());
+  }
+  // Keep what this worker found: the next worker may start without it.
+  noteSeenCameras(data.at("seen_cameras").get<std::vector<std::string>>());
+  return {data.at("success").get<bool>(), data.at("reason").get<std::string>(),
+          data.at("score").get<float>()};
+}
+
+// What the worker does besides a verification, as the request names it.
+static constexpr std::string_view kEnrollJob = "enroll";
+static constexpr std::string_view kTrainJob = "train";
+static constexpr std::string_view kTrainNewJob = "train_new";
+static constexpr std::string_view kCameraTestJob = "test_cameras";
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+std::string AuthEngine::makeJobRequest(std::string_view job,
+                                       std::string_view username,
+                                       std::string_view label) const {
+  const json request = {{"job", job},
+                        {"user", username},
+                        {"label", label},
+                        {"log_level", static_cast<int>(Logger::getLevel())},
+                        {"seen_cameras", seen_camera_types_}};
+  // A label that is not valid UTF-8 must not throw here. No profile holds
+  // such a label, so the worker refuses the replacement text.
+  return request.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+AuthResult AuthEngine::runJob(std::string_view job, std::string_view username,
+                              std::string_view label) {
+  try {
+    if (job == kEnrollJob) {
+      const auto [success, message] = enrollUser(username);
+      return {success, message, 0.0f};
+    }
+    if (job == kTrainJob || job == kTrainNewJob) {
+      return {trainUser(username, label, job == kTrainNewJob), "", 0.0f};
+    }
+    if (job == kCameraTestJob) {
+      return {testCameraAndAuth(), "", 0.0f};
+    }
+  } catch (const std::exception &error) {
+    // For example a malformed profile. The worker itself can go on.
+    log_error("Worker request '" + std::string(job) +
+              "' failed: " + error.what());
+    return {false, "Internal error, see the log of the daemon", 0.0f};
+  }
+  return {false, "Unknown worker request", 0.0f};
+}
+
 AuthFailureKind classifyAuthFailure(const AuthResult &result) {
   if (result.success) {
     return AuthFailureKind::None;
@@ -1118,6 +1337,44 @@ static json &embeddingArray(json &data, const std::string &type) {
   return array;
 }
 
+// Drops every capture that waits for a label, also one of a camera type that no
+// camera has now. Returns whether there was one.
+static bool erasePendingCaptures(json &profile) {
+  static constexpr std::string_view kPendingPrefix = "_pending_";
+  if (!profile.is_object()) {
+    return false;
+  }
+  bool erased = false;
+  for (auto it = profile.begin(); it != profile.end();) {
+    if (it.key().rfind(kPendingPrefix, 0) == 0) {
+      it = profile.erase(it);
+      erased = true;
+    } else {
+      ++it;
+    }
+  }
+  return erased;
+}
+
+// The camera types that the profile holds face data for, configured or not.
+static std::set<std::string> storedDataTypes(const json &profile) {
+  static constexpr std::string_view kArrayPrefix = "embeddings_";
+  static constexpr std::string_view kLegacyPrefix = "embedding_";
+  std::set<std::string> types;
+  if (!profile.is_object()) {
+    return types;
+  }
+  for (auto it = profile.begin(); it != profile.end(); ++it) {
+    const std::string &key = it.key();
+    if (key.rfind(kArrayPrefix, 0) == 0) {
+      types.insert(key.substr(kArrayPrefix.size()));
+    } else if (key.rfind(kLegacyPrefix, 0) == 0) {
+      types.insert(key.substr(kLegacyPrefix.size()));
+    }
+  }
+  return types;
+}
+
 // Atomic write: stage to temp file, fsync, then rename.
 // mkostemp's O_EXCL prevents symlink/tempfile collisions.
 static std::string writeJsonAtomic(const fs::path &final_path,
@@ -1156,12 +1413,35 @@ static std::string writeJsonAtomic(const fs::path &final_path,
 
 std::pair<bool, std::string>
 AuthEngine::enrollUser(std::string_view username) {
-  if (!ensureModelsLoaded())
-    return {false, "Failed to load AI models."};
   if (!linuxcampam::isValidUsername(username)) {
     log_warn("Security Warn: Invalid username string: " +
              std::string(username));
     return {false, "Invalid username (security restriction)."};
+  }
+  if (job_runner_) {
+    const AuthResult result =
+        job_runner_(makeJobRequest(kEnrollJob, username, ""));
+    return {result.success, result.reason};
+  }
+  if (!ensureModelsLoaded())
+    return {false, "Failed to load AI models."};
+  // An IR camera that was not ready when the daemon started may be there now,
+  // a camera that was missing may be back, and a camera of the list may be
+  // gone.
+  if (config.cameras_auto_detected &&
+      (!hasActiveCamera(kIrType) || !missingSeenCamera().empty() ||
+       activeCamerasChanged())) {
+    redetectCameras();
+  }
+  // A camera that this machine has and that is absent now would get no face
+  // data. Without IR data the user is verified on the RGB camera alone after
+  // a restart of the daemon. Without RGB data every verification fails once
+  // the RGB camera is back.
+  if (config.cameras_auto_detected) {
+    if (const std::string_view missing = missingSeenCamera();
+        !missing.empty()) {
+      return {false, missingCameraReason(missing)};
+    }
   }
   if (active_cameras.empty()) {
     return {false, "No cameras configured; cannot enroll"};
@@ -1185,9 +1465,8 @@ AuthEngine::enrollUser(std::string_view username) {
     }
     j = json{{"username", username}, {"created", std::time(nullptr)}};
   }
-  for (const auto &ac : active_cameras) {
-    j.erase("_pending_" + ac.config.type);
-  }
+  // Also a capture of a camera that is absent now: setLabel() would store it.
+  erasePendingCaptures(j);
 
   log_info("Enrolling user " + std::string(username) + " across " +
                                   std::to_string(active_cameras.size()) +
@@ -1289,9 +1568,10 @@ bool AuthEngine::setLabel(std::string_view username,
   json j = std::move(*j_opt);
 
   bool updated = false;
-  for (auto &ac : active_cameras) {
-    std::string pending_key = "_pending_" + ac.config.type;
-    std::string emb_array_key = "embeddings_" + ac.config.type;
+  // Not only the cameras of the list: another add or train may have searched
+  // again while a camera was absent, after this capture was taken.
+  for (const std::string &type : faceDataTypes()) {
+    std::string pending_key = "_pending_" + type;
 
     if (j.contains(pending_key)) {
       auto embedding_data = j.at(pending_key);
@@ -1313,8 +1593,9 @@ bool AuthEngine::setLabel(std::string_view username,
         continue;
       }
 
-      (void)embeddingArray(j, ac.config.type);
+      (void)embeddingArray(j, type);
 
+      const std::string emb_array_key = "embeddings_" + type;
       auto &arr = j.at(emb_array_key);
       auto it = std::find_if(arr.begin(), arr.end(), [&](const json &entry) {
         return tryGetEntryLabel(entry) == label;
@@ -1355,6 +1636,27 @@ bool AuthEngine::setLabel(std::string_view username,
   return updated;
 }
 
+bool AuthEngine::discardPending(std::string_view username) {
+  if (!linuxcampam::isValidUsername(username))
+    return false;
+
+  fs::path user_file = config.users_dir / (std::string(username) + ".json");
+  auto j_opt = loadUserJsonSafe(user_file);
+  if (!j_opt)
+    return false;
+  json j = std::move(*j_opt);
+
+  if (!erasePendingCaptures(j))
+    return true; // Nothing is waiting.
+
+  if (auto err = writeJsonAtomic(user_file, j.dump(4, ' ', false, nlohmann::json::error_handler_t::replace)); !err.empty()) {
+    log_error("Failed to write user file: " + err);
+    return false;
+  }
+  log_info("Discarded the pending capture of " + std::string(username));
+  return true;
+}
+
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
 bool AuthEngine::trainUser(std::string_view username,
                            std::string_view label, bool create_new) {
@@ -1377,12 +1679,31 @@ bool AuthEngine::trainUser(std::string_view username,
   if (create_new && !linuxcampam::isValidLabel(effective_label)) {
     return false;
   }
+  if (job_runner_) {
+    const std::string_view job = create_new ? kTrainNewJob : kTrainJob;
+    return job_runner_(makeJobRequest(job, username, effective_label)).success;
+  }
 
   fs::path user_file = config.users_dir / (std::string(username) + ".json");
   auto j_opt = loadUserJsonSafe(user_file);
   if (!j_opt)
     return false;
   json j = std::move(*j_opt);
+
+  // As in enrollUser(): the cameras may have changed since the last search.
+  if (config.cameras_auto_detected &&
+      (!hasActiveCamera(kIrType) || !missingSeenCamera().empty() ||
+       activeCamerasChanged())) {
+    redetectCameras();
+  }
+  if (config.cameras_auto_detected) {
+    if (const std::string_view missing = missingSeenCamera();
+        !missing.empty()) {
+      log_warn("Training of " + std::string(username) +
+               " refused: " + missingCameraReason(missing));
+      return false;
+    }
+  }
 
   if (!create_new && !linuxcampam::isValidLabel(effective_label)) {
     const bool matches_existing = std::any_of(
@@ -1563,8 +1884,15 @@ AuthEngine::listEmbeddings(std::string_view username) {
     return {};
   json j = std::move(*j_opt);
 
-  for (const auto &ac : active_cameras) {
-    std::string emb_array_key = "embeddings_" + ac.config.type;
+  // config.ini may name only one of the IR and the RGB camera, also after the
+  // other one was in use. Show its labels too: its face data is still there.
+  std::vector<std::string> types = faceDataTypes();
+  if (hasActiveCamera(kIrType) || hasActiveCamera(kRgbType)) {
+    types.emplace_back(kIrType);
+    types.emplace_back(kRgbType);
+  }
+  for (const std::string &type : types) {
+    std::string emb_array_key = "embeddings_" + type;
     if (j.contains(emb_array_key) && j.at(emb_array_key).is_array()) {
       for (const auto &entry : j.at(emb_array_key)) {
         if (auto lbl = tryGetEntryLabel(entry)) {
@@ -1573,7 +1901,7 @@ AuthEngine::listEmbeddings(std::string_view username) {
       }
     }
     // Check legacy format
-    std::string emb_key = "embedding_" + ac.config.type;
+    std::string emb_key = "embedding_" + type;
     if (j.contains(emb_key)) {
       unique_labels.insert("default");
     }
@@ -1599,25 +1927,28 @@ bool AuthEngine::removeEmbedding(std::string_view username,
   json j = std::move(*j_opt);
 
   bool removed = false;
-  for (auto &ac : active_cameras) {
-    std::string emb_array_key = "embeddings_" + ac.config.type;
-    if (j.contains(emb_array_key) || j.contains("embedding_" + ac.config.type)) {
-      // embeddingArray() throws for a value that is not an array. Check first,
-      // so that a malformed profile gives a failed removal, not an exception.
-      if (j.contains(emb_array_key) && !j.at(emb_array_key).is_array()) {
-        log_warn("Remove: malformed embeddings entry for camera type " +
-                 ac.config.type);
-        return false;
+  // Every type that the file has data for, not only those of the cameras: a
+  // camera that is not configured now may be configured again.
+  for (const std::string &type : storedDataTypes(j)) {
+    const std::string emb_array_key = "embeddings_" + type;
+    // embeddingArray() throws for a value that is not an array. Check first,
+    // so that a malformed profile gives a failed removal, not an exception.
+    if (j.contains(emb_array_key) && !j.at(emb_array_key).is_array()) {
+      log_warn("Remove: malformed embeddings entry for camera type " + type);
+      return false;
+    }
+    auto &arr = embeddingArray(j, type);
+    for (auto it = arr.begin(); it != arr.end();) {
+      if (tryGetEntryLabel(*it) == label) {
+        it = arr.erase(it);
+        removed = true;
+      } else {
+        ++it;
       }
-      auto &arr = embeddingArray(j, ac.config.type);
-      for (auto it = arr.begin(); it != arr.end();) {
-        if (tryGetEntryLabel(*it) == label) {
-          it = arr.erase(it);
-          removed = true;
-        } else {
-          ++it;
-        }
-      }
+    }
+    // A single old entry can be left next to the array. It is "default" too.
+    if (label == "default" && j.erase("embedding_" + type) != 0) {
+      removed = true;
     }
   }
 
@@ -1632,8 +1963,17 @@ bool AuthEngine::removeEmbedding(std::string_view username,
 }
 
 bool AuthEngine::testCameraAndAuth() {
+  if (job_runner_) {
+    return job_runner_(makeJobRequest(kCameraTestJob, "", "")).success;
+  }
   if (!ensureModelsLoaded())
     return false;
+  // The cameras may have changed since the last search.
+  if (config.cameras_auto_detected &&
+      (active_cameras.empty() || !missingSeenCamera().empty() ||
+       activeCamerasChanged())) {
+    redetectCameras();
+  }
   bool any_ok = false;
   log_info("Testing " + std::to_string(active_cameras.size()) + " cameras.");
 
