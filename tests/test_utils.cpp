@@ -3,12 +3,14 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <signal.h>
 #include <spawn.h>
+#include <sstream>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -248,6 +250,19 @@ TEST(UtilsTest, DaemonCheckConfigReportsWhetherTheConfigIsAccepted) {
   EXPECT_EQ(check(good), 0);
   EXPECT_EQ(check(bad), 1);
   EXPECT_EQ(check(pam_bad), 1);
+}
+
+TEST(UtilsTest, DaemonCheckConfigNamesASettingThatIsNotUsed) {
+  TempScriptDir tmp("linuxcampam-unused-setting");
+  ASSERT_FALSE(tmp.dir.empty());
+  const fs::path typo = tmp.writeScript(
+      "typo.ini", "[Auth]\npolcy=strict\n[Cameras]\nnames=cam\n"
+                  "[Camera.cam]\npath=/dev/video0\ntype=rgb\n");
+  const std::string output = checkConfigOutput(typo);
+  EXPECT_NE(output.find("Warning: The setting Auth.polcy"), std::string::npos)
+      << output;
+  EXPECT_NE(output.find("Configuration accepted"), std::string::npos)
+      << output;
 }
 #endif
 

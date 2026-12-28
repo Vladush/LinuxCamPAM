@@ -4,6 +4,7 @@
 #include "utils.hpp"
 #include "../common/config_parser.hpp"
 #include "../common/device_validator.hpp"
+#include "../pam/pam_config.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,11 +12,13 @@
 #include <fcntl.h>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <unordered_map>
+#include <utility>
 
 namespace fs = std::filesystem;
 
@@ -63,10 +66,35 @@ constexpr int kMaxConfidence = 100;
   });
 }
 
+// The settings of the file as "Section.key". A lookup takes the name off the
+// list of unused ones, so the code that reads the settings is itself the list
+// of the known names.
+struct IniSettings {
+  std::map<std::string, std::string, config_parser::NameLess> values;
+  std::set<std::string, config_parser::NameLess> unused;
+
+  [[nodiscard]] bool count(const std::string &name) {
+    unused.erase(name);
+    return values.find(name) != values.end();
+  }
+
+  [[nodiscard]] const std::string &at(const std::string &name) const {
+    return values.at(name);
+  }
+
+  // True when the file has at least one setting in this section.
+  [[nodiscard]] bool has_section(const std::string &section) const {
+    std::string prefix = config_parser::to_lower(section);
+    prefix += '.';
+    const auto first = values.lower_bound(prefix);
+    return first != values.end() &&
+           config_parser::to_lower(first->first).rfind(prefix, 0) == 0;
+  }
+};
+
 // Helper to parse INI stream
-std::unordered_map<std::string, std::string>
-parse_ini_stream(std::istream &input) {
-  std::unordered_map<std::string, std::string> result;
+IniSettings parse_ini_stream(std::istream &input) {
+  IniSettings result;
   std::string line, current_section;
   config_parser::IniData data;
   size_t line_number = 0;
@@ -85,7 +113,8 @@ parse_ini_stream(std::istream &input) {
       std::string full_key = section;
       if (!full_key.empty()) full_key += '.';
       full_key += k;
-      result[full_key] = v;
+      result.unused.insert(full_key);
+      result.values[full_key] = v;
     }
   }
   return result;
@@ -354,6 +383,14 @@ void Configuration::parse_ini_into_self(
       if (!isSafeCameraId(id)) {
         throw std::invalid_argument("Invalid camera id: " + id);
       }
+      if (!ini.has_section("Camera." + id)) {
+        std::string msg = "Camera ";
+        msg += id;
+        msg += " is in [Cameras] names but has no settings in a section [Camera.";
+        msg += id;
+        msg += ']';
+        throw std::invalid_argument(msg);
+      }
       CameraDefinition def;
       def.id = id;
       std::string path_str = get("Camera." + id + ".path", "/dev/video0");
@@ -511,6 +548,14 @@ void Configuration::parse_ini_into_self(
 
   gpu_flush = get_bool("Performance.gpu_flush", "true");
   gpu_throttle_ms = get_int("Performance.gpu_throttle_ms", "20", 0);
+
+  // The PAM module reads other settings of the same file. What is left has no
+  // effect. The caller reports it: not here, because every verification worker
+  // loads the file again.
+  for (const auto &name : pam_setting_names()) {
+    ini.unused.erase(name);
+  }
+  unused_settings.assign(ini.unused.begin(), ini.unused.end());
 }
 
 void Configuration::detectCameras(const linuxcampam::ICameraBackend *backend) {

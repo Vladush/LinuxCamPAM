@@ -62,6 +62,14 @@ std::string sanitizeForLog(std::string_view input) {
   return sanitized;
 }
 
+// A warning, not a refusal: a typo must not turn face login off. But it can
+// leave a weaker default in force, so it must be seen.
+std::string unusedSettingMessage(const std::string &name) {
+  return "The setting " + name +
+         " in the configuration is not used. Its name is unknown, or another"
+         " setting takes its place.";
+}
+
 // Writes how many clients were dropped for one reason. Any local user can
 // cause these on purpose, so each reason has its own throttle.
 void reportDroppedClients(linuxcampam::EventLogThrottle &throttle,
@@ -203,6 +211,9 @@ static int check_config(const char *config_path) {
               << " is not readable for other users. A screen locker that runs"
                  " as the user cannot use face authentication then."
               << '\n';
+  }
+  for (const auto &name : config.unused_settings) {
+    std::cerr << "Warning: " << unusedSettingMessage(name) << '\n';
   }
   if (missing) {
     std::cout << "Configuration not found: " << config_path
@@ -352,6 +363,9 @@ int main(int argc, const char *const argv[]) {
     return engine.readWorkerReply(*response);
   });
   configure_logging(cfg);
+  for (const auto &name : cfg.unused_settings) {
+    log_warn(unusedSettingMessage(name));
+  }
 
   // Fail-secure: if proximity is enforced, do not assume presence before sensor initializes
   if (cfg.proximity_enforce) {

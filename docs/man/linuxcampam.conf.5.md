@@ -20,7 +20,9 @@ linuxcampam.conf - Configuration file for LinuxCamPAM
 
 The **linuxcampam.conf** file (located at `/etc/linuxcampam/config.ini`) controls the behavior of the **linuxcampamd**(8) service and the **pam_linuxcampam**(8) module.
 
-The file is in standard INI format. Sections and keys are case-insensitive.
+The file is in standard INI format. Sections and keys are case-insensitive; the same key must not appear twice in a section, also not in another case. The daemon logs a warning at start for each setting that is not used, for example a misspelled one; `linuxcampamd --check-config` prints the same warning.
+
+A `;` or `#` starts a comment, unless it is inside single or double quotes. A single quote counts as a quote only at the start of a word, so `it's` needs no quotes. A quote that is not closed is an error. Double quotes around the whole value are removed; single quotes are kept.
 
 # SECTIONS
 
@@ -112,7 +114,7 @@ The file is in standard INI format. Sections and keys are case-insensitive.
 ## [Cameras]
 
 **names** = *LIST*
-:   Comma-separated list of camera identifiers (e.g., `ir,rgb`), each corresponding to a `[Camera.NAME]` section.
+:   Comma-separated list of camera identifiers (e.g., `ir,rgb`), each corresponding to a `[Camera.NAME]` section. The daemon does not start when such a section is missing or empty.
 
 ## [Camera.NAME]
 

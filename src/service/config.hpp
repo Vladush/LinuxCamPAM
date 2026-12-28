@@ -90,6 +90,10 @@ public:
   bool gpu_flush = true;
   int gpu_throttle_ms = DEFAULT_GPU_THROTTLE_MS;
 
+  // Settings of the file that neither the daemon nor the PAM module reads, as
+  // "Section.key": a misspelled name, or one that another setting replaces.
+  std::vector<std::string> unused_settings{};
+
   // Methods
   [[nodiscard]] bool load(const std::filesystem::path &config_path,
                           const linuxcampam::ICameraBackend *backend = nullptr);
