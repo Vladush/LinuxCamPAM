@@ -92,8 +92,12 @@ This installer targets Kubuntu, Ubuntu, and Debian. For Arch Linux, use the [mak
 This compiles the code and installs binaries to `/usr/local/bin`. It also:
 
 - **Backs up** your existing PAM configuration.
-- **Auto-configures** your cameras.
-- **Enables** the module automatically.
+- **Checks** your cameras.
+- **Enables** the module automatically, as the last step.
+
+If the camera setup fails, for example without a camera, the installer prints a warning and installs the rest. Run `sudo ./scripts/setup_config.sh` later.
+
+On Debian and Ubuntu you can also use `make install`, after `make deps` and `make models`. It installs under `/usr`, where PAM looks for its modules. `make uninstall` removes the files of `make install` and of `./scripts/install.sh`, under `/usr` and `/usr/local`, with the models and `/var/log/linuxcampam`. It keeps `/etc/linuxcampam` unless you add `CONFIRM_PURGE=1`. Remove a package install with `apt remove linuxcampam` instead.
 
 > [!NOTE]
 > **Silent Installation:** This script is designed to be fully automated and **non-interactive**. It will not ask for confirmation before backing up files or enabling the module.

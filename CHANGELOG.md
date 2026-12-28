@@ -68,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Source installs**: `scripts/install.sh` enables the PAM profile as its last step and goes on when the camera setup fails. Before, it could stop half-way with the profile enabled and without models and service. `make install` installs under `/usr`, so that PAM finds the module; before, it used `/usr/local`. `make uninstall` removes the files under `/usr` and `/usr/local`, the models and `/var/log/linuxcampam`. `/etc/linuxcampam` still needs `CONFIRM_PURGE=1`. If you used `make install` before, run `make uninstall` once (#104).
+
 - **Debian package, upgrades**: An upgrade no longer turns face login on again after you unticked it in `pam-auth-update`. It no longer enables the service, and it does not start a stopped one. Only a running service is restarted. A first install, and an install after a removal, still turn both on (#103).
 - **Debian package, locked `config.ini`**: If you locked the file with `chattr +i`, the package unlocks it for an upgrade and locks it again. A removal unlocks it, so that a purge can delete it. A later install locks it again. If you removed an older version and the file is locked, run `sudo chattr -i /etc/linuxcampam/config.ini` before the purge (#103).
 - **Debian package, your own service unit**: `/etc/systemd/system/linuxcampam.service` is moved aside only when LinuxCamPAM wrote it. A unit that you changed, for example with `systemctl edit --full`, stays. When an upgrade fails before the new files are unpacked, the unit that was moved aside is put back, unless it starts a program in `/usr/local/bin` (#103).

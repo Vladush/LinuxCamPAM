@@ -16,9 +16,10 @@ help:
 	@echo "make deps      : Install system dependencies"
 	@echo "make models    : Download required ONNX models"
 
+# PAM does not look for modules under /usr/local, so the prefix is /usr.
 all:
 	@mkdir -p $(BUILD_DIR)
-	@cmake -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Release
+	@cmake -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
 	@cmake --build $(BUILD_DIR) -j$(CPU_CORES)
 
 models:
@@ -40,11 +41,23 @@ uninstall:
 	@sudo systemctl stop linuxcampam 2>/dev/null || true
 	@sudo systemctl disable linuxcampam 2>/dev/null || true
 	@sudo pam-auth-update --remove linuxcampam 2>/dev/null || true
-	@sudo rm -f /usr/bin/linuxcampam /usr/bin/linuxcampamd /usr/bin/check_opencl
-	@sudo rm -f /lib/x86_64-linux-gnu/security/pam_linuxcampam.so
-	@sudo rm -f /lib/systemd/system/linuxcampam.service
-	@sudo rm -f /usr/share/pam-configs/linuxcampam
-	@sudo rm -f /usr/share/linuxcampam/install_ir_emitter.sh
+	@for prefix in /usr /usr/local; do \
+		sudo rm -f $$prefix/bin/linuxcampam $$prefix/bin/linuxcampamd \
+			$$prefix/bin/check_opencl $$prefix/bin/linuxcampam-setup-config \
+			$$prefix/bin/detect_opencl.sh \
+			$$prefix/share/man/man1/linuxcampam.1 \
+			$$prefix/share/man/man5/linuxcampam.conf.5 \
+			$$prefix/share/man/man8/linuxcampamd.8 \
+			$$prefix/share/man/man8/pam_linuxcampam.8; \
+	done
+	@for lib in /lib /lib64 /usr/lib /usr/lib64 /usr/local/lib /usr/local/lib64; do \
+		sudo rm -f $$lib/security/pam_linuxcampam.so $$lib/*/security/pam_linuxcampam.so; \
+	done
+	@sudo rm -f /lib/systemd/system/linuxcampam.service \
+		/usr/lib/systemd/system/linuxcampam.service \
+		/etc/systemd/system/linuxcampam.service
+	@sudo rm -f /usr/share/pam-configs/linuxcampam /var/log/linuxcampam.log
+	@sudo rm -rf /usr/share/linuxcampam /var/log/linuxcampam
 	@sudo systemctl daemon-reload 2>/dev/null || true
 	@if [ "$(CONFIRM_PURGE)" != "1" ]; then \
 		echo "Keeping /etc/linuxcampam (config and enrolled biometrics)."; \
