@@ -31,6 +31,7 @@ provides=('linuxcampam')
 conflicts=('linuxcampam')
 backup=('etc/linuxcampam/config.ini')
 install='linuxcampam.install'
+options=('!lto')
 
 pkgver() {
   cd "$srcdir/LinuxCamPAM"
