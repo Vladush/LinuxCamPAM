@@ -314,8 +314,8 @@ Shows the version of both the CLI client and the running daemon service.
 ```bash
 linuxcampam version
 # Output:
-# Client Version: 0.10.0+ga8f02f6
-# Daemon Version: 0.10.0+ga8f02f6
+# Client Version: 0.10.1+ga8f02f6
+# Daemon Version: 0.10.1+ga8f02f6
 ```
 
 ## Debugging

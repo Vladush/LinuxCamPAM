@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.1] - 2026-12-28
+
+### Fixed
+
+- **Debian/Ubuntu upgrade service restart**: Pass `--no-stop-on-upgrade` to `dh_installsystemd` so `preinst` no longer stops `linuxcampam.service` before `postinst` calls `systemctl try-restart`. Active services now restart cleanly across upgrades while intentionally stopped services remain stopped (#115).
+
 ## [0.10.0] - 2026-12-28
 
 ### Security

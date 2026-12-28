@@ -1,3 +1,12 @@
+linuxcampam (0.10.1-1) unstable; urgency=medium
+
+  * Release 0.10.1
+  * Fix: Keep linuxcampam.service running across Debian/Ubuntu upgrades by
+    passing --no-stop-on-upgrade to dh_installsystemd so postinst
+    try-restart restarts active services (#115)
+
+ -- Vladimir Orlinski <contact.github.submerge594@slmails.com>  Mon, 28 Dec 2026 23:28:52 +0100
+
 linuxcampam (0.10.0-1) unstable; urgency=medium
 
   * Release 0.10.0

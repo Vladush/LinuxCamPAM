@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(LinuxCamPAM VERSION 0.10.0 LANGUAGES C CXX)
+project(LinuxCamPAM VERSION 0.10.1 LANGUAGES C CXX)
 
 # --- Optional Git Hook Installation ---
 # Installs the pre-push hook to prevent accidental pushes to master. Off by
