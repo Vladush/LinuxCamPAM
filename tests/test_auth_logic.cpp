@@ -66,9 +66,12 @@ public:
                 << "path=/dev/video0\n"
                 << "type=rgb\n"
                 << "\n"
+                << "[Auth]\n"
+                << "timeout_ms=30000\n"
+                << "\n"
                 << "[Security]\n"
                 << "lockout_attempts=3\n"
-                << "lockout_duration_sec=10\n";
+                << "lockout_duration_sec=60\n";
     config_file.close();
 
     auth_engine = std::make_unique<AuthEngine>();
