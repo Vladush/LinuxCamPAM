@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Hardened static OpenCV**: The static OpenCV libraries, with the bundled libjpeg, are now built with `-fstack-protector-strong` and `_FORTIFY_SOURCE`. The root daemon uses them to decode camera frames. Before, the package build did not pass these flags to OpenCV. For a source build, run `./scripts/build_opencv.sh` again (#105).
+- **CI actions and container images pinned**: All GitHub Actions are pinned by commit SHA (also the release action, which can write to the repository) and all workflow container images are pinned by SHA-256 digest. Dependabot proposes action updates (#105).
+- **Git pre-push hook is opt-in**: CMake installs the hook only with `-DINSTALL_GIT_HOOKS=ON`, and never replaces a hook that differs from `scripts/hooks/pre-push`. A hook that an earlier configure installed stays in place (#105).
+- **Cache warming**: The scheduled cache job restored under other paths than the CI jobs save, so it never found an entry and still passed. It uses the same paths now, also restores the ASan cache, and fails when an entry is missing (#105).
+
 - **Face images are no longer saved by default**: The shipped `config.ini` had `save_fail_images = true`, so failed attempts and failed enrollments left photos of faces in `/var/log/linuxcampam`. The line is a comment now and the default `false` applies. An upgrade does not change a `config.ini` that you edited: check `[Storage]` there, and delete old images (#101).
 - **Purge**: `apt purge` now deletes `/var/log/linuxcampam` and `/var/log/linuxcampam.log`, and says that the face data of enrolled users stays in `/etc/linuxcampam/users`. It also deletes the directories that the package itself now uses, `/var/backups/linuxcampam` and `/var/lib/linuxcampam`. When the Arch package is removed, it names `/etc/linuxcampam/users` and `/var/log/linuxcampam`, which it keeps (#101).
 

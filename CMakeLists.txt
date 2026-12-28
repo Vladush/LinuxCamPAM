@@ -1,13 +1,15 @@
 cmake_minimum_required(VERSION 3.14)
 project(LinuxCamPAM VERSION 0.9.7.5 LANGUAGES C CXX)
 
-# --- Automatic Git Hook Installation ---
-# Installs/Updates the pre-push hook to prevent accidental pushes to master.
+# --- Optional Git Hook Installation ---
+# Installs the pre-push hook to prevent accidental pushes to master. Off by
+# default. A hook that differs from the one of this project is never replaced.
 # Only for a checkout of this repository itself: the source directory must be
 # the top level of its git work tree, and git must use the hooks directory of
 # that repository. A tarball or a copy inside another repository, or a shared
 # core.hooksPath, would otherwise get somebody else's hook replaced.
-if(EXISTS "${CMAKE_SOURCE_DIR}/scripts/hooks/pre-push")
+option(INSTALL_GIT_HOOKS "Install the pre-push hook into the git directory of this checkout" OFF)
+if(INSTALL_GIT_HOOKS AND EXISTS "${CMAKE_SOURCE_DIR}/scripts/hooks/pre-push")
     execute_process(
         COMMAND git rev-parse --show-toplevel
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
@@ -47,15 +49,29 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/scripts/hooks/pre-push")
         if(NOT IS_ABSOLUTE "${GIT_HOOKS_DIR}")
             set(GIT_HOOKS_DIR "${CMAKE_SOURCE_DIR}/${GIT_HOOKS_DIR}")
         endif()
-        message(STATUS "Installing git pre-push hook...")
-        execute_process(
-            COMMAND ${CMAKE_COMMAND} -E copy
-            "${CMAKE_SOURCE_DIR}/scripts/hooks/pre-push"
-            "${GIT_HOOKS_DIR}/pre-push"
-        )
-        execute_process(
-            COMMAND chmod +x "${GIT_HOOKS_DIR}/pre-push"
-        )
+        set(GIT_HOOK_SOURCE "${CMAKE_SOURCE_DIR}/scripts/hooks/pre-push")
+        set(GIT_HOOK_TARGET "${GIT_HOOKS_DIR}/pre-push")
+        if(NOT EXISTS "${GIT_HOOK_TARGET}" AND NOT IS_SYMLINK "${GIT_HOOK_TARGET}")
+            message(STATUS "Installing git pre-push hook...")
+            execute_process(
+                COMMAND ${CMAKE_COMMAND} -E copy
+                "${GIT_HOOK_SOURCE}" "${GIT_HOOK_TARGET}"
+            )
+            execute_process(
+                COMMAND chmod +x "${GIT_HOOK_TARGET}"
+            )
+        else()
+            execute_process(
+                COMMAND ${CMAKE_COMMAND} -E compare_files
+                "${GIT_HOOK_SOURCE}" "${GIT_HOOK_TARGET}"
+                RESULT_VARIABLE GIT_HOOK_DIFFERS
+                OUTPUT_QUIET
+                ERROR_QUIET
+            )
+            if(GIT_HOOK_DIFFERS)
+                message(WARNING "Not replacing ${GIT_HOOK_TARGET}: it differs from scripts/hooks/pre-push.")
+            endif()
+        endif()
     endif()
 endif()
 

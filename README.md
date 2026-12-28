@@ -77,7 +77,7 @@ This installer targets Kubuntu, Ubuntu, and Debian. For Arch Linux, use the [mak
    ```
 
 2. **Compile Dependencies (Static OpenCV)**:
-   This takes ~15-20 minutes but ensures a stable, portable build.
+   This takes ~15-20 minutes but ensures a stable, portable build. The libraries are built with the stack protector and `_FORTIFY_SOURCE`. Run the script again if your `opencv_static` directory was built before this was added.
 
    ```bash
    ./scripts/build_opencv.sh
@@ -134,6 +134,7 @@ When building from source, you can customize the compilation by passing variable
 
 | CMake Option | Default | Description |
 | :--- | :--- | :--- |
+| `-DINSTALL_GIT_HOOKS=ON` | `OFF` | For developers. Installs the pre-push hook into your checkout, see [CONTRIBUTING](CONTRIBUTING.md#git-pre-push-hook). |
 | `-DDISABLE_WELCOME_MESSAGE=ON` | `OFF` | Completely strips the welcome message logic from the compiled PAM module and executable. This provides maximum stealth and security, ignoring any INI or PAM arguments. |
 
 > [!TIP]
@@ -269,7 +270,7 @@ sudo systemctl restart linuxcampam
 
 *(Note: To lock the configuration non-interactively in automated deployments, append the `--lock` flag).*
 
-> **IR Camera Note:** If your IR camera implies it's working but doesn't light up, you likely need to configure the emitter. This project relies on the excellent **[linux-enable-ir-emitter](https://github.com/EmixamPP/linux-enable-ir-emitter)** tool for this. `sudo linuxcampam-setup-config` offers to install it. You can also run the installer yourself: `sudo bash /usr/share/linuxcampam/install_ir_emitter.sh` after a package install, or `sudo ./scripts/install_ir_emitter.sh` in a source checkout. It builds the upstream release 6.1.2 from a pinned commit, below `/root` (`LINUXCAMPAM_BUILD_PARENT` names another root-only directory). That script needs `apt-get`. On Arch Linux, install `linux-enable-ir-emitter` from the AUR and set `ir_emitter_path` under `[Paths]` in `/etc/linuxcampam/config.ini` to `/usr/bin/linux-enable-ir-emitter`.
+> **IR Camera Note:** If your IR camera implies it's working but doesn't light up, you likely need to configure the emitter. This project relies on the excellent **[linux-enable-ir-emitter](https://github.com/EmixamPP/linux-enable-ir-emitter)** tool for this. `sudo linuxcampam-setup-config` offers to install it. You can also run the installer yourself: `sudo bash /usr/share/linuxcampam/install_ir_emitter.sh` after a package install, or `sudo ./scripts/install_ir_emitter.sh` in a source checkout. It builds the upstream release 6.1.2 from a pinned commit, in a directory below `/root` that it removes at the end (`LINUXCAMPAM_BUILD_PARENT` names another place that only root can write to). That script needs `apt-get`. On Arch Linux, install `linux-enable-ir-emitter` from the AUR and set `ir_emitter_path` under `[Paths]` in `/etc/linuxcampam/config.ini` to `/usr/bin/linux-enable-ir-emitter`.
 
 For advanced policies (e.g., Mandatory IR + Optional RGB), see the [Configuration Guide](docs/CONFIGURATION.md).
 

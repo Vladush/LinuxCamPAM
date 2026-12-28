@@ -143,6 +143,15 @@ if [[ "${OPENCV_PORTABLE:-0}" == "1" ]]; then
     )
 fi
 
+# Hardening for the static libraries, which are linked into the root daemon.
+# dpkg-buildpackage flags never reach this build. Flags of the caller (makepkg)
+# are kept, and so is its FORTIFY level. FORTIFY needs optimisation; -O2 is for
+# the configure checks, and the -O3 of the Release build comes later and wins.
+OPENCV_HARDENING_FLAGS="-fstack-protector-strong"
+if [[ "${CFLAGS:-} ${CXXFLAGS:-}" != *_FORTIFY_SOURCE* ]]; then
+    OPENCV_HARDENING_FLAGS+=" -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2"
+fi
+
 echo "=== Building OpenCV $OPENCV_VER (Static) from Source ==="
 echo "Target: $INSTALL_DIR"
 
@@ -214,6 +223,8 @@ cmake -D CMAKE_BUILD_TYPE=Release \
     -D CMAKE_INSTALL_LIBDIR=lib \
     -D OPENCV_DOWNLOAD_PATH="$(pwd)/.cache" \
     -D BUILD_SHARED_LIBS=OFF \
+    -D CMAKE_C_FLAGS="${CFLAGS:-} $OPENCV_HARDENING_FLAGS" \
+    -D CMAKE_CXX_FLAGS="${CXXFLAGS:-} $OPENCV_HARDENING_FLAGS" \
     -D OPENCV_GENERATE_PKGCONFIG=ON \
     -D WITH_FFMPEG=OFF \
     -D WITH_V4L=ON \
