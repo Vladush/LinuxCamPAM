@@ -222,25 +222,17 @@ TEST(DeadlineWorkerTest, ActualVerificationWorkerReportsReasonForNormalRequest) 
     // names a camera, so the type can only come from the request.
     EXPECT_EQ(data.at("seen_cameras"), nlohmann::json::array({"ir"}));
   }
-}
 
-TEST(DeadlineWorkerTest, ClientDisconnectCancelsVerificationBeforeDeadline) {
-  std::array<int, 2> sockets{};
-  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets.data()), 0);
-  linuxcampam::FileDescriptor client(sockets.at(0)), peer(sockets.at(1));
-  DeadlineWorker worker({DEADLINE_WORKER_FIXTURE});
-  auto pid = worker.request("pid", kDefaultTimeoutMs);
-  ASSERT_TRUE(pid.has_value());
-  if (!pid.has_value()) return;
-  std::thread disconnect([&] {
-    std::this_thread::sleep_for(kDisconnectDelay);
-    (void)shutdown(peer.get(), SHUT_RDWR);
-  });
-  const auto start = std::chrono::steady_clock::now();
-  EXPECT_FALSE(worker.request("stall", std::chrono::milliseconds(kMaxTimeoutMs), client.get()));
-  disconnect.join();
-  EXPECT_LT(std::chrono::steady_clock::now() - start, kMaxWaitDuration);
-  EXPECT_EQ(kill(std::stoi(pid.value()), 0), -1);
+  // Once more with the code of the supervisor on its side of the channel, so
+  // both sides must use the same names.
+  AuthEngine supervisor;
+  const auto round_trip = worker.request(
+      supervisor.makeWorkerRequest("not/a/user", false), kWorkerReplyTimeoutMs);
+  ASSERT_TRUE(round_trip.has_value());
+  if (!round_trip.has_value()) return;
+  const AuthResult result = supervisor.readWorkerReply(round_trip.value());
+  EXPECT_FALSE(result.success);
+  EXPECT_EQ(result.reason, "Invalid username");
 }
 
 TEST(DeadlineWorkerTest, ActualVerificationWorkerAlsoRunsEnrollmentAndTraining) {
@@ -286,4 +278,58 @@ TEST(DeadlineWorkerTest, ActualVerificationWorkerAlsoRunsEnrollmentAndTraining) 
     EXPECT_EQ(data.at("reason").get<std::string>(), job_case.reason);
     EXPECT_EQ(data.at("seen_cameras"), nlohmann::json::array({"ir"}));
   }
+}
+
+TEST(DeadlineWorkerTest, SuccessfulReplyReachesTheSupervisor) {
+  AuthEngine supervisor;
+  DeadlineWorker worker({DEADLINE_WORKER_FIXTURE});
+  // The fixture answers with the text in place of the user name.
+  const auto reply = worker.request(
+      supervisor.makeWorkerRequest(successReply().dump(), false),
+      kWorkerReplyTimeoutMs);
+  ASSERT_TRUE(reply.has_value());
+  if (!reply.has_value()) return;
+
+  const AuthResult result = supervisor.readWorkerReply(reply.value());
+  EXPECT_TRUE(result.success);
+  EXPECT_TRUE(result.reason.empty());
+  EXPECT_FLOAT_EQ(result.best_score, 0.75F);
+  EXPECT_NE(supervisor.getConfigString().find("Active Provider: OpenCL"),
+            std::string::npos);
+  EXPECT_EQ(supervisor.seenCameraTypes().count("ir"), 1U);
+}
+
+TEST(DeadlineWorkerTest, MalformedReplyIsNeverASuccess) {
+  // The request handler answers "ERROR Exception" when this throws.
+  AuthEngine supervisor;
+  for (const char *reply :
+       {"", "AUTH_SUCCESS", "true", "[]", "{}", R"({"success":true})",
+        R"({"success":"true","reason":"","score":1.0,"seen_cameras":[]})",
+        R"({"success":1,"reason":"","score":1.0,"seen_cameras":[]})",
+        R"({"success":true,"reason":null,"score":1.0,"seen_cameras":[]})",
+        R"({"success":true,"reason":"","score":null,"seen_cameras":[]})",
+        R"({"success":true,"reason":"","score":1.0})"}) {
+    EXPECT_THROW((void)supervisor.readWorkerReply(reply),
+                 nlohmann::json::exception)
+        << reply;
+  }
+}
+
+TEST(DeadlineWorkerTest, ClientDisconnectCancelsVerificationBeforeDeadline) {
+  std::array<int, 2> sockets{};
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets.data()), 0);
+  linuxcampam::FileDescriptor client(sockets.at(0)), peer(sockets.at(1));
+  DeadlineWorker worker({DEADLINE_WORKER_FIXTURE});
+  auto pid = worker.request("pid", kDefaultTimeoutMs);
+  ASSERT_TRUE(pid.has_value());
+  if (!pid.has_value()) return;
+  std::thread disconnect([&] {
+    std::this_thread::sleep_for(kDisconnectDelay);
+    (void)shutdown(peer.get(), SHUT_RDWR);
+  });
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_FALSE(worker.request("stall", std::chrono::milliseconds(kMaxTimeoutMs), client.get()));
+  disconnect.join();
+  EXPECT_LT(std::chrono::steady_clock::now() - start, kMaxWaitDuration);
+  EXPECT_EQ(kill(std::stoi(pid.value()), 0), -1);
 }

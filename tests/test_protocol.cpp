@@ -287,6 +287,110 @@ TEST(ProtocolTest, FrameOfThisVersionPasses) {
   (void)close(fds.at(1));
 }
 
+namespace {
+// For calls that must end at once. Long, because some builds run the tests
+// under an emulator.
+constexpr int kReadyTimeoutMs = 10000;
+constexpr int kDeadlineMs = 100;
+
+struct SocketPair {
+  linuxcampam::FileDescriptor sender;
+  linuxcampam::FileDescriptor receiver;
+};
+
+SocketPair makeSocketPair() {
+  std::array<int, 2> fds{-1, -1};
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds.data()) != 0) {
+    return {};
+  }
+  return {linuxcampam::FileDescriptor(fds.at(0)),
+          linuxcampam::FileDescriptor(fds.at(1))};
+}
+
+// The header of a frame whose payload has this length.
+std::string headerFor(uint32_t length) {
+  std::string header(kHeaderSize, '\0');
+  header.at(0) = static_cast<char>(PROTOCOL_VERSION);
+  const uint32_t length_net = htonl(length);
+  std::memcpy(header.data() + 1, &length_net, sizeof(length_net));
+  return header;
+}
+} // namespace
+
+TEST(ProtocolTest, FrameOverTheSizeLimitIsRefusedByItsHeader) {
+  EXPECT_EQ(checkFrame(headerFor(kMaxFrameSize)).state, FrameState::Incomplete);
+  const std::string header = headerFor(kMaxFrameSize + 1U);
+  EXPECT_EQ(checkFrame(header).state, FrameState::TooLong);
+
+  const SocketPair sockets = makeSocketPair();
+  ASSERT_TRUE(sockets.sender.isValid());
+  ASSERT_EQ(send(sockets.sender.get(), header.data(), header.size(), MSG_NOSIGNAL),
+            static_cast<ssize_t>(header.size()));
+  // No payload follows. The header alone must end the call.
+  std::string received = "unchanged";
+  errno = 0;
+  EXPECT_FALSE(recv_message(sockets.receiver.get(), received, kReadyTimeoutMs));
+  EXPECT_EQ(errno, EMSGSIZE);
+  EXPECT_EQ(received, "unchanged");
+}
+
+TEST(ProtocolTest, MessageOverTheSizeLimitIsNotSent) {
+  const SocketPair sockets = makeSocketPair();
+  ASSERT_TRUE(sockets.sender.isValid());
+  const std::string too_long(size_t{kMaxFrameSize} + 1U, 'a');
+  errno = 0;
+  EXPECT_FALSE(send_message(sockets.sender.get(), too_long, kReadyTimeoutMs));
+  EXPECT_EQ(errno, EMSGSIZE);
+  // Not even the header went out.
+  char byte = 0;
+  EXPECT_EQ(recv(sockets.receiver.get(), &byte, 1, MSG_DONTWAIT), -1);
+}
+
+TEST(ProtocolTest, ReceiverStopsAtItsDeadline) {
+  const SocketPair sockets = makeSocketPair();
+  ASSERT_TRUE(sockets.sender.isValid());
+  std::string received;
+  // Nothing arrives.
+  errno = 0;
+  EXPECT_FALSE(recv_message(sockets.receiver.get(), received, kDeadlineMs));
+  EXPECT_EQ(errno, ETIMEDOUT);
+
+  // The deadline is for the whole message. A sender that goes on with one
+  // byte at a time must not move it. This frame needs at least ten seconds.
+  constexpr uint32_t kPayloadSize = 2000;
+  constexpr auto kByteGap = std::chrono::milliseconds(5);
+  std::string frame = headerFor(kPayloadSize);
+  frame.append(kPayloadSize, 'a');
+  std::atomic<bool> stop{false};
+  std::thread slow_sender([&] {
+    for (size_t i = 0; i < frame.size() && !stop; ++i) {
+      (void)send(sockets.sender.get(), &frame.at(i), 1, MSG_NOSIGNAL);
+      std::this_thread::sleep_for(kByteGap);
+    }
+  });
+  errno = 0;
+  const bool complete =
+      recv_message(sockets.receiver.get(), received, kDeadlineMs);
+  const int error = errno;
+  stop = true;
+  slow_sender.join();
+  EXPECT_FALSE(complete);
+  EXPECT_EQ(error, ETIMEDOUT);
+}
+
+TEST(ProtocolTest, SenderStopsAtItsDeadlineWhenNobodyReads) {
+  const SocketPair sockets = makeSocketPair();
+  ASSERT_TRUE(sockets.sender.isValid());
+  const int small_buffer = 4096;
+  ASSERT_EQ(setsockopt(sockets.sender.get(), SOL_SOCKET, SO_SNDBUF,
+                       &small_buffer, sizeof(small_buffer)),
+            0);
+  const std::string message(kMaxFrameSize, 'a');
+  errno = 0;
+  EXPECT_FALSE(send_message(sockets.sender.get(), message, kDeadlineMs));
+  EXPECT_EQ(errno, ETIMEDOUT);
+}
+
 TEST(ProtocolTest, FrameIsCheckedPieceByPiece) {
   const std::string payload = "GET_VERSION";
   std::string frame(kHeaderSize, '\0');

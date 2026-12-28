@@ -30,6 +30,7 @@ TEST_F(AuthConfigTest, UsesDefaultsWhenConfigMissing) {
   EXPECT_FLOAT_EQ(config.threshold, Configuration::DEFAULT_THRESHOLD);
   EXPECT_EQ(config.timeout_ms, Configuration::DEFAULT_TIMEOUT_MS);
   EXPECT_EQ(config.lockout_attempts, Configuration::DEFAULT_LOCKOUT_ATTEMPTS);
+  EXPECT_EQ(config.lockout_duration_sec, Configuration::DEFAULT_LOCKOUT_DURATION_SEC);
   EXPECT_EQ(config.gpu_throttle_ms, Configuration::DEFAULT_GPU_THROTTLE_MS);
 
   // Verify Provider Priority Default (Should contain OpenCL)

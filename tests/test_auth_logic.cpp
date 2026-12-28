@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <linux/videodev2.h>
 #include <sys/stat.h>
 #include <thread>
@@ -123,6 +124,9 @@ public:
   }
   static void setPolicy(AuthEngine &engine, Configuration::AuthPolicy policy) {
     engine.config.policy = policy;
+  }
+  static void setMaxEmbeddings(AuthEngine &engine, int limit) {
+    engine.config.max_embeddings = limit;
   }
   static void setTimeoutMs(AuthEngine &engine, int timeout_ms) {
     engine.config.timeout_ms = timeout_ms;
@@ -314,33 +318,40 @@ TEST_F(AuthEngineTest, EngineOfTheWorkerKeepsTheEmitterInTheGroupOfTheWorker) {
   }
 }
 
-TEST_F(AuthEngineTest, ResilientToBadModelPaths) {
-  std::ofstream config_file("test_bad_models.ini");
-  config_file << "[Paths]\n"
-              << "users_dir=/tmp/linuxcampam_test_users\n"
-              << "detection_model=/tmp/missing_det.onnx\n"
-              << "recognition_model=/tmp/missing_rec.onnx\n"
-              << "\n"
-              << "[Cameras]\n"
-              << "names=mock_cam\n"
-              << "\n"
-              << "[Camera.mock_cam]\n"
-              << "path=/dev/video0\n"
-              << "type=rgb\n";
-  config_file.close();
-
-  // We handle both eager and lazy loading scenarios here. If init() fails
-  // immediately due to missing models, that's fine. If it succeeds (lazy load),
-  // we verify that the actual authentication attempt fails gracefully later.
-  bool init_ok = auth_engine->init("test_bad_models.ini");
-  if (init_ok) {
-    AuthResult res = auth_engine->verifyUserWithDetails("any_user");
-    EXPECT_FALSE(res.success);
-  } else {
-    SUCCEED();
+TEST_F(AuthEngineTest, MissingModelFilesFailClosed) {
+  const TempConfigFile guard("/tmp/linuxcampam_test_bad_models.ini");
+  {
+    std::ofstream config_file(guard.path);
+    config_file << "[Paths]\n"
+                << "users_dir=/tmp/linuxcampam_test_users\n"
+                << "models_dir=/nonexistent/linuxcampam-models\n"
+                << "\n"
+                << "[Cameras]\n"
+                << "names=mock_cam\n"
+                << "\n"
+                << "[Camera.mock_cam]\n"
+                << "path=/dev/video0\n"
+                << "type=rgb\n";
   }
+  auth_engine->setCameraFactory([](const Configuration::CameraDefinition &) {
+    return std::make_unique<NiceMock<MockCamera>>();
+  });
+  writeUserWithEmbedding("enrolled_user", "default");
 
-  fs::remove("test_bad_models.ini");
+  // When the models are loaded at the start, the start fails.
+  EXPECT_FALSE(auth_engine->init(guard.path));
+
+  // The daemon and its worker load them with the first request. Then that
+  // request fails, and it is not the fault of the face.
+  ASSERT_TRUE(auth_engine->init(guard.path, false));
+  const AuthResult res = auth_engine->verifyUserWithDetails("enrolled_user");
+  EXPECT_FALSE(res.success);
+  EXPECT_EQ(res.reason, "Failed to load models");
+  EXPECT_EQ(classifyAuthFailure(res), AuthFailureKind::Capture);
+
+  EXPECT_FALSE(auth_engine->enrollUser("new_user").first);
+  EXPECT_FALSE(fs::exists("/tmp/linuxcampam_test_users/new_user.json"));
+  EXPECT_FALSE(auth_engine->testCameraAndAuth());
 }
 
 // --- setLabel tests ---
@@ -792,6 +803,73 @@ public:
     return value.getMat().at<float>(0, 0) == kMatchPixel ? kMatchScore : kMismatchScore;
   }
 };
+
+// Gives every person (a pixel value below 128) a vector of its own and
+// compares the live vector with the stored one, as the real recognizer does.
+// PolicyRecognizer above never looks at the stored vector.
+class ComparingRecognizer : public PolicyRecognizer {
+public:
+  static std::vector<float> vectorOf(uchar person) {
+    std::vector<float> values(MOCK_EMBEDDING_SIZE, 0.0F);
+    values.at(person) = 1.0F;
+    return values;
+  }
+  void feature(cv::InputArray aligned, cv::OutputArray out) override {
+    const std::vector<float> values = vectorOf(*aligned.getMat().ptr<uchar>(0, 0));
+    cv::Mat(values, true).reshape(1, 1).copyTo(out);
+  }
+  double match(cv::InputArray live, cv::InputArray stored, int) const override {
+    return live.getMat().dot(stored.getMat());
+  }
+};
+
+TEST_F(AuthEngineTest, TemplateOfAnotherPersonIsRejected) {
+  constexpr uchar kAlice = 100;
+  constexpr uchar kBob = 20;
+  // useModels() sets the threshold to 0.5.
+  constexpr float kBelowThreshold = 0.45F;
+  constexpr float kAboveThreshold = 0.55F;
+
+  AuthEngine engine;
+  useModels(engine, cv::makePtr<PolicyDetector>(), cv::makePtr<ComparingRecognizer>());
+  Configuration::CameraDefinition cam_def;
+  cam_def.id = "rgb";
+  cam_def.type = "rgb";
+  cam_def.mandatory = true;
+  // Alice sits in front of the camera in every request.
+  const cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim,
+                      CV_8UC3, cv::Scalar::all(kAlice));
+  auto mock = std::make_unique<NiceMock<MockCamera>>();
+  ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+  addActiveCamera(engine, std::move(mock), cam_def);
+
+  const auto verify_against = [&engine](const std::vector<float> &stored) {
+    const nlohmann::json user_data = {
+        {"embeddings_rgb", nlohmann::json::array({
+            {{"label", "default"}, {"data", stored}}
+        })}};
+    {
+      std::ofstream file("/tmp/linuxcampam_test_users/target.json");
+      file << user_data;
+    }
+    return engine.verifyUserWithDetails("target");
+  };
+
+  EXPECT_TRUE(verify_against(ComparingRecognizer::vectorOf(kAlice)).success);
+
+  // The same face against the account of Bob.
+  const AuthResult stranger =
+      verify_against(ComparingRecognizer::vectorOf(kBob));
+  EXPECT_FALSE(stranger.success);
+  EXPECT_EQ(classifyAuthFailure(stranger), AuthFailureKind::Credential);
+
+  // The configured threshold decides between "similar" and "the same".
+  std::vector<float> similar = ComparingRecognizer::vectorOf(kBob);
+  similar.at(kAlice) = kBelowThreshold;
+  EXPECT_FALSE(verify_against(similar).success);
+  similar.at(kAlice) = kAboveThreshold;
+  EXPECT_TRUE(verify_against(similar).success);
+}
 
 TEST_F(AuthEngineTest, MultiCameraPolicyOutcomeMatrix) {
   enum class Outcome : std::uint8_t { Match, Mismatch, NoFace, MissingEmbedding, Dark, CaptureFailure };
@@ -1317,6 +1395,36 @@ TEST_F(AuthEngineTest, MalformedRecognizerEmbeddingFailsClosed) {
   }
 }
 
+TEST_F(AuthEngineTest, ScoreThatIsNotFiniteIsNotAMatch) {
+  constexpr uchar kPixelVal = 100;
+  cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
+                cv::Scalar::all(kPixelVal));
+  writeUserWithEmbedding("odd_score_user", "default");
+
+  // Infinity is above every threshold.
+  for (const double score : {std::numeric_limits<double>::infinity(),
+                             std::numeric_limits<double>::quiet_NaN()}) {
+    SCOPED_TRACE(score);
+    AuthEngine engine;
+    useModels(engine, cv::makePtr<PolicyDetector>(),
+              cv::makePtr<CustomRecognizer>(
+                  [](cv::OutputArray f) {
+                    cv::Mat m(1, MOCK_EMBEDDING_SIZE, CV_32F, cv::Scalar(0.1f));
+                    m.copyTo(f);
+                  },
+                  [score]() { return score; }));
+    Configuration::CameraDefinition cam_def;
+    cam_def.id = "rgb";
+    cam_def.type = "rgb";
+    cam_def.mandatory = true;
+    auto mock = std::make_unique<NiceMock<MockCamera>>();
+    ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+    addActiveCamera(engine, std::move(mock), cam_def);
+
+    EXPECT_FALSE(engine.verifyUserWithDetails("odd_score_user").success);
+  }
+}
+
 TEST_F(AuthEngineTest, StoredEmbeddingsRejectsInvalidAndSurvivesMatchException) {
   constexpr uchar kPixelVal = 100;
   constexpr int kWrongDim = 64;
@@ -1800,6 +1908,109 @@ TEST_F(AuthEngineTest, EnrollDoesNotReplaceAProfileThatCannotBeRead) {
 
   // A user without a profile is enrolled as before.
   EXPECT_TRUE(engine.enrollUser("fresh_user").first);
+}
+
+TEST_F(AuthEngineTest, ProfileThatIsTooLargeOrALinkIsNotUsed) {
+  constexpr uchar kPixelVal = 100;
+  constexpr float kValidVal = 0.1f;
+  cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
+                cv::Scalar::all(kPixelVal));
+
+  AuthEngine engine;
+  useModels(engine, cv::makePtr<PolicyDetector>(), cv::makePtr<PolicyRecognizer>());
+  Configuration::CameraDefinition cam_def;
+  cam_def.id = "rgb";
+  cam_def.type = "rgb";
+  cam_def.mandatory = true;
+  auto mock = std::make_unique<NiceMock<MockCamera>>();
+  ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+  addActiveCamera(engine, std::move(mock), cam_def);
+  // No deadline: the test is about the file, not about the time that the
+  // reading of 1 MiB takes in a slow build.
+  setTimeoutMs(engine, 0);
+
+  // The face matches this profile, so only the checks of the file refuse it.
+  const nlohmann::json user_data = {
+      {"embeddings_rgb", nlohmann::json::array({
+          {{"label", "valid"}, {"data", std::vector<float>(MOCK_EMBEDDING_SIZE, kValidVal)}}
+      })}};
+
+  // Spaces at the end change the size of the file and not its content.
+  std::string content = user_data.dump();
+  content.resize(static_cast<size_t>(linuxcampam::MAX_PROFILE_BYTES), ' ');
+  const std::string padded = "/tmp/linuxcampam_test_users/padded.json";
+  {
+    std::ofstream f(padded);
+    f << content;
+  }
+  EXPECT_TRUE(engine.verifyUserWithDetails("padded").success);
+  // One byte over the limit.
+  {
+    std::ofstream f(padded);
+    f << content << ' ';
+  }
+  const AuthResult too_large = engine.verifyUserWithDetails("padded");
+  EXPECT_FALSE(too_large.success);
+  EXPECT_EQ(too_large.reason, "User not enrolled or corrupt data");
+
+  // A link to the profile of another user.
+  const std::string owner = "/tmp/linuxcampam_test_users/owner.json";
+  {
+    std::ofstream f(owner);
+    f << user_data;
+  }
+  fs::create_symlink(owner, "/tmp/linuxcampam_test_users/borrower.json");
+  EXPECT_TRUE(engine.verifyUserWithDetails("owner").success);
+  EXPECT_FALSE(engine.verifyUserWithDetails("borrower").success);
+}
+
+TEST_F(AuthEngineTest, MaxEmbeddingsStopsNewLabelsOnly) {
+  constexpr uchar kPixelVal = 100;
+  constexpr float kValidVal = 0.1f;
+  constexpr int kLimit = 2;
+  cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
+                cv::Scalar::all(kPixelVal));
+
+  AuthEngine engine;
+  useModels(engine, cv::makePtr<PolicyDetector>(), cv::makePtr<PolicyRecognizer>());
+  setMaxEmbeddings(engine, kLimit);
+  Configuration::CameraDefinition cam_def;
+  cam_def.id = "rgb";
+  cam_def.type = "rgb";
+  cam_def.enroll_hdr = "off";
+  cam_def.enroll_averaging = false;
+  auto mock = std::make_unique<NiceMock<MockCamera>>();
+  ON_CALL(*mock, capture()).WillByDefault(Return(frame));
+  addActiveCamera(engine, std::move(mock), cam_def);
+
+  const std::vector<float> valid(MOCK_EMBEDDING_SIZE, kValidVal);
+  const nlohmann::json user_data = {
+      {"embeddings_rgb", nlohmann::json::array({
+          {{"label", "first"}, {"data", valid}},
+          {{"label", "second"}, {"data", valid}}
+      })},
+      {"_pending_rgb", valid}};
+  {
+    std::ofstream f("/tmp/linuxcampam_test_users/full_user.json");
+    f << user_data;
+  }
+  const std::vector<std::string> both = {"first", "second"};
+
+  // The three ways to add a label are refused at the limit.
+  EXPECT_FALSE(engine.setLabel("full_user", "third"));
+  EXPECT_FALSE(engine.trainUser("full_user", "third", true));
+  EXPECT_FALSE(engine.trainUser("full_user", "third", false));
+  EXPECT_EQ(engine.listEmbeddings("full_user"), both);
+
+  // A label that is there can still be renewed.
+  EXPECT_TRUE(engine.setLabel("full_user", "first"));
+  EXPECT_TRUE(engine.trainUser("full_user", "second", false));
+  EXPECT_EQ(engine.listEmbeddings("full_user"), both);
+
+  // 0 means no limit.
+  setMaxEmbeddings(engine, 0);
+  EXPECT_TRUE(engine.trainUser("full_user", "third", true));
+  EXPECT_EQ(engine.listEmbeddings("full_user").size(), 3U);
 }
 
 TEST_F(AuthEngineTest, RemoveFailsCleanlyForAMalformedEmbeddingsEntry) {

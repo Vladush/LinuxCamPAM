@@ -6,9 +6,11 @@
 #include <unistd.h>
 #include <pwd.h>
 #include <dlfcn.h>
+#include <poll.h>
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <atomic>
 #include <fstream>
@@ -152,10 +154,34 @@ public:
   void set_response(const std::string &r) { response = r; }
   // The daemon reads the request and closes the connection without a reply.
   void set_no_reply() { reply = false; }
+  // The daemon answers with these bytes as they are, without a frame.
+  void set_raw_reply(const std::string &bytes) { raw_reply = bytes; }
+  // The daemon answers only after this time, and not at all when the client
+  // has closed the connection before.
+  void set_delay(int milliseconds) { delay_ms = milliseconds; }
   int get_requests() const { return requests; }
+  // The text of the last request.
+  std::string get_last_request() const {
+    const std::scoped_lock lock(request_mutex);
+    return last_request;
+  }
 
 private:
   static constexpr int kIpcTimeoutMs = 2000;
+
+  void answer(int client) const {
+    if (delay_ms > 0) {
+      pollfd gone{client, POLLRDHUP, 0};
+      if (poll(&gone, 1, delay_ms) > 0) return;
+    }
+    if (!raw_reply.empty()) {
+      (void)send(client, raw_reply.data(), raw_reply.size(), MSG_NOSIGNAL);
+      return;
+    }
+    if (reply) {
+      linuxcampam::protocol::send_message(client, response, kIpcTimeoutMs);
+    }
+  }
 
   void run() {
     while (running) {
@@ -163,9 +189,12 @@ private:
       if (client >= 0) {
         requests++;
         std::string req;
-        if (linuxcampam::protocol::recv_message(client, req, kIpcTimeoutMs) &&
-            reply) {
-          linuxcampam::protocol::send_message(client, response, kIpcTimeoutMs);
+        if (linuxcampam::protocol::recv_message(client, req, kIpcTimeoutMs)) {
+          {
+            const std::scoped_lock lock(request_mutex);
+            last_request = req;
+          }
+          answer(client);
         }
         close(client);
       }
@@ -178,6 +207,10 @@ private:
   std::string response = "AUTH_SUCCESS";
   std::atomic<bool> reply{true};
   std::atomic<int> requests{0};
+  std::atomic<int> delay_ms{0};
+  std::string raw_reply;
+  mutable std::mutex request_mutex;
+  std::string last_request;
 };
 
 #include <filesystem>
@@ -220,18 +253,29 @@ protected:
     }
   }
 
-  // sudo with the face module first and the password module after it.
-  static void write_sudo_stack() {
-    std::ofstream etc(std::string(PAM_IT_DIR) + "/etc/sudo");
+  // The face module alone: pam_authenticate() returns what the module returns.
+  static void write_face_only_stack() {
+    std::ofstream etc(std::string(PAM_IT_DIR) + "/etc/face_only");
+    etc << "auth [success=done default=die] " << PAM_IT_DIR
+        << "/modules/pam_linuxcampam_it.so no_welcome\n";
+  }
+
+  static void write_sudo_stack() { write_stack("sudo"); }
+
+  // The face module first and the password module after it.
+  static void write_stack(const std::string &service) {
+    std::ofstream etc(std::string(PAM_IT_DIR) + "/etc/" + service);
     etc << "auth [success=2 default=ignore] " << PAM_IT_DIR << "/modules/pam_linuxcampam_it.so no_welcome\n";
     etc << "auth [success=1 default=ignore] " << PAM_IT_DIR << "/modules/pam_fake_unix.so\n";
     etc << "auth requisite pam_deny.so\n";
     etc << "auth required  pam_permit.so\n";
   }
 
-  void write_config(const std::string &kde_lockscreen, const std::string &extra = "") {
+  void write_config(const std::string &kde_lockscreen, const std::string &extra = "",
+                    uid_t min_uid = 0) {
     std::ofstream cfg(std::string(PAM_IT_DIR) + "/config.ini");
-    cfg << "[Security]\nkde_lockscreen=" << kde_lockscreen << "\nmin_uid=0\n" << extra;
+    cfg << "[Security]\nkde_lockscreen=" << kde_lockscreen
+        << "\nmin_uid=" << min_uid << "\n" << extra;
   }
 
   void remove_kwallet_rule() {
@@ -249,7 +293,8 @@ protected:
 
   // user_name: the user to authenticate; empty for the user who runs the test.
   int run_pam(ScriptedConversation &conv_data, const char *service = "kde",
-              const char *ruser = nullptr, const std::string &user_name = "") {
+              const char *ruser = nullptr, const std::string &user_name = "",
+              const char *rhost = nullptr) {
     pam_handle_t *pamh = nullptr;
     struct pam_conv conv = {ScriptedConversation::conv, &conv_data};
     std::string confdir = std::string(PAM_IT_DIR) + "/etc";
@@ -259,6 +304,10 @@ protected:
       return -1;
     }
     if (ruser != nullptr && pam_set_item(pamh, PAM_RUSER, ruser) != PAM_SUCCESS) {
+      pam_end(pamh, PAM_SYSTEM_ERR);
+      return -1;
+    }
+    if (rhost != nullptr && pam_set_item(pamh, PAM_RHOST, rhost) != PAM_SUCCESS) {
       pam_end(pamh, PAM_SYSTEM_ERR);
       return -1;
     }
@@ -565,6 +614,127 @@ TEST_F(PamIntegrationTest, RefusedRequestIsServiceUnavailableNotAuthError) {
     EXPECT_EQ(run_pam(c, "refusal"), PAM_AUTH_ERR);
     EXPECT_EQ(d.get_requests(), 1);
   }
+}
+
+// --- Requests that must not reach the daemon ---
+
+TEST_F(PamIntegrationTest, RequestFromAnotherHostSkipsFace) {
+  // The fake logind knows no session here, so only PAM_RHOST and the name of
+  // the service can say that a request is remote.
+  write_config("legacy", "require_confirmation=false\n");
+  write_sudo_stack();
+  {
+    FakeDaemon d;
+    ScriptedConversation c{{"secret"}};
+    EXPECT_EQ(run_pam(c, "sudo", nullptr, "", "203.0.113.7"), PAM_SUCCESS);
+    EXPECT_EQ(d.get_requests(), 0);
+    EXPECT_EQ(c.prompts, 1); // the password
+  }
+  // The control: this machine under the name that some programs set.
+  {
+    FakeDaemon d;
+    ScriptedConversation c;
+    EXPECT_EQ(run_pam(c, "sudo", nullptr, "", "localhost"), PAM_SUCCESS);
+    EXPECT_EQ(d.get_requests(), 1);
+    EXPECT_EQ(c.prompts, 0);
+  }
+  // sshd is remote also when it names no host.
+  write_stack("sshd");
+  {
+    FakeDaemon d;
+    ScriptedConversation c{{"secret"}};
+    EXPECT_EQ(run_pam(c, "sshd"), PAM_SUCCESS);
+    EXPECT_EQ(d.get_requests(), 0);
+    EXPECT_EQ(c.prompts, 1);
+  }
+}
+
+TEST_F(PamIntegrationTest, UserBelowMinUidSkipsFace) {
+  // The user of the lookup has the UID of the user who runs the tests.
+  write_config("legacy", "require_confirmation=false\n", getuid() + 1U);
+  write_sudo_stack();
+  {
+    FakeDaemon d;
+    ScriptedConversation c{{"secret"}};
+    EXPECT_EQ(run_pam(c, "sudo", nullptr, kLookupUser), PAM_SUCCESS);
+    EXPECT_EQ(d.get_requests(), 0);
+    EXPECT_EQ(c.prompts, 1);
+  }
+  // A UID that is equal to the limit is allowed. For root the limit is then
+  // 0, which turns the check off.
+  write_config("legacy", "require_confirmation=false\n", getuid());
+  {
+    FakeDaemon d;
+    ScriptedConversation c;
+    EXPECT_EQ(run_pam(c, "sudo", nullptr, kLookupUser), PAM_SUCCESS);
+    EXPECT_EQ(d.get_requests(), 1);
+    EXPECT_EQ(c.prompts, 0);
+  }
+}
+
+TEST_F(PamIntegrationTest, UnknownUserIsRefused) {
+  write_config("legacy", "require_confirmation=false\n");
+  write_face_only_stack();
+  FakeDaemon d;
+  ScriptedConversation c;
+  EXPECT_EQ(run_pam(c, "face_only", nullptr, "linuxcampam_it_nobody"),
+            PAM_USER_UNKNOWN);
+  EXPECT_EQ(d.get_requests(), 0);
+}
+
+TEST_F(PamIntegrationTest, RequestNamesTheUserToAuthenticate) {
+  write_config("legacy", "require_confirmation=false\n");
+  write_face_only_stack();
+  FakeDaemon d;
+  ScriptedConversation c;
+  EXPECT_EQ(run_pam(c, "face_only", nullptr, kLookupUser), PAM_SUCCESS);
+  EXPECT_EQ(d.get_requests(), 1);
+  EXPECT_EQ(d.get_last_request(), std::string("AUTH_REQUEST ") + kLookupUser);
+}
+
+// --- A daemon that is absent, talks nonsense or hangs ---
+
+TEST_F(PamIntegrationTest, MissingDaemonIsServiceUnavailable) {
+  write_config("legacy", "require_confirmation=false\n");
+  write_face_only_stack();
+  ScriptedConversation c;
+  EXPECT_EQ(run_pam(c, "face_only"), PAM_AUTHINFO_UNAVAIL);
+}
+
+TEST_F(PamIntegrationTest, OnlyTheExactSuccessReplyIsASuccess) {
+  write_config("legacy", "require_confirmation=false\n");
+  write_face_only_stack();
+  for (const char *reply :
+       {"AUTH_SUCCESSFUL", "AUTH_SUCCESS ", "auth_success", "garbage", ""}) {
+    SCOPED_TRACE(reply);
+    FakeDaemon d;
+    d.set_response(reply);
+    ScriptedConversation c;
+    EXPECT_EQ(run_pam(c, "face_only"), PAM_AUTH_ERR);
+    EXPECT_EQ(d.get_requests(), 1);
+  }
+  // The right words, but not in a frame of the protocol.
+  {
+    FakeDaemon d;
+    d.set_raw_reply("AUTH_SUCCESS");
+    ScriptedConversation c;
+    EXPECT_EQ(run_pam(c, "face_only"), PAM_AUTHINFO_UNAVAIL);
+    EXPECT_EQ(d.get_requests(), 1);
+  }
+}
+
+TEST_F(PamIntegrationTest, HangingDaemonDoesNotHoldTheLogin) {
+  // The module waits for the timeout of the config and four seconds more. The
+  // daemon would accept the face, but only long after that.
+  constexpr int kMuchLaterMs = 60000;
+  write_config("legacy",
+               "require_confirmation=false\n[Auth]\ntimeout_ms=1\n");
+  write_face_only_stack();
+  FakeDaemon d;
+  d.set_delay(kMuchLaterMs);
+  ScriptedConversation c;
+  EXPECT_EQ(run_pam(c, "face_only"), PAM_AUTHINFO_UNAVAIL);
+  EXPECT_EQ(d.get_requests(), 1);
 }
 
 // --- A user name that the daemon cannot take ---
