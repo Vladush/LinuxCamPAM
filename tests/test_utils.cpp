@@ -392,7 +392,7 @@ TEST(UtilsTest, GetIrEmitterVersionTimesOutAndReapsProcessGroup) {
       "echo $! > '" +
           pid_file.string() +
           "'\n"
-          "wait\n");
+          "exec sleep 30\n");
 
   // The script must have started its child and written the ID before the
   // deadline, also under an emulator: so this deadline is not a short one.
@@ -575,7 +575,7 @@ TEST(UtilsTest, ExecuteCommandSpawnLeavesACommandRunningAtTheDeadline) {
       "echo \"$$ $!\" > '" +
           pid_file.string() +
           "'\n"
-          "wait\n");
+          "exec sleep 30\n");
 
   ProcessGroupKiller killer;
   const auto start = std::chrono::steady_clock::now();

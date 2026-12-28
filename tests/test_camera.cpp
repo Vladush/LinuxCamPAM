@@ -69,7 +69,7 @@ TEST_F(CameraTest, TriggerIrEmitterTimesOutAndReapsProcessGroup) {
     f << "#!/bin/sh\n"
       << "sleep 30 &\n"
       << "echo $! > '" << pid_file.string() << "'\n"
-      << "wait\n";
+      << "exec sleep 30\n";
   }
   ASSERT_EQ(chmod(script.c_str(), 0755), 0);
 
