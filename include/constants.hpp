@@ -23,6 +23,11 @@ inline constexpr int YUNET_FACE_SCORE_INDEX = 14;
 inline constexpr int IR_EMITTER_VERSION_TIMEOUT_MS = 2000;
 inline constexpr int IR_EMITTER_TRIGGER_TIMEOUT_MS = 5000;
 inline constexpr int LOCK_COMMAND_TIMEOUT_MS = 10000;
+// A failed lock command is run again while the user is away. The wait doubles
+// from the first value up to the highest one. The tries include the first run.
+inline constexpr int LOCK_RETRY_FIRST_DELAY_MS = 1000;
+inline constexpr int LOCK_RETRY_MAX_DELAY_MS = 60000;
+inline constexpr int LOCK_MAX_TRIES = 11;
 inline constexpr int MIN_LOCKOUT_DURATION_SEC = 1;
 inline constexpr float MIN_AUTH_THRESHOLD = 0.2f;
 inline constexpr float MIN_DETECTION_THRESHOLD = 0.1f;

@@ -134,10 +134,30 @@ lock_command = loginctl lock-sessions
 - **always_wake_on_presence_detected**: If `true` (default), automatically emits a wake event whenever the user's presence is newly detected. **Security Warning:** Enabling this allows "zero-interaction" unlocking, which is vulnerable to unintended walk-by unlocks. Note that physical coercion is an inherent risk to all biometrics regardless of this setting. See the [Threat Model](THREAT_MODEL_AND_RISK_ASSESSMENT.md) for details.
 - **wake_confidence_threshold / lock_confidence_threshold**: Confidence thresholds (0-100) to trigger wake or lock. Decoupling these prevents rapid toggling.
 - **lock_timeout_seconds**: Time in seconds the user must be absent before the `lock_command` is executed.
-- **lock_command**: The executable to run when locking. It is checked when the daemon starts: a command line with a quote that is not closed stops the start. `#` and `;` begin a comment unless they stand inside double quotes, so write a colour as `"#000000"`. The daemon waits up to 10 seconds for the command. A command that is still running then is left running, so a screen locker that stays in the foreground keeps the screen locked; it ends when the service stops or restarts. At most eight such commands run at the same time; a further one is ended after its 10 seconds.
+- **lock_command**: The executable to run when locking. It is checked when the daemon starts: a command line with a quote that is not closed stops the start. `#` and `;` begin a comment unless they stand inside single or double quotes, so write a colour as `"#000000"`. Quote a path with a space on its own: `"/opt/my locker" --color "#000000"`. Double quotes around the whole value are removed, so a path with a space and no arguments needs single quotes: `'/opt/my locker'`. The daemon waits up to 10 seconds for the command. A command that is still running then is left running, so a screen locker that stays in the foreground keeps the screen locked; it ends when the service stops or restarts. At most eight such commands run at the same time; a further one is ended after its 10 seconds.
+- **A failed lock command**: The daemon runs it again while you are still away. A command has failed when it ends with a status other than 0, cannot be started, or is ended by a signal. The daemon waits 1 second, then 2, 4, 8, 16, 32 and then 60 seconds between the runs. After 11 runs, about five minutes, it stops and logs that the screen is not locked. It also stops when the sensor sees you again. The next time you leave, it starts over. A command that is still running after 10 seconds does not count as failed, unless eight such commands run already: then it is ended and counts as failed.
 
 > [!WARNING]
-> **Secure Execution:** For security reasons, the `lock_command` is executed directly via `posix_spawnp` (bypassing `/bin/sh`). Shell features such as pipes (`|`), redirects (`>`), `&&`, and variable expansion are **not supported**. Ensure your command is a simple binary path with standard arguments (e.g., `swaylock -f -c 000000`).
+> **Secure Execution:** For security reasons, the `lock_command` is executed directly via `posix_spawnp` (bypassing `/bin/sh`). Shell features such as pipes (`|`), redirects (`>`), `&&`, and variable expansion are **not supported**. Use a program with plain arguments, for example `/usr/bin/loginctl lock-sessions`.
+
+**The command runs as root, inside the service.** It does not have the environment of your desktop: no `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_RUNTIME_DIR` or session bus. So a screen locker such as `swaylock`, `hyprlock` or `i3lock` does not work as `lock_command`. It cannot reach your screen and fails.
+
+Keep the default, `loginctl lock-sessions`. It asks logind to send a lock signal to all sessions. GNOME and KDE Plasma lock on this signal. On other desktops, start a helper in your own session that waits for the signal and runs the locker:
+
+```text
+# Sway: in the Sway config
+exec swayidle -w lock 'swaylock -f -c 000000'
+
+# i3: in the i3 config
+exec --no-startup-id xss-lock -- i3lock -n -c 000000
+
+# Hyprland: in hypridle.conf (hypridle must be running)
+general {
+    lock_cmd = pidof hyprlock || hyprlock
+}
+```
+
+`loginctl` reports success also when no desktop reacts to the signal. The daemon cannot see this. Test your setup once: run `sudo loginctl lock-sessions` and check that the screen locks.
 
 <!-- break blockquotes -->
 
@@ -150,18 +170,17 @@ lock_command = loginctl lock-sessions
 
 A helper script `linuxcampam-setup-config` is provided (and run at install time) to automatically detect connected cameras using `v4l2-ctl` and generate a compatible configuration. It is recommended to run this tool first before manually editing the config.
 
+The tool does not write the cameras that it finds into `config.ini`. As long as the file names no camera, the daemon searches for the cameras at each start, checks the kind of each camera at each request, and refuses a face while an IR camera that was used before is missing (see below). A camera in the file is taken as your decision and ends these checks. So the tool leaves that decision to you. A tool that saved what it sees could run just when the IR camera is switched off or not ready, and would then save the colour camera alone.
+
+If the file already has an active, non-empty `camera_path_ir` or `camera_path_rgb` line under `[Hardware]`, the tool updates it for a camera of that type that it finds. It uses the `/dev/v4l/by-path/` or `/dev/v4l/by-id/` name when there is one. It keeps a `/dev/v4l/` name of the file when the camera that it finds has no such name, when it is a `by-id` name, and when it still names the same camera. A line for a type of camera that it does not find stays, with a warning. The tool never takes a camera out of the file. A camera that offers grey and colour formats counts as a colour camera.
+
 If the `[Cameras]` section is missing, the system attempts to auto-detect your configuration:
 
 1. **Explicit Legacy Config**: If `Hardware.camera_path_ir` or `Hardware.camera_path_rgb` are present in `config.ini` (old format), they are honored.
-2. **Auto-Detection**: If no configuration is present:
-   - **Dual Setup**: If both `/dev/video2` and `/dev/video0` exist:
-     - Configures IR (`/dev/video2`) as **Mandatory**.
-     - Configures RGB (`/dev/video0`) as **Conditional** (min_brightness=40).
-   - **Single RGB**: If only `/dev/video0` exists:
-     - Configures it as **Mandatory**.
-   - **Single IR**: If only `/dev/video2` exists:
-     - Configures it as **Mandatory**.
-   - **Fallback**: Defaults to `/dev/video0` as generic mandatory if specific paths aren't found.
+2. **Auto-Detection**: If no configuration is present, the daemon picks the cameras by their pixel formats, not by their device numbers:
+   - **IR and colour camera**: IR is **Mandatory**, the colour camera is **Conditional** (min_brightness=40).
+   - **One of the two**: it is **Mandatory**.
+   - **Fallback**: otherwise the first camera that was found, as generic and **Mandatory**.
 
 A camera that was detected automatically and is gone later is not replaced by the one that is left. Under `adaptive`, verification is refused while the IR camera is missing, if the user has IR face data or if the daemon has seen an IR camera since it started. Under `strict` this holds for the RGB camera too. `lenient` accepts any one camera. The same holds when the device number of the IR camera now belongs to a colour camera. The daemon checks its cameras at each request and searches again when one is missing or has changed, so a camera that comes back, also under another device number, is found without a restart. The daemon log names the missing camera; `linuxcampam test <username>` does too, unless the pause after failed captures is active. `linuxcampam add` is refused while a camera that the daemon has seen is missing: connect it, or name the cameras in `config.ini` as the message says. The daemon forgets the cameras it has seen when the service restarts; the IR face data in a profile still counts then. Do not restart the service to add a user without the IR camera: such a user has no IR data and is verified on the RGB camera alone.
 

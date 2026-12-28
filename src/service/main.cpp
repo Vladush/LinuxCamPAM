@@ -394,6 +394,7 @@ int main(int argc, const char *const argv[]) {
                "it was ended by a signal, or too many lock commands were "
                "still running.");
     }
+    return status;
   });
   std::optional<HardwareManager> hw_manager;
   SensorFactory sensor_factory;

@@ -65,6 +65,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Walk-away lock**: A `lock_command` that fails is run again while the user is still away. The wait starts at 1 second and doubles up to 60 seconds. After 11 runs, about five minutes, the daemon logs that the screen is not locked and waits until it sees the user again. A command that is still running after 10 seconds does not count as failed. Before, one failure left the screen open until the user had come back and left again. The documented example `swaylock -f -c 000000` is gone: the command runs as root and cannot reach the screen of the user. Use `loginctl lock-sessions`, the default (#100).
+
 - **`config.ini` with mode 0600**: A screen locker runs the PAM module as the user and cannot read such a file, so face unlock did not work there and the log did not say why. The log line now names the file and the mode that it needs (`0644`). `linuxcampam-setup-config` makes the file readable, `scripts/install.sh` installs it with mode `0644` whatever the umask is, and the Debian and Arch packages print a warning after an upgrade. An upgrade does not change the mode itself (#98).
 - The configuration guide and the threat model no longer name `0600` as a valid mode for `config.ini`. The file must have mode `0644` and must not hold secrets (#98).
 
