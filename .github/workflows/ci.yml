@@ -379,27 +379,24 @@ jobs:
           name: ai-models
           path: arch
 
+      - name: Cache OpenCV Static
+        id: cache-opencv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: opencv_static
+          key: arch-x86_64-opencv-4.12.0-${{ hashFiles('scripts/build_opencv.sh', 'arch/PKGBUILD') }}
+
       - name: Retrieve OpenCV source
+        if: steps.cache-opencv.outputs.cache-hit != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: opencv-source
           path: arch
 
-      - name: Cache ccache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .ccache
-          key: arch-x86_64-ccache-${{ hashFiles('scripts/build_opencv.sh', 'arch/PKGBUILD') }}-${{ github.sha }}
-          restore-keys: |
-            arch-x86_64-ccache-${{ hashFiles('scripts/build_opencv.sh', 'arch/PKGBUILD') }}-
-            arch-x86_64-ccache-
-
       - name: Prepare build environment
         run: |
           source arch/PKGBUILD
-          pacman -S --needed --noconfirm ccache "${depends[@]}" "${makedepends[@]}" "${checkdepends[@]}"
-          sed -i 's/!ccache/ccache/' /etc/makepkg.conf
-          mkdir -p "$GITHUB_WORKSPACE/.ccache"
+          pacman -S --needed --noconfirm "${depends[@]}" "${makedepends[@]}" "${checkdepends[@]}"
           useradd -m builduser
           chown -R builduser:builduser "$GITHUB_WORKSPACE"
 
@@ -408,16 +405,20 @@ jobs:
         run: |
           # A local Git source includes the checked-out PR merge commit as well as tags.
           export LINUXCAMPAM_SOURCE="git+file://$GITHUB_WORKSPACE#commit=$GITHUB_SHA"
-          runuser -u builduser -- env LINUXCAMPAM_SOURCE="$LINUXCAMPAM_SOURCE" makepkg --verifysource
-          runuser -u builduser -- env LINUXCAMPAM_SOURCE="$LINUXCAMPAM_SOURCE" \
-            CCACHE_DIR="$GITHUB_WORKSPACE/.ccache" CCACHE_MAXSIZE="500M" \
+          export LINUXCAMPAM_OPENCV_STATIC="$GITHUB_WORKSPACE/opencv_static"
+          runuser -u builduser -- env \
+            LINUXCAMPAM_SOURCE="$LINUXCAMPAM_SOURCE" \
+            LINUXCAMPAM_OPENCV_STATIC="$LINUXCAMPAM_OPENCV_STATIC" \
+            makepkg --verifysource
+          runuser -u builduser -- env \
+            LINUXCAMPAM_SOURCE="$LINUXCAMPAM_SOURCE" \
+            LINUXCAMPAM_OPENCV_STATIC="$LINUXCAMPAM_OPENCV_STATIC" \
             makepkg --noconfirm
-          runuser -u builduser -- env CCACHE_DIR="$GITHUB_WORKSPACE/.ccache" ccache -s
 
       - name: Run the full test suite with installed models
         run: |
           bash arch/smoke-test.sh arch/*.pkg.tar.zst
-          TEST_IN_DOCKER=1 ctest --test-dir arch/src/LinuxCamPAM/build --output-on-failure
+          TEST_IN_DOCKER=1 ctest --test-dir arch/src/LinuxCamPAM/build --output-on-failure -j"$(nproc)"
 
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
