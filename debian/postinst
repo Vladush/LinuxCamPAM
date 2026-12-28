@@ -7,9 +7,6 @@ if [ "$1" = "configure" ]; then
     if [ -d /run/systemd/system ]; then
         echo "Reloading systemd daemon..."
         systemctl daemon-reload
-        echo "Enabling LinuxCamPAM service..."
-        # Don't start immediately, let user configure camera path if needed.
-        # systemctl enable linuxcampam.service
     fi
     
     # Wipe OpenCL cache - stale kernels break things after upgrades
@@ -27,9 +24,18 @@ if [ "$1" = "configure" ]; then
     chmod 700 /etc/linuxcampam/users
     chmod 755 /etc/linuxcampam/models
     
+    # A first install, or an install after a removal (preinst leaves a mark):
+    # the removal took the PAM profile out and disabled the service, so both
+    # are turned on. On an upgrade the choices of the administrator stay.
+    state_dir=/var/lib/linuxcampam
+    new_install=false
+    if [ -z "$2" ] || [ -e "$state_dir/reinstall" ]; then
+        new_install=true
+    fi
+
     # Run Camera Config Detection (only on fresh install, $2 is empty)
     if [ -z "$2" ] && [ -x /usr/bin/linuxcampam-setup-config ]; then
-        echo "Auto-configuring cameras..."
+        echo "Running the camera setup..."
         # The setup must ask nothing here. "timeout" puts it into a background
         # process group, where a read from the terminal stops it until the
         # timeout kills it; so the flag turns the questions off and the
@@ -41,25 +47,43 @@ if [ "$1" = "configure" ]; then
         echo "and to lock the configuration file."
     fi
 
+    # preinst or postrm cleared the immutable flag of config.ini, so that dpkg
+    # could work on the file. Set it again. Nothing below writes the file.
+    if [ -e "$state_dir/config-immutable" ] && [ -f /etc/linuxcampam/config.ini ]; then
+        if chattr +i /etc/linuxcampam/config.ini; then
+            rm -f "$state_dir/config-immutable"
+        else
+            echo "WARNING: could not lock /etc/linuxcampam/config.ini again." >&2
+            echo "Run 'sudo chattr +i /etc/linuxcampam/config.ini'." >&2
+        fi
+    fi
+
     echo "Registering LinuxCamPAM with PAM..."
-    
-    # 1. Create Backups (Robustness from scripts/postinst)
-    TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-    echo "Creating backups of PAM configuration..."
+
+    # 1. Keep one copy of the PAM files as they were before this run, outside
+    # /etc/pam.d. Each run replaces it.
+    backup_dir=/var/backups/linuxcampam
+    mkdir -p "$backup_dir"
+    echo "Saving a copy of the PAM configuration to $backup_dir..."
     for file in common-auth common-account common-password common-session; do
         if [ -f "/etc/pam.d/$file" ]; then
-            cp "/etc/pam.d/$file" "/etc/pam.d/$file.$TIMESTAMP.bak"
-            echo "  Backed up $file -> $file.$TIMESTAMP.bak"
+            cp "/etc/pam.d/$file" "$backup_dir/$file"
         fi
     done
 
     # 2. Try automatic update
-    # The '--package' flag makes it non-interactive and respects our 'Default: yes'
-    # However, it will skip if local changes are detected.
-    pam-auth-update --package --enable linuxcampam
+    # '--package' is non-interactive and keeps the selection of the
+    # administrator. '--enable' selects our profile, for a new install only.
+    # Both skip the update if local changes are detected.
+    if [ "$new_install" = true ]; then
+        pam-auth-update --package --enable linuxcampam
+    else
+        pam-auth-update --package
+    fi
 
-    # 3. Verify and Interactive Fallback
-    if ! grep -q "pam_linuxcampam.so" /etc/pam.d/common-auth; then
+    # 3. Verify and Interactive Fallback. New install only: on an upgrade a
+    # missing module is the choice of the administrator.
+    if [ "$new_install" = true ] && ! grep -q "pam_linuxcampam.so" /etc/pam.d/common-auth; then
         echo ""
         echo "WARNING: LinuxCamPAM was NOT automatically enabled."
         echo "This is likely due to existing local manual modifications to /etc/pam.d/common-*."
@@ -88,12 +112,22 @@ if [ "$1" = "configure" ]; then
             /etc/linuxcampam/config.ini 2>&1) || config_check_status=$?
     fi
 
-    # Reload systemd and restart service if running
+    # Reload systemd. A new install enables and starts the service. An upgrade
+    # only restarts a service that runs now.
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
-        systemctl enable linuxcampam.service || true
-        systemctl restart linuxcampam.service || true
+        # preinst moved the unit file that the enable links pointed to.
+        if [ -e "$state_dir/unit-moved" ]; then
+            systemctl reenable linuxcampam.service || true
+        fi
+        if [ "$new_install" = true ]; then
+            systemctl enable linuxcampam.service || true
+            systemctl restart linuxcampam.service || true
+        else
+            systemctl try-restart linuxcampam.service || true
+        fi
     fi
+    rm -f "$state_dir/reinstall" "$state_dir/unit-moved" "$state_dir/unit-backup"
 
     if [ -x /usr/bin/linuxcampam ]; then
         /usr/bin/linuxcampam check-kde --brief || true
@@ -109,8 +143,13 @@ if [ "$1" = "configure" ]; then
     echo "3. Run 'sudo linuxcampam add <your_username>' to enroll your face."
     echo "4. Test with 'linuxcampam test'"
     echo ""
-    echo "NOTE: Face authentication is now ENABLED for login/sudo."
-    echo "If you need to disable it, remove package or run 'sudo pam-auth-update' and uncheck it."
+    if grep -q "pam_linuxcampam.so" /etc/pam.d/common-auth; then
+        echo "NOTE: Face authentication is now ENABLED for login/sudo."
+        echo "If you need to disable it, remove package or run 'sudo pam-auth-update' and uncheck it."
+    else
+        echo "NOTE: Face authentication is NOT enabled in PAM."
+        echo "To enable it, run 'sudo pam-auth-update' and check it."
+    fi
 
     # Exit status 1 is the answer "refused". Anything else (a timeout, a
     # daemon that could not run) is not reported as a refusal.
@@ -123,5 +162,8 @@ if [ "$1" = "configure" ]; then
         echo "The 'Breaking' entries of the changelog list the settings that are"
         echo "checked more strictly now. After the correction run:"
         echo "  sudo systemctl restart linuxcampam.service"
+    elif [ "$config_check_status" -eq 0 ]; then
+        # Accepted, but with something that the administrator should know.
+        printf '%s\n' "$config_check_output" | grep '^Warning:' || true
     fi
 fi

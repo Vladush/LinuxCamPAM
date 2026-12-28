@@ -64,6 +64,8 @@ sudo apt install ./linuxcampam_*.deb
 
 That's it! `apt` handles all dependencies for you.
 
+To upgrade, run the same command with the newer file. An upgrade keeps your choices. A module that you unticked in `pam-auth-update` stays off. A disabled or stopped service is not started. A `config.ini` that you locked is locked again.
+
 ### Option B: Build from Source (Quickest System Build)
 
 This installer targets Kubuntu, Ubuntu, and Debian. For Arch Linux, use the [makepkg self-build instructions](#arch-linux-build-community-add-on) below.
@@ -120,7 +122,7 @@ Then install the generated package:
 sudo apt install ./linuxcampam_*.deb
 ```
 
-The package installation will automatically backup your PAM config, configure the cameras, and enable the module.
+Each installation and upgrade saves a copy of your PAM files to `/var/backups/linuxcampam`; it replaces the copy before it. The first installation also runs the camera setup and enables the module.
 
 ### Build Options (CMake)
 
