@@ -158,7 +158,7 @@ Run `makepkg` as your normal user; it requests elevated privileges to install de
 **Post-Installation (Arch Linux):**
 The package leaves initial service activation and PAM configuration to you. Complete these steps in order:
 
-1. **Configure your cameras:**
+1. **Run the camera setup:**
 
    ```bash
    sudo linuxcampam-setup-config
@@ -260,7 +260,7 @@ The configuration file is at `/etc/linuxcampam/config.ini`. It must have mode `0
 
 > **Need help choosing a config?** Check the [Configuration Decision Tree](docs/USER_FLOWS.md#2-configuration-helper-which-setup-is-right-for-me).
 
-The Debian/Ubuntu installer runs a smart detection script (`linuxcampam-setup-config`) to auto-configure your cameras. Arch users run it during the manual setup above. You can re-run it at any time, then restart the daemon to load the new settings:
+The Debian/Ubuntu installer runs a smart detection script (`linuxcampam-setup-config`) to check your cameras. Arch users run it during the manual setup above. It does not write the cameras into `config.ini`: as long as the file names no camera, the daemon finds them itself at each start. If the file already names cameras under `[Hardware]`, the script updates these lines. You can re-run it at any time, then restart the daemon to load the new settings:
 
 ```bash
 sudo linuxcampam-setup-config

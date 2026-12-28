@@ -1,7 +1,7 @@
 # LinuxCamPAM Configuration Guide
 
 > [!IMPORTANT]
-> If you opted to enable the **Immutable Flag** when prompted by the setup script during installation, your text editor will refuse to save changes (even with `sudo`). You must run `sudo chattr -i /etc/linuxcampam/config.ini` before manually editing it. You can lock it again afterward with `sudo chattr +i`.
+> If you opted to enable the **Immutable Flag** when prompted by the setup script during installation, your text editor will refuse to save changes (even with `sudo`). You must run `sudo chattr -i /etc/linuxcampam/config.ini` before manually editing it. You can lock it again afterward with `sudo chattr +i`. You do not have to unlock it for a Debian package upgrade or removal. The package unlocks the file, and locks it again after an install or upgrade.
 
 ## Multi-Camera Support
 
@@ -29,7 +29,7 @@ names = cam_ir, cam_rgb
 
 #### 2. Configure Each Camera
 
-Create a section `[Camera.<id>]` for each identifier defined above.
+Create a section `[Camera.<id>]` for each identifier defined above. The daemon does not start when a section is missing or empty.
 
 ```ini
 [Camera.cam_ir]
@@ -106,6 +106,8 @@ ir_ambient_subtraction = off  ; on | off. Deferred in this release (must be off/
 #### Embedding Labels
 
 New and renamed embedding labels (`setLabel`, `train --new`, or creating a new label during `train`) must be 1 to 32 characters using `[a-zA-Z0-9_.-]`, without a leading `.` or `..`. Existing legacy labels (such as labels containing spaces) remain valid for `remove` and in-place `train` refinement.
+
+`linuxcampam remove` deletes a label from all face data in the profile, also from that of a camera that is not in `config.ini` now. `linuxcampam list` shows the labels of the configured cameras. With an `ir` or `rgb` camera it shows the labels of both types.
 
 #### 5. Proximity Sensor (Optional)
 
@@ -246,8 +248,6 @@ Every local user can read the file, so do not put secrets into it, for example a
 
 These permissions prevent unprivileged modification. Advanced threats (e.g., rogue root scripts) can be mitigated using the following OS-level hardening techniques:
 
-##
-
 #### 1. The Immutable Flag (`chattr`) - *Highly Recommended*
 
 The simplest and most effective defense is making the configuration file immutable. Once set, not even the `root` user can modify, delete, or rename the file. *(Note: The interactive setup script provides a prompt to enable this easily).*
@@ -313,6 +313,16 @@ PAM waits for the configured deadline plus four seconds for IPC. Walk-away locki
 uses an independent timer and continues during verification, enrollment, or training.
 
 Enrollment (`add`), training (`train`) and the camera test without a user name run in the same worker. `linuxcampam test` normally sends your user name; that is a verification with the timeout above. The deadline of enrollment, training and the camera test without a user name is 60 seconds and has no setting. The daemon also ends them when the command is stopped, for example with Ctrl-C. The daemon serves one camera request at a time, so face login waits while a face is enrolled; PAM falls back to the password after its own deadline.
+
+Section and key names may be written in upper or lower case: `[auth]` and `[Auth]` are the
+same section. The same setting must not appear twice, also not in another case. Values keep
+their case.
+
+A setting that is not used does not stop the daemon. The daemon writes a warning with its
+name to the log at each start, and `linuxcampamd --check-config` prints it. Either the name
+is unknown, for example because of a typo, or another setting takes its place, such as
+`[Cameras] names` for `[Hardware] camera_path_ir`. Look for these warnings after each change:
+a misspelled `policy` leaves the default policy in force.
 
 Malformed INI syntax, invalid recognized values, and configuration read errors reject
 the new configuration. A missing configuration file continues to use defaults.

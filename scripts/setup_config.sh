@@ -76,10 +76,11 @@ configure_kde() (
     if (in_sec && !done) { print "kde_lockscreen = " mode; done = 1 }
     section = $0
     sub(/[;#].*$/, "", section)
-    gsub(/^[[:space:]]+|[[:space:]]+$/, "", section)
-    in_sec = (section == "[Security]")
+    # The daemon also accepts spaces inside the brackets.
+    gsub(/[[:space:]]+/, "", section)
+    in_sec = (tolower(section) == "[security]")
 }
-in_sec && /^[[:space:]]*kde_lockscreen[[:space:]]*=/ {
+in_sec && tolower($0) ~ /^[[:space:]]*kde_lockscreen[[:space:]]*=/ {
     if (!done) { print "kde_lockscreen = " mode; done = 1 }
     next
 }
@@ -120,8 +121,26 @@ for arg in "$@"; do
     fi
 done
 
+# Debian does not need the sudo package, and the package script is root already.
+command -v sudo > /dev/null || sudo() { "$@"; }
+
 # Handle Immutable Flag: Check if file is locked and temporarily unlock it
 WAS_IMMUTABLE=false
+# Puts the flag back on every way out that has not decided about it: an error,
+# "exit", Ctrl-C and TERM.
+restore_lock() {
+    local status=$?
+    trap - EXIT
+    if [ "$WAS_IMMUTABLE" = true ]; then
+        echo "[Setup] Restoring immutable lock on configuration file..."
+        sudo chattr +i "$CONFIG_FILE" ||
+            { echo "[Setup] Cannot restore immutable flag." >&2; status=1; }
+    fi
+    exit "$status"
+}
+trap restore_lock EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if [ -f "$CONFIG_FILE" ] && command -v lsattr &> /dev/null; then
     if lsattr "$CONFIG_FILE" 2>/dev/null | cut -c 5 | grep -q "i"; then
         WAS_IMMUTABLE=true
@@ -133,6 +152,8 @@ fi
 # Default values if nothing detected
 IR_CAM=""
 RGB_CAM=""
+# The pixel formats of a colour camera, as v4l2-ctl names them.
+COLOUR_FORMATS="MJPG|JPEG|H264|HEVC|YUYV|YVYU|UYVY|VYUY|NV12|NV21|YU12|YV12|RGB3|BGR3"
 
 echo "[Setup] detecting cameras..."
 
@@ -151,14 +172,16 @@ for dev in /dev/video*; do
         # GREY/Y8/Y16 usually indicates IR or specialized monochrome.
         # MJPG/YUYV usually indicates standard RGB webcam.
         
-        if echo "$formats" | grep -qE "GREY|Y8|Y10|Y12|Y16"; then
+        # A camera that also offers a colour format is not an IR camera.
+        if echo "$formats" | grep -qE "GREY|Y8|Y10|Y12|Y16" &&
+           ! echo "$formats" | grep -qE "$COLOUR_FORMATS"; then
             if [ -z "$IR_CAM" ]; then
                 IR_CAM="$dev"
                 echo "[Setup] Found IR Candidate: $dev"
             fi
         fi
         
-        if echo "$formats" | grep -qE "MJPG|YUYV|H264"; then
+        if echo "$formats" | grep -qE "$COLOUR_FORMATS"; then
             if [ -z "$RGB_CAM" ]; then
                 RGB_CAM="$dev"
                 echo "[Setup] Found RGB Candidate: $dev"
@@ -229,27 +252,128 @@ if [ ! -f "$CONFIG_FILE" ]; then
     exit 0
 fi
 
-update_ini() {
-    local section=$1
-    local key=$2
-    local value=$3
-    local file=$4
-    sudo sed -i "s|^$key = .*|$key = $value|" "$file"
+# Prints "ACTIVE EXAMPLE HEADER": the line numbers in file $3 of the active
+# "$2 =" line of section $1, of the last commented one and of the section
+# header. 0 means none. Upper and lower case are the same in section and key
+# names, as for the daemon; a second spelling would be a duplicate there.
+ini_find() {
+    awk -v want="[$1]" -v key="$2" '
+        BEGIN { want = tolower(want); key = tolower(key) }
+        /^[ \t]*\[/ {
+            name = $0
+            sub(/[;#].*$/, "", name)
+            gsub(/[ \t\r]/, "", name)
+            inside = (tolower(name) == want)
+            if (inside) header = NR
+            next
+        }
+        inside && tolower($0) ~ ("^[ \t]*" key "[ \t]*=") { active = NR }
+        inside && tolower($0) ~ ("^[ \t]*[;#][ \t]*" key "[ \t]*=") { example = NR }
+        END { print active + 0, example + 0, header + 0 }' "$3"
 }
+
+# Sets "key = value" in [section]. The active line is replaced. Without one, a
+# line is added after the commented example, else after the section header, else
+# with a new section at the end. Comment lines are never changed.
+update_ini() {
+    local section=$1 key=$2 value=$3 file=$4 found active example header
+    found=$(ini_find "$section" "$key" "$file")
+    read -r active example header <<< "$found"
+    if [ "$active" -gt 0 ]; then
+        sudo sed -i "${active}s|.*|$key = $value|" "$file"
+    elif [ "$example" -gt 0 ]; then
+        sudo sed -i "${example}a $key = $value" "$file"
+    elif [ "$header" -gt 0 ]; then
+        sudo sed -i "${header}a $key = $value" "$file"
+    else
+        printf '\n[%s]\n%s = %s\n' "$section" "$key" "$value" | sudo tee -a "$file" > /dev/null
+    fi || { echo "[Setup] Error: could not set $key in $file." >&2; return 1; }
+}
+
+# Prints a udev name of camera $1 that stays the same when the video numbers
+# change, or $1 when udev made none that the daemon accepts.
+stable_camera_path() {
+    local link
+    for link in /dev/v4l/by-path/* /dev/v4l/by-id/*; do
+        if [[ "${link##*/}" =~ ^[A-Za-z0-9._:-]+$ && "$link" != *..* && "$link" -ef "$1" ]]; then
+            printf '%s\n' "$link"
+            return 0
+        fi
+    done
+    printf '%s\n' "$1"
+}
+
+# Prints the camera that the active [Hardware] line of key $1 names. Prints
+# nothing when there is no such line or when it is empty: the daemon takes both
+# as "no camera named".
+camera_line() {
+    local active
+    active=$(ini_find Hardware "$1" "$CONFIG_FILE")
+    active=${active%% *}
+    [ "$active" -gt 0 ] || return 0
+    sed -n "${active}{s/^[^=]*=//;s/[;#].*//;s/[\"[:space:]]//g;p;}" "$CONFIG_FILE"
+}
+
+# The setup never adds a camera to the file and never takes one out.
+#
+# The daemon searches for the cameras itself as long as the file names none. It
+# then checks the kind of each camera before each verification, and it refuses
+# a face while an IR camera that was used before is missing. A camera in the
+# file is taken as a decision of the administrator and ends these checks. A
+# setup that saved what it sees would make that decision by accident: with the
+# IR camera switched off it would save the colour camera alone, and a udev
+# by-path name is the name of a USB port, not of a camera.
+#
+# Updates the [Hardware] line of key $1 to camera $2, when the file names a
+# camera there.
+save_camera() {
+    local key=$1 path=$2 current
+    current=$(camera_line "$key")
+    [ -n "$current" ] || return 0
+    # A udev name of the file stays in three cases. The camera that was found
+    # has none: a number can belong to another camera after the next start. It
+    # is a by-id name: that names the camera itself, and a by-path name only
+    # the port. It still names the camera that was found.
+    if [[ "$current" == /dev/v4l/by-* ]] &&
+       { [[ "$current" == /dev/v4l/by-id/* || "$path" != /dev/v4l/by-* ]] ||
+         [ "$current" -ef "$path" ]; }; then
+        echo "[Setup] Kept '$key = $current'."
+        return 0
+    fi
+    update_ini "Hardware" "$key" "$path" "$CONFIG_FILE"
+}
+
+# Says that the [Hardware] line of key $1 stays, although no camera of its type
+# was found.
+keep_camera_line() {
+    local key=$1 current
+    current=$(camera_line "$key")
+    [ -n "$current" ] || return 0
+    echo "[Setup] WARNING: kept '$key = $current'. No camera of this type was detected now."
+    echo "        If it was removed for good, or if the line names a camera of the other"
+    echo "        type (older versions of this setup wrote that), delete the line from"
+    echo "        $CONFIG_FILE."
+}
+
+IR_PATH=""
+RGB_PATH=""
+if [ -n "$IR_CAM" ]; then IR_PATH=$(stable_camera_path "$IR_CAM"); fi
+if [ -n "$RGB_CAM" ]; then RGB_PATH=$(stable_camera_path "$RGB_CAM"); fi
 
 if [ -n "$IR_CAM" ] && [ -n "$RGB_CAM" ]; then
     echo "[Setup] Mode: IR + RGB (Preferred)"
-    update_ini "Hardware" "camera_path_ir" "$IR_CAM" "$CONFIG_FILE"
-    update_ini "Hardware" "camera_path_rgb" "$RGB_CAM" "$CONFIG_FILE"
+    save_camera camera_path_ir "$IR_PATH"
+    save_camera camera_path_rgb "$RGB_PATH"
     # Keep min_brightness default (40)
 elif [ -n "$IR_CAM" ]; then
     echo "[Setup] Mode: IR Only"
-    update_ini "Hardware" "camera_path_ir" "$IR_CAM" "$CONFIG_FILE"
-    update_ini "Hardware" "camera_path_rgb" "$IR_CAM" "$CONFIG_FILE"
+    save_camera camera_path_ir "$IR_PATH"
+    keep_camera_line camera_path_rgb
 elif [ -n "$RGB_CAM" ]; then
     echo "[Setup] Mode: RGB Only"
-    update_ini "Hardware" "camera_path_ir" "$RGB_CAM" "$CONFIG_FILE"
-    update_ini "Hardware" "camera_path_rgb" "$RGB_CAM" "$CONFIG_FILE"
+    echo "[Setup] If this machine has an IR camera, connect it before you enroll a face."
+    save_camera camera_path_rgb "$RGB_PATH"
+    keep_camera_line camera_path_ir
 else
     echo ""
     echo "=============================================="
@@ -276,6 +400,14 @@ else
         echo ""
         exit 1
     fi
+fi
+
+camera_list=$(ini_find Cameras names "$CONFIG_FILE")
+if [ -n "$IR_CAM$RGB_CAM" ] && [ "${camera_list%% *}" -eq 0 ] &&
+   [ -z "$(camera_line camera_path_ir)$(camera_line camera_path_rgb)" ]; then
+    echo "[Setup] No camera is saved in $CONFIG_FILE. The daemon searches for the cameras"
+    echo "        at each start and checks the kind of each camera. To name a camera"
+    echo "        yourself, see 'man linuxcampam.conf'."
 fi
 
 echo "[Setup] Checking System RAM and CPU..."
@@ -308,15 +440,8 @@ else
     KEEP_ALIVE=0
 fi
 
-# Ensure [Performance] section exists or append it
-if ! grep -q "\[Performance\]" "$CONFIG_FILE"; then
-    echo "" | sudo tee -a "$CONFIG_FILE"
-    echo "[Performance]" | sudo tee -a "$CONFIG_FILE"
-    echo "model_keep_alive_sec = $KEEP_ALIVE" | sudo tee -a "$CONFIG_FILE"
-else
-    # Update existing
-    update_ini "Performance" "model_keep_alive_sec" "$KEEP_ALIVE" "$CONFIG_FILE"
-fi
+# Adds the [Performance] section when the file has none.
+update_ini "Performance" "model_keep_alive_sec" "$KEEP_ALIVE" "$CONFIG_FILE"
 
 
 echo "[Setup] Checking Init System (Systemd vs Non-Systemd)..."
@@ -328,21 +453,24 @@ else
     LOG_FILE="/var/log/linuxcampam.log"
 fi
 
-# Ensure [General] section exists
-if ! grep -q "\[General\]" "$CONFIG_FILE"; then
-    echo "" | sudo tee -a "$CONFIG_FILE"
-    echo "[General]" | sudo tee -a "$CONFIG_FILE"
-    echo "log_level = info" | sudo tee -a "$CONFIG_FILE"
-    if [ -n "$LOG_FILE" ]; then
-        echo "log_file = $LOG_FILE" | sudo tee -a "$CONFIG_FILE"
-    fi
-else
-    # Only set log_file if it's missing (respect existing user config)
-    if [ -n "$LOG_FILE" ]; then
-        if ! grep -q "log_file" "$CONFIG_FILE"; then
-            echo "log_file = $LOG_FILE" | sudo tee -a "$CONFIG_FILE"
-        fi
-    fi
+# A file without a [General] section gets one.
+general=$(ini_find General log_level "$CONFIG_FILE")
+if [ "${general##* }" -eq 0 ]; then
+    update_ini "General" "log_level" "info" "$CONFIG_FILE"
+fi
+# Only set log_file if the file does not name it at all, also not in a comment
+# (respect existing user config). It goes into [General]: at the end of the
+# file it would belong to the last section, where the daemon does not read it.
+if [ -n "$LOG_FILE" ] && ! grep -qi "log_file" "$CONFIG_FILE"; then
+    update_ini "General" "log_file" "$LOG_FILE" "$CONFIG_FILE"
+fi
+
+# A screen locker runs the PAM module as the user, so every user must be able to
+# read the file. It holds no secrets.
+config_mode=$(stat -c %a -- "$CONFIG_FILE")
+if (( (8#$config_mode & 8#004) == 0 )); then
+    sudo chmod a+r "$CONFIG_FILE"
+    echo "[Setup] $CONFIG_FILE had mode $config_mode. Every user can read it now; screen lockers need this."
 fi
 
 echo "[Setup] Config updated."
@@ -359,6 +487,7 @@ if [ "$FORCE_LOCK" = true ]; then
         echo "[Setup] 'chattr' command not found. Skipping lock."
     fi
     echo "====================================================================="
+    WAS_IMMUTABLE=false
 elif [ "$NON_INTERACTIVE" != true ] && [ -t 0 ] && [ "$DEBIAN_FRONTEND" != "noninteractive" ]; then
     echo ""
     echo "====================================================================="
@@ -378,10 +507,6 @@ elif [ "$NON_INTERACTIVE" != true ] && [ -t 0 ] && [ "$DEBIAN_FRONTEND" != "noni
         echo "[Setup] Configuration left unlocked."
     fi
     echo "====================================================================="
-else
-    # Non-interactive mode (e.g., automated apt upgrade)
-    if [ "$WAS_IMMUTABLE" = true ] && command -v chattr &> /dev/null; then
-        echo "[Setup] Restoring immutable lock on configuration file..."
-        sudo chattr +i "$CONFIG_FILE" || true
-    fi
+    WAS_IMMUTABLE=false
 fi
+# In every other run (e.g. an apt upgrade) the EXIT trap restores the lock.

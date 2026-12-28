@@ -3,8 +3,8 @@
 import os
 from pathlib import Path
 import pty
+import re
 import shutil
-import stat
 import subprocess
 import tempfile
 import unittest
@@ -65,6 +65,13 @@ class SetupConfigTest(unittest.TestCase):
         self.assertEqual(len(list(self.root.glob("*.bak"))), 1)
         self.assertEqual(list(self.root.glob(".config.ini.*")), [])
 
+    def test_names_in_another_case_are_replaced_not_added(self):
+        # A second [Security] kde_lockscreen would be a duplicate, and the daemon would not start.
+        self.config.write_text("[security]\nKDE_Lockscreen=auto\n")
+        result = self.run_setup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.config.read_text(), "[security]\nkde_lockscreen = legacy\n")
+
     def test_each_failure_restores_immutable_flag_and_removes_temporary_file(self):
         original = self.config.read_text()
         for operation in ["mktemp", "cp", "chmod", "chown", "mv"]:
@@ -120,7 +127,7 @@ class IrEmitterSetupTest(unittest.TestCase):
         # Only these commands exist, so the host's apt-get and emitter tool are hidden.
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        for tool in ["awk", "bash", "cat", "cut", "grep", "mktemp", "readlink", "rm", "sed", "stat", "tee"]:
+        for tool in ["awk", "bash", "cat", "chmod", "cut", "grep", "mktemp", "readlink", "rm", "sed", "stat", "tee"]:
             (self.bin / tool).symlink_to(shutil.which(tool))
         self.mock("sudo", 'exec "$@"')
         # Nothing may be downloaded. A call is recorded.
@@ -262,6 +269,15 @@ class IrEmitterSetupTest(unittest.TestCase):
         self.assertIn("[Paths]", result.stdout)
         self.assert_cameras_saved()
 
+    def test_sections_in_another_case_are_not_added_again(self):
+        self.config.write_text("[hardware]\ncamera_path_ir = old\ncamera_path_rgb = old\n"
+                               "[performance]\nmodel_keep_alive_sec = 0\n[general]\nlog_file =\n")
+        result = self.run_script(subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("[Performance]", self.config.read_text())
+        self.assertNotIn("[General]", self.config.read_text())
+        self.assert_cameras_saved()
+
     def test_non_interactive_flag_asks_nothing_at_a_terminal(self):
         """The package script passes the flag. A question during an install cannot be answered."""
         self.mock("apt-get", "exit 1")
@@ -278,6 +294,13 @@ class IrEmitterSetupTest(unittest.TestCase):
         self.assertNotIn("Would you like", result.stdout + result.stderr)
         self.assertNotIn("Configuration LOCKED", result.stdout)
         self.assert_cameras_saved()
+
+    def test_config_becomes_readable_for_screen_lockers(self):
+        self.config.chmod(0o600)
+        result = self.run_script(subprocess.DEVNULL)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.config.stat().st_mode & 0o777, 0o644)
+        self.assertIn("had mode 600", result.stdout)
 
     def test_with_apt_still_offers_the_installer(self):
         self.mock("apt-get", "exit 1")
@@ -386,6 +409,306 @@ class IrEmitterInstallerTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("/root", result.stderr)
             self.assertFalse(self.build_log.exists())
+
+
+class CameraConfigTest(unittest.TestCase):
+    """Runs the camera setup on a copy of the shipped config.ini. Each camera is a
+    file that holds its pixel formats."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="linuxcampam-setup-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.config = self.root / "config.ini"
+        self.shipped = (REPO / "config/config.ini").read_text()
+        self.config.write_text(self.shipped)
+        self.log = self.root / "attributes.log"
+        script = (REPO / "scripts/setup_config.sh").read_text()
+        for old, new in [('CONFIG_FILE="/etc/linuxcampam/config.ini"', f'CONFIG_FILE="{self.config}"'),
+                         ("in /dev/video*;", f"in {self.root}/video*;"),
+                         ("/dev/v4l/by-", f"{self.root}/by-")]:
+            self.assertIn(old, script)
+            script = script.replace(old, new)
+        self.script = self.root / "setup.sh"
+        self.script.write_text(script)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        for tool in ["awk", "bash", "cat", "chmod", "cut", "grep", "rm", "sed", "stat", "tee"]:
+            (self.bin / tool).symlink_to(shutil.which(tool))
+        self.mock("sudo", 'exec "$@"')
+        self.mock("v4l2-ctl", '[ -e "$2" ] || exit 1\ncat "$2"')
+        self.camera("video0", "YUYV")
+        self.camera("video2", "GREY")
+        # The names that udev gives the two cameras.
+        self.rgb = self.udev_name("by-path", "pci-0000:00:14.0-usb-0:5:1.0-video-index0", "video0")
+        self.ir = self.udev_name("by-path", "pci-0000:00:14.0-usb-0:6:1.2-video-index0", "video2")
+
+    def mock(self, name, body):
+        file = self.bin / name
+        file.unlink(missing_ok=True)  # never write through a link to a host tool
+        file.write_text("#!/bin/bash\n" + body + "\n")
+        file.chmod(0o755)
+
+    def camera(self, name, formats):
+        (self.root / name).write_text(formats + "\n")
+
+    def udev_name(self, folder, name, target):
+        (self.root / folder).mkdir(exist_ok=True)
+        (self.root / folder / name).symlink_to(self.root / target)
+        return self.device(f"{folder}/{name}")
+
+    def assert_no_camera_saved(self, result):
+        values = self.active()
+        self.assertNotIn(("Hardware", "camera_path_ir"), values)
+        self.assertNotIn(("Hardware", "camera_path_rgb"), values)
+        self.assertIn("No camera is saved", result.stdout)
+        self.assertIn("Config updated", result.stdout)
+
+    def device(self, name):
+        return str(self.root / name)
+
+    def run_setup(self, stdin=subprocess.DEVNULL):
+        return subprocess.run([str(self.bin / "bash"), str(self.script)], stdin=stdin, cwd=self.root,
+                              env={"PATH": str(self.bin)}, capture_output=True, text=True, timeout=20)
+
+    def at_terminal(self, answer=b""):
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        os.write(master, answer)
+        return self.run_setup(slave)
+
+    def succeed(self):
+        result = self.run_setup()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result
+
+    def active(self):
+        """The active keys, by section. A duplicate key fails, as it does in the daemon."""
+        values, section = {}, ""
+        for line in self.config.read_text().splitlines():
+            line = re.split("[;#]", line)[0].strip()
+            if line.startswith("["):
+                section = line[1:-1].strip()
+            elif line:
+                key, value = [part.strip() for part in line.split("=", 1)]
+                self.assertNotIn((section, key), values)
+                values[(section, key)] = value.strip('"')
+        return values
+
+    def with_hardware(self, line):
+        self.assertIn("[Hardware]\n", self.shipped)
+        self.config.write_text(self.shipped.replace("[Hardware]\n", "[Hardware]\n" + line + "\n"))
+
+    def locked(self):
+        self.mock("lsattr", 'echo "----i--------- $1"')
+        self.mock("chattr", f'echo "$1" >> "{self.log}"')
+
+    def attribute_changes(self):
+        return self.log.read_text().split()
+
+    def test_shipped_config_gets_keep_alive_and_no_camera(self):
+        """A camera in the file ends the search of the daemon, and with it the checks of
+        the cameras. So the setup leaves the cameras out, also when it finds both."""
+        result = self.succeed()
+        self.assert_no_camera_saved(result)
+        self.assertIn("Mode: IR + RGB", result.stdout)
+        self.assertIn(self.active()["Performance", "model_keep_alive_sec"], ["0", "60"])
+        written = iter(self.config.read_text().splitlines())
+        self.assertTrue(all(line in written for line in self.shipped.splitlines()),
+                        "every shipped line stays, in its order")
+
+    def test_camera_lines_of_the_file_are_updated(self):
+        self.with_hardware("camera_path_ir = old\ncamera_path_rgb = old")
+        self.succeed()
+        values = self.active()
+        self.assertEqual(values["Hardware", "camera_path_ir"], self.ir)
+        self.assertEqual(values["Hardware", "camera_path_rgb"], self.rgb)
+        # The camera is now at another port.
+        Path(self.ir).unlink()
+        moved = self.udev_name("by-path", "pci-0000:00:14.0-usb-0:7:1.2-video-index0", "video2")
+        self.succeed()
+        self.assertEqual(self.active()["Hardware", "camera_path_ir"], moved)
+
+    def test_only_the_key_of_its_own_section_is_set(self):
+        self.with_hardware("camera_path_ir = old\ncamera_path_rgb = old")
+        self.config.write_text(self.config.read_text() + "\n[Camera.extra]\ncamera_path_ir = keep\n")
+        self.succeed()
+        values = self.active()
+        self.assertEqual(values["Camera.extra", "camera_path_ir"], "keep")
+        self.assertEqual(values["Hardware", "camera_path_ir"], self.ir)
+        self.assertEqual(values["Hardware", "camera_path_rgb"], self.rgb)
+
+    def test_udev_name_that_the_daemon_refuses_is_not_saved(self):
+        self.with_hardware("camera_path_ir = old\ncamera_path_rgb = old")
+        Path(self.rgb).unlink()
+        self.udev_name("by-path", "platform-soc@0-video-index0", "video0")
+        by_id = self.udev_name("by-id", "usb-Maker_Camera-video-index0", "video0")
+        self.succeed()
+        values = self.active()
+        self.assertEqual(values["Hardware", "camera_path_ir"], self.ir)
+        # The daemon does not accept "@" in a name.
+        self.assertEqual(values["Hardware", "camera_path_rgb"], by_id)
+
+    def test_line_with_a_number_follows_a_camera_without_a_udev_name(self):
+        Path(self.ir).unlink()
+        self.with_hardware("camera_path_ir = old\ncamera_path_rgb = old")
+        self.succeed()
+        values = self.active()
+        self.assertEqual(values["Hardware", "camera_path_ir"], self.device("video2"))
+        self.assertEqual(values["Hardware", "camera_path_rgb"], self.rgb)
+
+    def test_udev_name_in_the_file_is_not_replaced_by_a_number(self):
+        """A number can belong to another camera after the next start."""
+        self.with_hardware(f"camera_path_ir = {self.ir}\ncamera_path_rgb = old")
+        Path(self.ir).unlink()
+        result = self.succeed()
+        values = self.active()
+        self.assertEqual(values["Hardware", "camera_path_ir"], self.ir)
+        self.assertEqual(values["Hardware", "camera_path_rgb"], self.rgb)
+        self.assertIn("Kept 'camera_path_ir", result.stdout)
+
+    def test_by_id_name_in_the_file_is_kept(self):
+        """It names the camera itself, here one that is not connected now. The setup does
+        not put the IR camera that it finds in its place."""
+        by_id = self.udev_name("by-id", "usb-Maker_IR-video-index0", "video9")
+        self.with_hardware(f"camera_path_ir = {by_id}\ncamera_path_rgb = old")
+        result = self.succeed()
+        values = self.active()
+        self.assertEqual(values["Hardware", "camera_path_ir"], by_id)
+        self.assertEqual(values["Hardware", "camera_path_rgb"], self.rgb)
+        self.assertIn("Kept 'camera_path_ir", result.stdout)
+
+    def test_second_name_of_the_same_camera_is_kept(self):
+        other = self.udev_name("by-path", "pci-0000:00:14.0-usbv2-0:6:1.2-video-index0", "video2")
+        self.with_hardware(f"camera_path_ir = {other}")
+        self.succeed()
+        self.assertEqual(self.active()["Hardware", "camera_path_ir"], other)
+
+    def test_empty_camera_line_is_not_filled(self):
+        """For the daemon an empty line names no camera, so it searches itself."""
+        (self.root / "video2").unlink()
+        self.with_hardware("camera_path_ir =\ncamera_path_rgb =")
+        result = self.succeed()
+        values = self.active()
+        self.assertEqual(values["Hardware", "camera_path_rgb"], "")
+        self.assertEqual(values["Hardware", "camera_path_ir"], "")
+        self.assertNotIn("WARNING: kept", result.stdout)
+        self.assertIn("No camera is saved", result.stdout)
+
+    def test_camera_list_of_the_file_is_not_called_a_search(self):
+        self.config.write_text(self.shipped + "\n[Cameras]\nnames = front\n\n[Camera.front]\npath = old\n")
+        result = self.succeed()
+        self.assertNotIn("No camera is saved", result.stdout)
+
+    def test_missing_or_spaced_sections_are_added_once(self):
+        for text in ["[Hardware]\n", "[Hardware]\n[ Performance ]\nmodel_keep_alive_sec = 5\n"
+                                     "[ General ]\nlog_level = debug\n"]:
+            with self.subTest(text=text):
+                self.config.write_text(text)
+                self.succeed()
+                self.succeed()
+                values = self.active()
+                self.assertIn(("Performance", "model_keep_alive_sec"), values)
+                self.assertIn(("General", "log_level"), values)
+                self.assertEqual(values["General", "log_file"], "/var/log/linuxcampam.log")
+
+    def test_a_failed_write_is_reported(self):
+        self.with_hardware("camera_path_ir = old")
+        self.mock("sed", f'[ "$1" != -i ] || exit 1\nexec {shutil.which("sed")} "$@"')
+        result = self.run_setup()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not set camera_path_ir", result.stderr)
+        self.assertNotIn("Config updated", result.stdout)
+
+    def test_saves_without_the_sudo_command(self):
+        (self.bin / "sudo").unlink()
+        self.with_hardware("camera_path_ir = old")
+        self.succeed()
+        values = self.active()
+        self.assertEqual(values["Hardware", "camera_path_ir"], self.ir)
+        self.assertIn(values["Performance", "model_keep_alive_sec"], ["0", "60"])
+
+    def test_colour_camera_alone_is_not_saved(self):
+        """The setup may run with the IR camera switched off, or not ready after the start.
+        A file with the colour camera alone would then accept a face without the IR camera."""
+        (self.root / "video2").unlink()
+        for formats in ["YUYV", "GREY\nYUYV", "GREY\nNV12"]:
+            with self.subTest(formats=formats):
+                self.config.write_text(self.shipped)
+                self.camera("video0", formats)
+                result = self.succeed()
+                self.assert_no_camera_saved(result)
+                self.assertIn("Mode: RGB Only", result.stdout)
+
+    def test_ir_camera_alone_is_not_saved(self):
+        (self.root / "video0").unlink()
+        result = self.succeed()
+        self.assert_no_camera_saved(result)
+        self.assertIn("Mode: IR Only", result.stdout)
+
+    def test_line_of_the_camera_that_was_found_is_updated(self):
+        (self.root / "video2").unlink()
+        self.with_hardware("camera_path_rgb = old")
+        self.succeed()
+        values = self.active()
+        self.assertEqual(values["Hardware", "camera_path_rgb"], self.rgb)
+        self.assertNotIn(("Hardware", "camera_path_ir"), values)
+
+    def test_line_of_a_camera_type_that_was_not_found_is_kept(self):
+        """Also when it names the colour camera, as older versions of the setup wrote it:
+        the setup cannot tell that from an IR camera whose number another camera has now."""
+        (self.root / "video2").unlink()
+        for name in ["video0", "video9"]:
+            with self.subTest(camera=name):
+                self.with_hardware(f"camera_path_ir = {self.device(name)}")
+                result = self.succeed()
+                values = self.active()
+                self.assertEqual(values["Hardware", "camera_path_ir"], self.device(name))
+                self.assertNotIn(("Hardware", "camera_path_rgb"), values)
+                self.assertIn("WARNING: kept 'camera_path_ir", result.stdout)
+
+    def test_rgb_line_is_kept_when_only_the_ir_camera_is_found(self):
+        (self.root / "video0").unlink()
+        self.with_hardware(f"camera_path_rgb = {self.device('video2')}")
+        result = self.succeed()
+        values = self.active()
+        self.assertEqual(values["Hardware", "camera_path_rgb"], self.device("video2"))
+        self.assertNotIn(("Hardware", "camera_path_ir"), values)
+        self.assertIn("WARNING: kept 'camera_path_rgb", result.stdout)
+
+    def test_lock_comes_back_without_v4l2_ctl(self):
+        self.locked()
+        (self.bin / "v4l2-ctl").unlink()
+        self.assertEqual(self.run_setup().returncode, 1)
+        self.assertEqual(self.attribute_changes(), ["-i", "+i"])
+
+    def test_lock_comes_back_without_a_camera(self):
+        self.locked()
+        for name in ["video0", "video2"]:
+            (self.root / name).unlink()
+        self.assertEqual(self.at_terminal().returncode, 1)
+        self.assertEqual(self.attribute_changes(), ["-i", "+i"])
+
+    def test_lock_comes_back_after_a_signal(self):
+        self.locked()
+        self.mock("sed", 'if [ "$1" = -i ]; then kill -TERM "$PPID"; exit 143; fi\n'
+                         f'exec {shutil.which("sed")} "$@"')
+        self.assertEqual(self.run_setup().returncode, 143)
+        self.assertEqual(self.attribute_changes(), ["-i", "+i"])
+
+    def test_failed_restore_of_the_lock_is_reported(self):
+        self.locked()
+        self.mock("chattr", 'test "$1" != +i')
+        result = self.run_setup()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot restore immutable flag", result.stderr)
+
+    def test_declined_lock_stays_off(self):
+        self.locked()
+        result = self.at_terminal(b"n\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.attribute_changes(), ["-i"])
 
 
 if __name__ == "__main__":
