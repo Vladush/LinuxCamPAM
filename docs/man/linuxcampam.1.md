@@ -2,7 +2,7 @@
 title: LINUXCAMPAM
 section: 1
 header: LinuxCamPAM User Manual
-footer: LinuxCamPAM 0.10.0
+footer: LinuxCamPAM 0.10.1
 date: June 2026
 ---
 

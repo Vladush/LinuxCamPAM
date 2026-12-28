@@ -2,7 +2,7 @@
 title: PAM_LINUXCAMPAM
 section: 8
 header: LinuxCamPAM System Manager's Manual
-footer: LinuxCamPAM 0.10.0
+footer: LinuxCamPAM 0.10.1
 date: June 2026
 ---
 

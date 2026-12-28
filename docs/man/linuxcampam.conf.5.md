@@ -2,7 +2,7 @@
 title: LINUXCAMPAM.CONF
 section: 5
 header: LinuxCamPAM Configuration File
-footer: LinuxCamPAM 0.10.0
+footer: LinuxCamPAM 0.10.1
 date: June 2026
 ---
 
