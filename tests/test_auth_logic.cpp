@@ -949,12 +949,13 @@ TEST_F(AuthEngineTest, WorkerTimeoutsCannotResetSupervisorLockout) {
 }
 
 TEST_F(AuthEngineTest, WorkerFaceMismatchesTripSupervisorLockout) {
+  constexpr float kMismatchScore = 0.1F;
   ASSERT_TRUE(auth_engine->init("test_auth_config.ini", false));
   int calls = 0;
   // The reason the worker reports for a normal request that does not match.
   auth_engine->setVerificationRunner([&](std::string_view, bool) {
     ++calls;
-    return AuthResult{false, "Face mismatch (score: 0.100000)", 0.1f};
+    return AuthResult{false, "Face mismatch (score: 0.100000)", kMismatchScore};
   });
   // lockout_attempts=3 in the fixture: the supervisor must refuse the fourth
   // request itself, without another worker run.
@@ -1347,22 +1348,23 @@ TEST_F(AuthEngineTest, MalformedDetectorOutputFailsClosedWithoutException) {
 TEST_F(AuthEngineTest, MalformedRecognizerEmbeddingFailsClosed) {
   constexpr uchar kPixelVal = 100;
   constexpr int kWrongDim = 64;
+  constexpr float kFeatureVal = 0.1F;
   cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
                 cv::Scalar::all(kPixelVal));
 
   const std::array<CustomRecognizer::FeatureFn, 4> bad_features = {{
       [](cv::OutputArray f) { f.release(); },
       [](cv::OutputArray f) {
-        cv::Mat m(1, kWrongDim, CV_32F, cv::Scalar(0.1f));
+        cv::Mat m(1, kWrongDim, CV_32F, cv::Scalar(kFeatureVal));
         m.copyTo(f);
       },
       [](cv::OutputArray f) {
-        cv::Mat m(1, MOCK_EMBEDDING_SIZE, CV_32F, cv::Scalar(0.1f));
+        cv::Mat m(1, MOCK_EMBEDDING_SIZE, CV_32F, cv::Scalar(kFeatureVal));
         m.at<float>(0, 0) = std::numeric_limits<float>::quiet_NaN();
         m.copyTo(f);
       },
       [](cv::OutputArray f) {
-        cv::Mat m(1, MOCK_EMBEDDING_SIZE, CV_32F, cv::Scalar(0.1f));
+        cv::Mat m(1, MOCK_EMBEDDING_SIZE, CV_32F, cv::Scalar(kFeatureVal));
         m.at<float>(0, 0) = std::numeric_limits<float>::infinity();
         m.copyTo(f);
       }}};
@@ -1400,6 +1402,7 @@ TEST_F(AuthEngineTest, MalformedRecognizerEmbeddingFailsClosed) {
 
 TEST_F(AuthEngineTest, ScoreThatIsNotFiniteIsNotAMatch) {
   constexpr uchar kPixelVal = 100;
+  constexpr float kFeatureVal = 0.1F;
   cv::Mat frame(PolicyDetector::kInputDim, PolicyDetector::kInputDim, CV_8UC3,
                 cv::Scalar::all(kPixelVal));
   writeUserWithEmbedding("odd_score_user", "default");
@@ -1412,7 +1415,8 @@ TEST_F(AuthEngineTest, ScoreThatIsNotFiniteIsNotAMatch) {
     useModels(engine, cv::makePtr<PolicyDetector>(),
               cv::makePtr<CustomRecognizer>(
                   [](cv::OutputArray f) {
-                    cv::Mat m(1, MOCK_EMBEDDING_SIZE, CV_32F, cv::Scalar(0.1f));
+                    cv::Mat m(1, MOCK_EMBEDDING_SIZE, CV_32F,
+                              cv::Scalar(kFeatureVal));
                     m.copyTo(f);
                   },
                   [score]() { return score; }));
@@ -1490,11 +1494,13 @@ TEST_F(AuthEngineTest, StoredEmbeddingsRejectsInvalidAndSurvivesMatchException) 
 
   // Case 3: Recognizer match() throws cv::Exception -> caught per-camera, fails closed
   {
+    constexpr float kFeatureVal = 0.1F;
     AuthEngine engine;
     useModels(engine, cv::makePtr<PolicyDetector>(),
               cv::makePtr<CustomRecognizer>(
                   [](cv::OutputArray f) {
-                    cv::Mat m(1, MOCK_EMBEDDING_SIZE, CV_32F, cv::Scalar(0.1f));
+                    cv::Mat m(1, MOCK_EMBEDDING_SIZE, CV_32F,
+                              cv::Scalar(kFeatureVal));
                     m.copyTo(f);
                   },
                   []() -> double {
@@ -1743,11 +1749,13 @@ TEST_F(AuthEngineTest, MalformedJsonLabelEntriesDoNotThrow) {
   ON_CALL(*mock, capture()).WillByDefault(Return(frame));
   addActiveCamera(engine, std::move(mock), cam_def);
 
+  constexpr int kMalformedEntry = 42;
+  constexpr int kNumericLabel = 123;
   const std::vector<float> valid_vec(MOCK_EMBEDDING_SIZE, kValidVal);
   nlohmann::json user_data = {
       {"embeddings_rgb", nlohmann::json::array({
-          42,
-          {{"label", 123}, {"data", valid_vec}},
+          kMalformedEntry,
+          {{"label", kNumericLabel}, {"data", valid_vec}},
           {{"label", "good"}, {"data", valid_vec}}
       })},
       {"_pending_rgb", valid_vec}};
@@ -2087,7 +2095,7 @@ const char *const kRgbMissing =
 } // namespace
 
 class DetectedCamerasTest : public AuthEngineTest {
-protected:
+public:
   using Policy = Configuration::AuthPolicy;
 
   // Starts an engine as the daemon or a new worker does. Every camera gives a
@@ -2392,8 +2400,9 @@ TEST_F(DetectedCamerasTest, LabelIsSetForACameraThatWentAwayAfterTheCapture) {
 
   // A new add without that camera drops an old capture of it, so that the
   // label of the new capture does not store the old one.
+  constexpr float kPendingVal = 0.1F;
   writeProfile("again", {{"_pending_ir",
-                          std::vector<float>(MOCK_EMBEDDING_SIZE, 0.1F)}});
+                          std::vector<float>(MOCK_EMBEDDING_SIZE, kPendingVal)}});
   AuthEngine restarted;
   start(restarted);
   ASSERT_TRUE(restarted.enrollUser("again").first);
@@ -2450,9 +2459,11 @@ TEST_F(DetectedCamerasTest, EnrollmentInTheWorkerKeepsTheSeenCameras) {
 }
 
 TEST_F(DetectedCamerasTest, AMalformedProfileDoesNotEndTheWorker) {
+  constexpr int kMalformedEmbeddingsVal = 5;
   AuthEngine worker;
   start(worker);
-  writeProfile("broken", {{"embeddings_ir", 5}, {"embeddings_rgb", 5}});
+  writeProfile("broken", {{"embeddings_ir", kMalformedEmbeddingsVal},
+                          {"embeddings_rgb", kMalformedEmbeddingsVal}});
   // An exception would end the worker process, and the next verification
   // would have to load the models again.
   AuthResult result{true, "", 0.0F};
@@ -2647,8 +2658,9 @@ TEST_F(AuthEngineTest, DiscardPendingDropsEveryWaitingCapture) {
 
 TEST_F(DetectedCamerasTest, EnrollDropsTheWaitingCaptureOfAnyCameraType) {
   // Left by an add that was not finished, for a type that no camera has now.
+  constexpr float kPendingVal = 0.1F;
   writeProfile("again", {{"_pending_depth",
-                          std::vector<float>(MOCK_EMBEDDING_SIZE, 0.1F)}});
+                          std::vector<float>(MOCK_EMBEDDING_SIZE, kPendingVal)}});
   AuthEngine supervisor;
   start(supervisor);
   ASSERT_TRUE(supervisor.enrollUser("again").first);
