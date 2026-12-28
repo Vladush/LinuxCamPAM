@@ -181,6 +181,9 @@ A `;` or `#` starts a comment, unless it is inside single or double quotes. A si
 
 **save_fail_images** = *BOOL*
 :   Save images of failed attempts for debugging.
+    The images show faces. They are written to `/var/log/linuxcampam`.
+    `apt purge` removes this directory. Earlier packages set this to `true`
+    in `config.ini`.
     (Default: `false`).
 
 **save_success_images** = *BOOL*

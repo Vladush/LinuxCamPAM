@@ -2,7 +2,7 @@ post_install() {
     echo "======================================================================"
     echo " LinuxCamPAM installed successfully!"
     echo " "
-    echo " 1. Configure your cameras:"
+    echo " 1. Run the camera setup:"
     echo "    sudo linuxcampam-setup-config"
     echo " "
     echo " 2. Enable and start the background daemon:"
@@ -20,6 +20,14 @@ post_install() {
     echo " "
     echo " Remove added PAM rules before uninstalling LinuxCamPAM."
     echo "======================================================================"
+}
+
+post_remove() {
+    echo "LinuxCamPAM was removed. These directories are kept and can hold"
+    echo "biometric data:"
+    echo "  /etc/linuxcampam/users   face data of enrolled users"
+    echo "  /var/log/linuxcampam     face images, if saving images was on"
+    echo "Delete them as root if you do not need them any more."
 }
 
 post_upgrade() {
@@ -48,5 +56,8 @@ post_upgrade() {
         echo " checked more strictly now. After the correction run:"
         echo "   sudo systemctl restart linuxcampam"
         echo "======================================================================"
+    elif [ "$check_status" -eq 0 ]; then
+        # Accepted, but with something that the administrator should know.
+        printf '%s\n' "$check_output" | grep '^Warning:' || true
     fi
 }

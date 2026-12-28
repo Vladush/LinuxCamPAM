@@ -77,9 +77,27 @@ if [[ ! -f "$hook_dir/systemctl-calls" ]] ||
     exit 1
 fi
 
+# Removal keeps face data and saved images; the hook must say where they are.
+remove_output=$(
+    source "$hook_dir/install"
+    post_remove test-version
+)
+for kept in /etc/linuxcampam/users /var/log/linuxcampam; do
+    if ! grep -qF "$kept" <<< "$remove_output"; then
+        echo "Removal hook does not name a kept directory: $kept" >&2
+        exit 1
+    fi
+done
+
 # pacman resolves only dependencies declared by the package, exposing dependencies
 # that would otherwise be accidentally supplied by the build environment.
 pacman -U --noconfirm "$package"
+
+# A screen locker reads the config as the user.
+if [[ $(stat -c '%a' /etc/linuxcampam/config.ini) != 644 ]]; then
+    echo "The configuration must be installed with mode 644." >&2
+    exit 1
+fi
 
 test -s /usr/share/linuxcampam/models/face_detection_yunet_2023mar.onnx
 test -s /usr/share/linuxcampam/models/face_recognition_sface_2021dec.onnx

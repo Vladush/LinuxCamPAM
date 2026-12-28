@@ -7,4 +7,18 @@ if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     fi
 fi
 
+case "$1" in
+    purge)
+        # Face images that save_fail_images or save_success_images has written.
+        rm -rf /var/log/linuxcampam
+        # The log file that the setup names on a system without systemd.
+        rm -f /var/log/linuxcampam.log
+        if [ -n "$(ls -A /etc/linuxcampam/users 2>/dev/null)" ]; then
+            echo "Face data of enrolled users is kept in /etc/linuxcampam/users."
+            echo "It is biometric data. To delete it, run as root:"
+            echo "  rm -rf /etc/linuxcampam/users"
+        fi
+        ;;
+esac
+
 exit 0

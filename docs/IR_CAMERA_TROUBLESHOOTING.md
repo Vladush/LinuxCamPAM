@@ -58,7 +58,7 @@ What to look for:
 
 ## Inspecting the Failed Frame
 
-On every failed enrollment, the captured frame is automatically saved to help you debug:
+With `save_fail_images = true` under `[Storage]` in `config.ini`, the frame of a failed enrollment is saved to help you debug. Restart the service after the change (`sudo systemctl restart linuxcampam`) and run `add` again. The frame is saved here:
 
 ```text
 /var/log/linuxcampam/failed_enroll_<camera_id>_<username>.jpg
@@ -74,6 +74,8 @@ xdg-open /var/log/linuxcampam/failed_enroll_cam_ir_username.jpg
 - **Grainy / blurry frame** → increase `enroll_average_frames`
 - **Face visible but not detected** → lower `detection_threshold` further
 - **No face in frame** → positioning issue during enrollment
+
+The image shows a face. When you are done, delete it and set `save_fail_images` back to `false`.
 
 ---
 

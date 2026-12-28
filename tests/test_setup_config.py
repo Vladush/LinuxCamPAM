@@ -12,6 +12,15 @@ import unittest
 REPO = Path(__file__).resolve().parents[1]
 
 
+class ShippedConfigTest(unittest.TestCase):
+    def test_face_images_are_not_saved_by_default(self):
+        text = (REPO / "config" / "config.ini").read_text(encoding="utf-8")
+        active = [line for line in text.splitlines()
+                  if line.strip().startswith(("save_fail_images",
+                                              "save_success_images"))]
+        self.assertEqual(active, [])
+
+
 class SetupConfigTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="linuxcampam-setup-")
