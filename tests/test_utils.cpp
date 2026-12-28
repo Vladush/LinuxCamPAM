@@ -1,6 +1,7 @@
 #include "service/utils.hpp"
 #include "../src/common/device_validator.hpp"
 #include "../src/common/spawn_guards.hpp"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
@@ -9,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <iterator>
 #include <signal.h>
 #include <spawn.h>
 #include <sstream>
@@ -17,6 +19,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -223,13 +226,56 @@ TEST(UtilsTest, GetIrEmitterVersionRejectsUnsafeOrMissingPaths) {
 }
 
 #ifdef LINUXCAMPAMD_EXECUTABLE
+static int runDaemonCapture(std::vector<std::string> args,
+                            const fs::path &log_path) {
+  if (args.empty()) {
+    return -1;
+  }
+  linuxcampam::spawn::SpawnFileActionsGuard actions;
+  if (!actions.init()) {
+    return -1;
+  }
+  constexpr mode_t kLogMode = 0600;
+  if (posix_spawn_file_actions_addopen(actions.get(), STDIN_FILENO, "/dev/null",
+                                       O_RDONLY, 0) != 0 ||
+      posix_spawn_file_actions_addopen(actions.get(), STDOUT_FILENO,
+                                       log_path.c_str(),
+                                       O_WRONLY | O_CREAT | O_TRUNC,
+                                       kLogMode) != 0 ||
+      posix_spawn_file_actions_adddup2(actions.get(), STDOUT_FILENO,
+                                       STDERR_FILENO) != 0) {
+    return -1;
+  }
+
+  std::vector<char *> argv;
+  argv.reserve(args.size() + 1);
+  std::transform(args.begin(), args.end(), std::back_inserter(argv),
+                 // cppcheck-suppress constParameterReference
+                 [](std::string &arg) { return arg.data(); });
+  argv.push_back(nullptr);
+
+  pid_t pid = -1;
+  if (posix_spawn(&pid, args.front().c_str(), actions.get(), nullptr,
+                  argv.data(), environ) != 0 ||
+      pid <= 0) {
+    return -1;
+  }
+
+  int status = 0;
+  while (waitpid(pid, &status, 0) == -1) {
+    if (errno != EINTR) {
+      return -1;
+    }
+  }
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
 // What --check-config writes about an accepted file, standard error included.
 static std::string checkConfigOutput(const fs::path &config) {
-  const std::string log = config.string() + ".log";
-  const std::string command = std::string("\"") + LINUXCAMPAMD_EXECUTABLE +
-                              "\" --check-config \"" + config.string() +
-                              "\" > \"" + log + "\" 2>&1";
-  if (std::system(command.c_str()) != 0) {
+  const fs::path log = config.string() + ".log";
+  if (runDaemonCapture({LINUXCAMPAMD_EXECUTABLE, "--check-config",
+                        config.string()},
+                       log) != 0) {
     return "refused";
   }
   const std::ifstream in(log);
@@ -304,10 +350,9 @@ TEST(UtilsTest, DaemonListsTheCamerasOfTheSearchAndExits) {
   ASSERT_FALSE(tmp.dir.empty());
   // The real daemon binary, as the camera setup calls it. It must not start
   // the service: no socket, no models, no configuration.
-  const std::string list = (tmp.dir / "cameras.txt").string();
-  const std::string command = std::string("\"") + LINUXCAMPAMD_EXECUTABLE +
-                              "\" --list-cameras > \"" + list + "\" 2>&1";
-  ASSERT_EQ(std::system(command.c_str()), 0);
+  const fs::path list = tmp.dir / "cameras.txt";
+  ASSERT_EQ(runDaemonCapture({LINUXCAMPAMD_EXECUTABLE, "--list-cameras"}, list),
+            0);
 
   // The machine of the test may have cameras or not. Every line has the form
   // that the setup reads: a type of the search, a space, a video device.
@@ -325,11 +370,11 @@ TEST(UtilsTest, DaemonListsTheCamerasOfTheSearchAndExits) {
   // With a further argument the daemon prints its usage and stops. It must not
   // go on and start the service. The setup script also looks for the name of
   // the option in the file of the daemon, and this text keeps it there.
-  const std::string usage = (tmp.dir / "usage.txt").string();
-  const std::string extra = std::string("\"") + LINUXCAMPAMD_EXECUTABLE +
-                            "\" --list-cameras --debug > \"" + usage +
-                            "\" 2>&1";
-  EXPECT_NE(std::system(extra.c_str()), 0);
+  const fs::path usage = tmp.dir / "usage.txt";
+  EXPECT_NE(runDaemonCapture({LINUXCAMPAMD_EXECUTABLE, "--list-cameras",
+                              "--debug"},
+                             usage),
+            0);
   const std::ifstream usage_in(usage);
   std::ostringstream usage_text;
   usage_text << usage_in.rdbuf();
@@ -549,8 +594,10 @@ TEST(UtilsTest, SplitCommandLineGivesTheArgumentsOrNothing) {
   const auto args = linuxcampam::splitCommandLine(
       "swaylock -f -c '00 00 00' \"a b\" c\\ d");
   ASSERT_TRUE(args.has_value());
-  EXPECT_EQ(*args, (std::vector<std::string>{"swaylock", "-f", "-c",
-                                             "00 00 00", "a b", "c d"}));
+  if (args.has_value()) {
+    EXPECT_EQ(*args, (std::vector<std::string>{"swaylock", "-f", "-c",
+                                               "00 00 00", "a b", "c d"}));
+  }
 
   for (const char *bad :
        {"", "   ", "true 'unterminated", "true \"unterminated", "true \\"}) {
