@@ -14,5 +14,5 @@ override_dh_installsystemd:
 	# Generate the packaged unit for the Debian prefix.
 	sed 's|@CMAKE_INSTALL_FULL_BINDIR@|/usr/bin|g' \
 		scripts/linuxcampam.service.in > debian/linuxcampam.service
-	dh_installsystemd --no-enable --no-start
+	dh_installsystemd --no-enable --no-start --no-stop-on-upgrade
 	rm -f debian/linuxcampam.service

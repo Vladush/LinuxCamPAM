@@ -85,6 +85,10 @@ cat > /tmp/mock/systemctl <<'EOF'
 echo "$*" >> /tmp/systemctl.log
 if [ "$1" = is-enabled ]; then test -e /tmp/unit-enabled; fi
 EOF
+cat > /tmp/mock/deb-systemd-invoke <<'EOF'
+#!/bin/sh
+echo "$*" >> /tmp/deb-systemd-invoke.log
+EOF
 cat > /tmp/mock/lsattr <<'EOF'
 #!/bin/sh
 if [ -e /tmp/immutable ]; then echo "----i--------- $1"; else echo "-------------- $1"; fi
@@ -94,11 +98,12 @@ cat > /tmp/mock/chattr <<'EOF'
 echo "$1" >> /tmp/chattr.log
 if [ "$1" = +i ]; then : > /tmp/immutable; else rm -f /tmp/immutable; fi
 EOF
-chmod +x /tmp/mock/systemctl /tmp/mock/lsattr /tmp/mock/chattr
+chmod +x /tmp/mock/systemctl /tmp/mock/deb-systemd-invoke /tmp/mock/lsattr /tmp/mock/chattr
 export PATH="/tmp/mock:$PATH"
 
 install_again() {
     : > /tmp/systemctl.log
+    : > /tmp/deb-systemd-invoke.log
     : > /tmp/chattr.log
     dpkg --force-confold --install /tmp/upgrade.deb > /tmp/upgrade.log 2>&1 || {
         cat /tmp/upgrade.log >&2
@@ -116,6 +121,9 @@ if grep -q 'pam_linuxcampam.so' /etc/pam.d/common-auth; then
 fi
 if grep -Eq '(^| )(enable|restart) ' /tmp/systemctl.log; then
     fail "The upgrade enabled or restarted the service."
+fi
+if grep -Eq '(^| )stop ' /tmp/systemctl.log /tmp/deb-systemd-invoke.log; then
+    fail "The upgrade stopped the service, so try-restart would leave it stopped."
 fi
 grep -q 'try-restart linuxcampam.service' /tmp/systemctl.log
 pam-auth-update --package --enable linuxcampam
