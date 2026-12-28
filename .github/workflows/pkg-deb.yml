@@ -121,8 +121,17 @@ jobs:
           TEST_IMAGES: ${{ inputs.test_images }}
           PLATFORM: ${{ inputs.platform }}
           BUILD_IMAGE: ${{ inputs.build_image }}
+          BUILD_PLATFORM: ${{ inputs.build_platform || inputs.platform }}
           VALIDATE_CPACK: ${{ inputs.validate_cpack && '1' || '0' }}
         run: |
+          if [ "$BUILD_PLATFORM" != "$PLATFORM" ]; then
+            # Classic Docker image store cannot hold two platforms under one
+            # manifest-list digest; drop the host-arch build image first.
+            build_img_id="$(docker image inspect --format '{{.Id}}' "$BUILD_IMAGE" 2>/dev/null || true)"
+            if [ -n "$build_img_id" ]; then
+              docker image rm -f "$build_img_id"
+            fi
+          fi
           for img in $TEST_IMAGES; do
             echo "=== Testing on $img ($PLATFORM) ==="
             DEBIAN_TEST_IMAGE="$img" DEBIAN_TEST_PLATFORM="$PLATFORM" \
