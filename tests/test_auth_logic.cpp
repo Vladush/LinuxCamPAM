@@ -2234,6 +2234,53 @@ TEST_F(DetectedCamerasTest, PreferredCamerasKeepTheChecksOfTheSearch) {
   EXPECT_EQ(second.verifyUserWithDetails("both").reason, kIrMissing);
 }
 
+TEST_F(DetectedCamerasTest, StrictPreferredIrCameraIsNotReplacedByAnotherOne) {
+  writeBothCamerasProfile("both");
+  // The preferred IR camera is another device than the grey camera that is
+  // connected, as after somebody put a grey-only camera in its place.
+  const std::string wish = "[Hardware]\npreferred_camera_ir=/dev/video4\n";
+
+  // The control: without the option the camera that is there stands in.
+  AuthEngine falls_back;
+  start(falls_back, wish);
+  EXPECT_TRUE(falls_back.verifyUserWithDetails("both").success);
+
+  // With the option the daemon has no IR camera, and says so.
+  AuthEngine strict;
+  start(strict, wish + "preferred_camera_strict=true\n");
+  const AuthResult refused = strict.verifyUserWithDetails("both");
+  EXPECT_FALSE(refused.success);
+  EXPECT_EQ(refused.reason, kIrMissing);
+  // Not the fault of the face: a pause, and no step toward the lockout.
+  EXPECT_EQ(classifyAuthFailure(refused), AuthFailureKind::Capture);
+
+  // The preferred camera counts as a camera of this machine. So a user without
+  // IR data is not accepted on the colour camera alone either, and no face is
+  // enrolled without that camera.
+  writeRgbProfile("colour_only");
+  EXPECT_EQ(strict.verifyUserWithDetails("colour_only").reason, kIrMissing);
+  const auto enrolled = strict.enrollUser("new_user");
+  EXPECT_FALSE(enrolled.first);
+  EXPECT_EQ(enrolled.second, kIrMissing);
+}
+
+TEST_F(DetectedCamerasTest, StrictPreferenceIsLookedAtBeforeEachRequest) {
+  writeBothCamerasProfile("both");
+  std::string wish = "[Hardware]\npreferred_camera_ir=";
+  wish += PluggableCameras::kIrPath;
+  wish += "\npreferred_camera_strict=true\n";
+  AuthEngine worker;
+  start(worker, wish);
+  ASSERT_TRUE(worker.verifyUserWithDetails("both").success);
+
+  // The list holds a device number, and after an unplug another camera can
+  // have that number. Only a search looks at the preferred name again, so each
+  // request starts with one, also when nothing seems to have changed.
+  created_cameras.clear();
+  ASSERT_TRUE(worker.verifyUserWithDetails("both").success);
+  EXPECT_EQ(created_cameras, (std::vector<std::string>{"ir", "rgb"}));
+}
+
 TEST_F(DetectedCamerasTest, CameraThatThePolicyDoesNotNeedIsFoundAgainToo) {
   writeBothCamerasProfile("both");
   AuthEngine worker;

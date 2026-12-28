@@ -230,6 +230,20 @@ int main(int argc, const char *const argv[]) {
     return verification_worker(argv[2], argv[3]);
   if (argc >= 2 && std::string_view(argv[1]) == "--check-config")
     return check_config(argc >= 3 ? argv[2] : linuxcampam::CONFIG_PATH);
+  // What the automatic search sees, for linuxcampam-setup-config. No socket,
+  // no models, no configuration. With this as the first argument the service
+  // never starts.
+  if (argc >= 2 && std::string_view(argv[1]) == "--list-cameras") {
+    if (argc > 2) {
+      // linuxcampam-setup-config looks for the name of the option in the file
+      // of the daemon before it uses it. This message keeps the name there: a
+      // build can leave out a text that is only compared.
+      std::cerr << "Usage: linuxcampamd --list-cameras" << '\n';
+      return 1;
+    }
+    std::cout << linuxcampam::describeCameras();
+    return 0;
+  }
   (void)signal(SIGINT, signal_handler);
   (void)signal(SIGTERM, signal_handler);
 

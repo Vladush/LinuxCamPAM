@@ -350,6 +350,19 @@ bool AuthEngine::init(const fs::path &config_path, bool preload_models) {
     return false;
   }
 
+  // A strict preference says that this machine has the camera. So its type
+  // counts as seen from the start: while the camera is missing no face is
+  // enrolled, and the checks for a missing camera apply also to a user whose
+  // face data does not need it.
+  if (config.preferred_camera_strict) {
+    if (!config.preferred_camera_ir.empty()) {
+      seen_camera_types_.insert(std::string(kIrType));
+    }
+    if (!config.preferred_camera_rgb.empty()) {
+      seen_camera_types_.insert(std::string(kRgbType));
+    }
+  }
+
   // Initialize last activity
   last_activity_ = std::chrono::steady_clock::now();
 
@@ -434,6 +447,12 @@ bool AuthEngine::hasActiveCamera(std::string_view type) const {
 }
 
 bool AuthEngine::activeCamerasChanged() const {
+  // The list holds device numbers, and after an unplug another camera can have
+  // the number of a preferred one. Only a search looks at the preferred names
+  // again, so the strict option asks for one before each request.
+  if (config.preferred_camera_strict) {
+    return true;
+  }
   return std::any_of(
       active_cameras.begin(), active_cameras.end(),
       [&](const ActiveCamera &ac) {

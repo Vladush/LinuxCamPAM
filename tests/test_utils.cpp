@@ -1,4 +1,5 @@
 #include "service/utils.hpp"
+#include "../src/common/device_validator.hpp"
 #include "../src/common/spawn_guards.hpp"
 #include <array>
 #include <cerrno>
@@ -296,6 +297,45 @@ TEST(UtilsTest, DaemonCheckConfigNamesASettingThatIsNotUsed) {
       << output;
   EXPECT_NE(output.find("Configuration accepted"), std::string::npos)
       << output;
+}
+
+TEST(UtilsTest, DaemonListsTheCamerasOfTheSearchAndExits) {
+  TempScriptDir tmp("linuxcampam-list-cameras");
+  ASSERT_FALSE(tmp.dir.empty());
+  // The real daemon binary, as the camera setup calls it. It must not start
+  // the service: no socket, no models, no configuration.
+  const std::string list = (tmp.dir / "cameras.txt").string();
+  const std::string command = std::string("\"") + LINUXCAMPAMD_EXECUTABLE +
+                              "\" --list-cameras > \"" + list + "\" 2>&1";
+  ASSERT_EQ(std::system(command.c_str()), 0);
+
+  // The machine of the test may have cameras or not. Every line has the form
+  // that the setup reads: a type of the search, a space, a video device.
+  std::ifstream in(list);
+  std::string line;
+  while (std::getline(in, line)) {
+    const size_t space = line.find(' ');
+    ASSERT_NE(space, std::string::npos) << line;
+    const std::string type = line.substr(0, space);
+    EXPECT_TRUE(type == "ir" || type == "rgb" || type == "generic") << line;
+    EXPECT_TRUE(linuxcampam::isStandardVideoDeviceString(line.substr(space + 1)))
+        << line;
+  }
+
+  // With a further argument the daemon prints its usage and stops. It must not
+  // go on and start the service. The setup script also looks for the name of
+  // the option in the file of the daemon, and this text keeps it there.
+  const std::string usage = (tmp.dir / "usage.txt").string();
+  const std::string extra = std::string("\"") + LINUXCAMPAMD_EXECUTABLE +
+                            "\" --list-cameras --debug > \"" + usage +
+                            "\" 2>&1";
+  EXPECT_NE(std::system(extra.c_str()), 0);
+  const std::ifstream usage_in(usage);
+  std::ostringstream usage_text;
+  usage_text << usage_in.rdbuf();
+  EXPECT_NE(usage_text.str().find("Usage: linuxcampamd --list-cameras"),
+            std::string::npos)
+      << usage_text.str();
 }
 #endif
 

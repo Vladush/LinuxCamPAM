@@ -54,11 +54,16 @@ public:
                                              const ICameraBackend &backend);
 [[nodiscard]] std::vector<std::pair<std::string, std::string>>
 enumerateCameras(const ICameraBackend &backend);
+// The cameras as the search sees them, one "<type> <device>" per line, in the
+// order of the search. "linuxcampamd --list-cameras" prints this, and the
+// camera setup reads it, so that only this code decides what an IR camera is.
+[[nodiscard]] std::string describeCameras(const ICameraBackend &backend);
 
 // Default wrappers using RealCameraBackend
 [[nodiscard]] std::string classifyCameraType(std::string_view device_path);
 [[nodiscard]] std::vector<std::pair<std::string, std::string>>
 enumerateCameras();
+[[nodiscard]] std::string describeCameras();
 
 // Helpers
 [[nodiscard]] std::string getIREmitterVersion(

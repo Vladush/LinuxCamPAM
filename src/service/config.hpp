@@ -57,6 +57,9 @@ public:
   // camera that is absent or of the other type is not used.
   std::string preferred_camera_ir{};
   std::string preferred_camera_rgb{};
+  // With this, no other camera stands in for a preferred camera that the
+  // search did not find: the type is then without a camera.
+  bool preferred_camera_strict = false;
 
   bool save_success = false;
   bool save_fail = false;

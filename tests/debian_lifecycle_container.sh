@@ -34,6 +34,14 @@ for binary in \
 done
 linuxcampam help >/dev/null
 linuxcampam version
+# The camera setup asks the daemon for its camera list only if it finds the name
+# of the option in the file of the daemon. A build must not leave the name out.
+grep -q -e '--list-cameras' /usr/bin/linuxcampamd
+# The option prints one line for each camera and never starts the service. This
+# container has no camera. Not inside `test`: `set -e` does not see a command
+# that fails there.
+cameras="$(timeout 20 linuxcampamd --list-cameras)"
+test -z "$cameras"
 
 # Exercise an administrator edit together with a changed vendor default.
 printf '\n; local lifecycle edit\n' >> /etc/linuxcampam/config.ini

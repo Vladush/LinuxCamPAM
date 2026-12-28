@@ -426,6 +426,7 @@ class CameraConfigTest(unittest.TestCase):
         script = (REPO / "scripts/setup_config.sh").read_text()
         for old, new in [('CONFIG_FILE="/etc/linuxcampam/config.ini"', f'CONFIG_FILE="{self.config}"'),
                          ("in /dev/video*;", f"in {self.root}/video*;"),
+                         ("/dev/video[0-9]", f"{self.root}/video[0-9]"),
                          ("/dev/v4l/by-", f"{self.root}/by-")]:
             self.assertIn(old, script)
             script = script.replace(old, new)
@@ -456,6 +457,12 @@ class CameraConfigTest(unittest.TestCase):
         (self.root / folder).mkdir(exist_ok=True)
         (self.root / folder / name).symlink_to(self.root / target)
         return self.device(f"{folder}/{name}")
+
+    def daemon_lists(self, text):
+        """A daemon that prints these lines for --list-cameras, as the real one prints what
+        its search sees."""
+        self.mock("linuxcampamd", 'if [ "$1" = --list-cameras ]; then cat <<LIST\n' + text + '\nLIST\n'
+                                  'else exit 9; fi')
 
     def assert_no_camera_named(self, values):
         """No line names a camera for the daemon, so the daemon searches itself."""
@@ -550,6 +557,105 @@ class CameraConfigTest(unittest.TestCase):
         to the other sensor after the next start. A by-path name has the interface."""
         self.udev_name("by-id", "usb-Maker_Module-video-index0", "video2")
         self.succeed()
+        self.assertEqual(self.active()["Hardware", "preferred_camera_ir"], self.ir)
+
+    def test_cameras_are_classified_as_the_daemon_classifies_them(self):
+        """The script's own look at the pixel formats says the opposite here. With two
+        opinions the setup would save a preferred camera that the daemon does not use."""
+        self.camera("video0", "GREY\nNV12")  # for the script alone: a colour camera
+        self.camera("video2", "Y10B")        # for the script alone: an IR camera
+        # A line of another form is not used.
+        self.daemon_lists(f"ir /etc/passwd\nir {self.device('video0')}\ngeneric {self.device('video2')}")
+        result = self.succeed()
+        values = self.active()
+        self.assert_no_camera_named(values)
+        # self.rgb is the udev name of video0, and self.ir that of video2.
+        self.assertEqual(values["Hardware", "preferred_camera_ir"], self.rgb)
+        self.assertEqual(values["Hardware", "preferred_camera_rgb"], self.ir)
+        self.assertIn("Using the camera search of the daemon", result.stdout)
+        # The script says what it thinks of the only IR camera of the daemon.
+        self.assertIn("NOTE: " + self.device("video0") + " may also offer a colour format", result.stdout)
+
+    def test_second_choice_of_the_daemon_is_not_put_into_a_line_that_names_a_camera(self):
+        """The daemon does not check the kind of a camera that the file names. So neither an
+        IR camera that may also offer colour, nor a camera without a known format, goes there."""
+        self.camera("video0", "GREY\nNV12")
+        self.with_hardware(f"camera_path_ir = {self.device('video9')}\ncamera_path_rgb = old")
+        self.daemon_lists(f"ir {self.device('video0')}\ngeneric {self.device('video2')}")
+        result = self.succeed()
+        values = self.active()
+        self.assertEqual(values["Hardware", "camera_path_ir"], self.device("video9"))
+        self.assertEqual(values["Hardware", "camera_path_rgb"], "old")
+        self.assertIn("Kept the camera_path_ir line", result.stdout)
+        self.assertIn("Kept the camera_path_rgb line", result.stdout)
+
+    def test_first_choice_of_the_daemon_updates_a_line_that_names_a_camera(self):
+        self.with_hardware("camera_path_ir = old\ncamera_path_rgb = old")
+        self.daemon_lists(f"rgb {self.device('video0')}\nir {self.device('video2')}")
+        self.succeed()
+        values = self.active()
+        self.assertEqual(values["Hardware", "camera_path_ir"], self.ir)
+        self.assertEqual(values["Hardware", "camera_path_rgb"], self.rgb)
+
+    def test_first_camera_of_a_type_in_the_list_of_the_daemon_is_taken(self):
+        self.camera("video4", "YUYV")
+        self.camera("video6", "GREY")
+        self.daemon_lists("\n".join(f"{kind} {self.device(name)}" for kind, name in
+                                    [("rgb", "video0"), ("ir", "video2"), ("rgb", "video4"), ("ir", "video6")]))
+        self.succeed()
+        values = self.active()
+        self.assertEqual(values["Hardware", "preferred_camera_ir"], self.ir)
+        self.assertEqual(values["Hardware", "preferred_camera_rgb"], self.rgb)
+
+    def test_ir_camera_without_a_colour_format_is_taken_before_one_with(self):
+        """The search of the daemon knows fewer colour formats than the script. Both
+        cameras are IR cameras for it; the one with only grey formats is the safer choice."""
+        self.camera("video0", "GREY\nNV12")
+        self.daemon_lists(f"ir {self.device('video0')}\nir {self.device('video2')}")
+        result = self.succeed()
+        values = self.active()
+        self.assertEqual(values["Hardware", "preferred_camera_ir"], self.ir)
+        self.assertNotIn(("Hardware", "preferred_camera_rgb"), values)
+        self.assertNotIn("NOTE:", result.stdout)
+
+    def test_colour_camera_is_taken_before_one_without_a_known_format(self):
+        """Such a camera is "generic" for the daemon. It may give no picture at all."""
+        self.daemon_lists(f"generic {self.device('video2')}\nrgb {self.device('video0')}")
+        self.succeed()
+        values = self.active()
+        self.assertEqual(values["Hardware", "preferred_camera_rgb"], self.rgb)
+        self.assertNotIn(("Hardware", "preferred_camera_ir"), values)
+
+    def test_camera_list_of_the_daemon_needs_no_v4l2_ctl(self):
+        (self.bin / "v4l2-ctl").unlink()
+        self.daemon_lists(f"rgb {self.device('video0')}\nir {self.device('video2')}")
+        self.succeed()
+        values = self.active()
+        self.assertEqual(values["Hardware", "preferred_camera_ir"], self.ir)
+        self.assertEqual(values["Hardware", "preferred_camera_rgb"], self.rgb)
+
+    def test_daemon_that_finds_no_camera_is_believed(self):
+        """Its empty list is the answer. The script does not look for cameras on its own."""
+        self.daemon_lists("")
+        result = self.succeed()
+        values = self.active()
+        self.assertNotIn(("Hardware", "preferred_camera_ir"), values)
+        self.assertNotIn(("Hardware", "preferred_camera_rgb"), values)
+        self.assertIn("No cameras detected", result.stdout)
+
+    def test_daemon_that_cannot_list_cameras_is_not_started(self):
+        """An older daemon takes an option that it does not know as a start of the service."""
+        started = self.root / "daemon-started"
+        self.mock("linuxcampamd", f': > "{started}"')
+        result = self.succeed()
+        self.assertFalse(started.exists())
+        self.assertNotIn("Using the camera search of the daemon", result.stdout)
+        self.assertEqual(self.active()["Hardware", "preferred_camera_ir"], self.ir)
+
+    def test_daemon_whose_list_fails_is_not_used(self):
+        self.mock("linuxcampamd", "# knows --list-cameras, but fails\nexit 3")
+        result = self.succeed()
+        self.assertNotIn("Using the camera search of the daemon", result.stdout)
         self.assertEqual(self.active()["Hardware", "preferred_camera_ir"], self.ir)
 
     def test_a_failed_write_of_a_preferred_camera_is_reported(self):

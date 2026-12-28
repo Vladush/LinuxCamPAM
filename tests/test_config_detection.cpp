@@ -223,3 +223,76 @@ TEST_F(ConfigDetectionTest, PreferenceHasNoEffectWhenTheFileNamesCameras) {
   EXPECT_EQ(config.unused_settings,
             std::vector<std::string>{"Hardware.preferred_camera_ir"});
 }
+
+// --- preferred_camera_strict ---
+
+TEST_F(ConfigDetectionTest, StrictPreferenceLetsNoOtherCameraStandIn) {
+  const TwoCamerasOfEachType mock;
+
+  // The control: the preferred IR camera is not connected, and without the
+  // option the other IR camera stands in.
+  Configuration fallback;
+  std::stringstream plain("[Hardware]\npreferred_camera_ir=/dev/video8\n");
+  ASSERT_TRUE(fallback.load(plain, &mock));
+  ASSERT_EQ(fallback.camera_defs.size(), 2U);
+  EXPECT_EQ(fallback.camera_defs[0].type, "ir");
+  EXPECT_EQ(fallback.camera_defs[0].path, "/dev/video2");
+
+  // With the option the list is that of a search without an IR camera.
+  Configuration config;
+  std::stringstream ss("[Hardware]\npreferred_camera_ir=/dev/video8\n"
+                       "preferred_camera_strict=true\n");
+  ASSERT_TRUE(config.load(ss, &mock));
+  EXPECT_TRUE(config.cameras_auto_detected);
+  EXPECT_TRUE(config.unused_settings.empty());
+  ASSERT_EQ(config.camera_defs.size(), 1U);
+  EXPECT_EQ(config.camera_defs[0].type, "rgb");
+  EXPECT_EQ(config.camera_defs[0].path, "/dev/video0");
+
+  // The same for a preferred camera of the other type: a colour camera does
+  // not count as the preferred IR camera.
+  Configuration wrong_type;
+  std::stringstream other("[Hardware]\npreferred_camera_ir=/dev/video4\n"
+                          "preferred_camera_strict=true\n");
+  ASSERT_TRUE(wrong_type.load(other, &mock));
+  ASSERT_EQ(wrong_type.camera_defs.size(), 1U);
+  EXPECT_EQ(wrong_type.camera_defs[0].type, "rgb");
+
+  // Both preferred cameras are absent: no camera at all. The first camera is
+  // not taken as a generic one either.
+  Configuration none;
+  std::stringstream both("[Hardware]\npreferred_camera_ir=/dev/video8\n"
+                         "preferred_camera_rgb=/dev/video9\n"
+                         "preferred_camera_strict=true\n");
+  ASSERT_TRUE(none.load(both, &mock));
+  EXPECT_TRUE(none.cameras_auto_detected);
+  EXPECT_TRUE(none.camera_defs.empty());
+}
+
+TEST_F(ConfigDetectionTest, StrictPreferenceChangesNothingElse) {
+  const TwoCamerasOfEachType mock;
+
+  // A preferred camera that is connected is taken, and a type without a
+  // preference is searched as before.
+  Configuration config;
+  std::stringstream ss("[Hardware]\npreferred_camera_ir=/dev/video6\n"
+                       "preferred_camera_strict=true\n");
+  ASSERT_TRUE(config.load(ss, &mock));
+  ASSERT_EQ(config.camera_defs.size(), 2U);
+  EXPECT_EQ(config.camera_defs[0].path, "/dev/video6");
+  EXPECT_EQ(config.camera_defs[1].path, "/dev/video0");
+
+  // The option without a preferred camera has no effect.
+  Configuration alone;
+  std::stringstream only("[Hardware]\npreferred_camera_strict=true\n");
+  ASSERT_TRUE(alone.load(only, &mock));
+  ASSERT_EQ(alone.camera_defs.size(), 2U);
+  EXPECT_EQ(alone.camera_defs[0].path, "/dev/video2");
+  EXPECT_EQ(alone.camera_defs[1].path, "/dev/video0");
+
+  // It is off by default, and it must be a boolean.
+  EXPECT_FALSE(Configuration().preferred_camera_strict);
+  Configuration invalid;
+  std::stringstream bad("[Hardware]\npreferred_camera_strict=maybe\n");
+  EXPECT_FALSE(invalid.load(bad, &mock));
+}

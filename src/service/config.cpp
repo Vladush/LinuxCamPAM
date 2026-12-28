@@ -472,6 +472,13 @@ void Configuration::parse_ini_into_self(
           !linuxcampam::isValidCameraPath(preferred_camera_rgb)) {
         throw std::invalid_argument("Invalid camera device path for Hardware.preferred_camera_rgb: " + preferred_camera_rgb);
       }
+      preferred_camera_strict =
+          get_bool("Hardware.preferred_camera_strict", "false");
+      // The option protects only a type that has a preferred camera.
+      if (preferred_camera_strict && preferred_camera_ir.empty()) {
+        log_warn("preferred_camera_strict is on without preferred_camera_ir: "
+                 "any IR camera is accepted.");
+      }
       detectCameras(backend);
     }
   }
@@ -587,8 +594,9 @@ void Configuration::detectCameras(const linuxcampam::ICameraBackend *backend) {
   // The device of a preferred camera, if the search found it with the type
   // that it is preferred for. A name from udev is a link to the device. So a
   // preference can only choose among cameras that the search would accept.
-  const auto preferred = [&detected](const std::string &wish,
-                                     bool colour) -> std::string {
+  const auto preferred = [&detected, strict = preferred_camera_strict](
+                             const std::string &wish,
+                             bool colour) -> std::string {
     if (wish.empty()) {
       return {};
     }
@@ -607,7 +615,9 @@ void Configuration::detectCameras(const linuxcampam::ICameraBackend *backend) {
       msg += wish;
       msg += colour ? " was not found as a colour camera."
                     : " was not found as an IR camera.";
-      msg += " The search picks one.";
+      msg += strict ? " No other camera of this type is used "
+                      "(preferred_camera_strict)."
+                    : " The search picks one.";
       log_warn(msg);
       return {};
     }
@@ -616,10 +626,18 @@ void Configuration::detectCameras(const linuxcampam::ICameraBackend *backend) {
 
   std::string ir_p = preferred(preferred_camera_ir, false);
   std::string rgb_p = preferred(preferred_camera_rgb, true);
+  // With preferred_camera_strict nothing stands in for a preferred camera that
+  // was not found. The type then has no camera, as if none were connected, and
+  // the checks for a missing camera apply.
+  const bool search_ir =
+      !(preferred_camera_strict && !preferred_camera_ir.empty());
+  const bool search_rgb =
+      !(preferred_camera_strict && !preferred_camera_rgb.empty());
   for (const auto &[device_path, type] : detected) {
-    if (type == "ir" && ir_p.empty())
+    if (type == "ir" && search_ir && ir_p.empty())
       ir_p = device_path;
-    else if ((type == "rgb" || type == "generic") && rgb_p.empty())
+    else if ((type == "rgb" || type == "generic") && search_rgb &&
+             rgb_p.empty())
       rgb_p = device_path;
   }
   if (!ir_p.empty() && !rgb_p.empty()) {
@@ -631,6 +649,8 @@ void Configuration::detectCameras(const linuxcampam::ICameraBackend *backend) {
   } else if (!ir_p.empty()) {
     camera_defs.push_back({"ir", ir_p, "ir", 0, true});
   }
+  // Otherwise the strict option left a type without its preferred camera, and
+  // no other camera is taken in its place: the list stays empty.
 }
 
 std::string Configuration::toString() const {

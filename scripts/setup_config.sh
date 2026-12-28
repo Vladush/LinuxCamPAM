@@ -157,38 +157,97 @@ COLOUR_FORMATS="MJPG|JPEG|H264|HEVC|YUYV|YVYU|UYVY|VYUY|NV12|NV21|YU12|YV12|RGB3
 
 echo "[Setup] detecting cameras..."
 
-if ! command -v v4l2-ctl &> /dev/null; then
-    echo "[Setup] Error: v4l2-ctl could not be found. Please install v4l-utils."
-    exit 1
-fi
+# Prints the cameras as the search of the daemon sees them, one "<type>
+# <device>" per line, and fails when the installed daemon cannot do that. With
+# this list only the daemon decides what an IR camera is, and the setup saves no
+# preferred camera that the daemon then does not use. An older daemon takes an
+# option that it does not know as a start of the service, so the daemon is asked
+# only if its file holds the name of the option.
+daemon_camera_list() {
+    local daemon
+    daemon=$(command -v linuxcampamd) || return 1
+    grep -q -e '--list-cameras' -- "$daemon" 2> /dev/null || return 1
+    "$daemon" --list-cameras 2> /dev/null
+}
 
-# Iterate over video devices
-for dev in /dev/video*; do
-    if [ -e "$dev" ]; then
-        # Check formats
-        formats=$(v4l2-ctl -d "$dev" --list-formats 2>/dev/null || true)
-        
-        # Simple heuristic:
-        # GREY/Y8/Y16 usually indicates IR or specialized monochrome.
-        # MJPG/YUYV usually indicates standard RGB webcam.
-        
-        # A camera that also offers a colour format is not an IR camera.
-        if echo "$formats" | grep -qE "GREY|Y8|Y10|Y12|Y16" &&
-           ! echo "$formats" | grep -qE "$COLOUR_FORMATS"; then
-            if [ -z "$IR_CAM" ]; then
-                IR_CAM="$dev"
-                echo "[Setup] Found IR Candidate: $dev"
-            fi
-        fi
-        
-        if echo "$formats" | grep -qE "$COLOUR_FORMATS"; then
-            if [ -z "$RGB_CAM" ]; then
-                RGB_CAM="$dev"
-                echo "[Setup] Found RGB Candidate: $dev"
-            fi
-        fi
+# True when v4l2-ctl shows a colour format for device $1, and also when it
+# cannot say: without an answer the camera is not taken as a sure IR camera.
+offers_colour() {
+    local formats
+    formats=$(v4l2-ctl -d "$1" --list-formats 2> /dev/null) || return 0
+    grep -qE "$COLOUR_FORMATS" <<< "$formats"
+}
+
+if DAEMON_CAMERAS=$(daemon_camera_list); then
+    echo "[Setup] Using the camera search of the daemon."
+    IR_WITH_COLOUR=""
+    GENERIC_CAM=""
+    while read -r kind dev; do
+        # Only lines of the known form count.
+        [[ "$dev" =~ ^/dev/video[0-9]+$ ]] || continue
+        case "$kind" in
+            ir)
+                # The search knows fewer colour formats than this script. Among
+                # the cameras that are IR cameras for the search, one without
+                # any colour format is the safer choice.
+                if offers_colour "$dev"; then
+                    [ -n "$IR_WITH_COLOUR" ] || IR_WITH_COLOUR="$dev"
+                elif [ -z "$IR_CAM" ]; then
+                    IR_CAM="$dev"
+                fi
+                ;;
+            rgb)
+                [ -n "$RGB_CAM" ] || RGB_CAM="$dev"
+                ;;
+            generic)
+                # A camera without a format that the search knows. The search
+                # takes it as a colour camera when it comes first.
+                [ -n "$GENERIC_CAM" ] || GENERIC_CAM="$dev"
+                ;;
+        esac
+    done <<< "$DAEMON_CAMERAS"
+    if [ -z "$IR_CAM" ] && [ -n "$IR_WITH_COLOUR" ]; then
+        IR_CAM="$IR_WITH_COLOUR"
+        echo "[Setup] NOTE: $IR_CAM may also offer a colour format. The daemon takes it as an IR camera."
     fi
-done
+    RGB_CAM=${RGB_CAM:-$GENERIC_CAM}
+    if [ -n "$IR_CAM" ]; then echo "[Setup] Found IR Candidate: $IR_CAM"; fi
+    if [ -n "$RGB_CAM" ]; then echo "[Setup] Found RGB Candidate: $RGB_CAM"; fi
+else
+    # No daemon that can say it: the script looks at the pixel formats itself.
+    if ! command -v v4l2-ctl &> /dev/null; then
+        echo "[Setup] Error: v4l2-ctl could not be found. Please install v4l-utils."
+        exit 1
+    fi
+
+    # Iterate over video devices
+    for dev in /dev/video*; do
+        if [ -e "$dev" ]; then
+            # Check formats
+            formats=$(v4l2-ctl -d "$dev" --list-formats 2>/dev/null || true)
+
+            # Simple heuristic:
+            # GREY/Y8/Y16 usually indicates IR or specialized monochrome.
+            # MJPG/YUYV usually indicates standard RGB webcam.
+
+            # A camera that also offers a colour format is not an IR camera.
+            if echo "$formats" | grep -qE "GREY|Y8|Y10|Y12|Y16" &&
+               ! echo "$formats" | grep -qE "$COLOUR_FORMATS"; then
+                if [ -z "$IR_CAM" ]; then
+                    IR_CAM="$dev"
+                    echo "[Setup] Found IR Candidate: $dev"
+                fi
+            fi
+
+            if echo "$formats" | grep -qE "$COLOUR_FORMATS"; then
+                if [ -z "$RGB_CAM" ]; then
+                    RGB_CAM="$dev"
+                    echo "[Setup] Found RGB Candidate: $dev"
+                fi
+            fi
+        fi
+    done
+fi
 
 echo "[Setup] Configuration Selection:"
 echo "  IR Camera: ${IR_CAM:-None}"
@@ -407,6 +466,17 @@ fi
 # file names cameras, and as a preference for the search otherwise.
 record_camera() {
     if [ "$NAMED_CAMERAS" = true ]; then
+        # A line names a camera for good, and the daemon does not check the
+        # kind of a named camera. So a second choice is never put there: not an
+        # IR camera that may also offer colour, and not a camera without a
+        # known format.
+        if { [ "$1" = ir ] && [ "$IR_CAM" = "${IR_WITH_COLOUR:-}" ]; } ||
+           { [ "$1" = rgb ] && [ "$RGB_CAM" = "${GENERIC_CAM:-}" ]; }; then
+            if [ -n "$(camera_line "camera_path_$1")" ]; then
+                echo "[Setup] Kept the camera_path_$1 line: $2 is only a second choice for this type."
+            fi
+            return 0
+        fi
         save_camera "camera_path_$1" "$2"
     else
         save_preference "preferred_camera_$1" "$2"

@@ -110,6 +110,11 @@ A `;` or `#` starts a comment, unless it is inside single or double quotes. A si
 :   The camera that the automatic search takes first when it finds several of this type (a `/dev/v4l/by-id/...` or `/dev/v4l/by-path/...` symlink, or `/dev/videoN`). `linuxcampam-setup-config` writes these settings.
     They do not name the cameras: the search and its checks go on, and a preferred camera that is absent or of the other type is not used. They have no effect when this file names cameras (`camera_path_ir`, `camera_path_rgb` or `[Cameras] names`).
 
+**preferred_camera_strict** = *BOOL*
+:   When `true`, no other camera stands in for a preferred camera that the search does not find. That type of camera is then missing for the daemon, and the checks for a missing camera apply: while the preferred IR camera is not connected, face login is refused (not under `lenient`) and `linuxcampam add` is refused (`train` still works with the cameras that are left).
+    The daemon then searches again before each request. Write the preferred cameras as `/dev/v4l/` names: a device number can belong to another camera.
+    (Default: `false`).
+
 **camera_path_ir** = *PATH*
 :   Path to IR camera (e.g., `/dev/video2`, or persistent `/dev/v4l/by-path/...` or `/dev/v4l/by-id/...` symlink).
 
