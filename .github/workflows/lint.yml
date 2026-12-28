@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     name: Lint & Analysis
@@ -31,11 +35,11 @@ jobs:
         # Scope to production sources; the test suite has pre-existing
         # guideline warnings that are tracked separately.
         run: |
-          clang-tidy -p build $(git ls-files 'src/*.cpp' 'src/**/*.cpp')
+          git ls-files -z 'src/*.cpp' 'src/**/*.cpp' | xargs -0 -P "$(nproc)" -n 1 clang-tidy -p build
 
       - name: Run Cppcheck (Static Analysis)
         # Enable all checks except detailed information. Suppress missingInclude checks for system includes.
-        run: cppcheck --enable=warning,performance,portability,style --error-exitcode=1 --inline-suppr --force --suppress=missingIncludeSystem --suppress=unusedFunction --suppress=knownConditionTrueFalse --suppress="*:include/json.hpp" -DPAM_IT_DIR=\"/tmp\" -DLINUXCAMPAM_TEST_PAM_DIR=\"/tmp\" -DLINUXCAMPAM_TEST_SOCKET_PATH=\"/tmp/sock\" -DLINUXCAMPAM_VERSION=\"1.0\" -DDEADLINE_WORKER_FIXTURE=\"/tmp/worker\" -DLINUXCAMPAMD_EXECUTABLE=\"/tmp/daemon\" -I include src tests
+        run: cppcheck -j"$(nproc)" --enable=warning,performance,portability,style --error-exitcode=1 --inline-suppr --force --suppress=missingIncludeSystem --suppress=unusedFunction --suppress=knownConditionTrueFalse --suppress="*:include/json.hpp" -DPAM_IT_DIR=\"/tmp\" -DLINUXCAMPAM_TEST_PAM_DIR=\"/tmp\" -DLINUXCAMPAM_TEST_SOCKET_PATH=\"/tmp/sock\" -DLINUXCAMPAM_VERSION=\"1.0\" -DDEADLINE_WORKER_FIXTURE=\"/tmp/worker\" -DLINUXCAMPAMD_EXECUTABLE=\"/tmp/daemon\" -I include src tests
 
       - name: Run Markdown Lint
         # Check all markdown files in root and docs/

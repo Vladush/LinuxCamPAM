@@ -93,7 +93,14 @@ else()
     set(FULL_VERSION "${PROJECT_VERSION}+dev${BUILD_DATE}")
 endif()
 
-add_compile_definitions(LINUXCAMPAM_VERSION="${FULL_VERSION}")
+# Scope the git-hash version macro to the files that use it so ccache entries
+# for the rest of the codebase stay valid across commits.
+set_source_files_properties(
+    src/cli/main.cpp
+    src/pam/pam_linuxcampam.cpp
+    src/service/request_handler.cpp
+    PROPERTIES COMPILE_DEFINITIONS "LINUXCAMPAM_VERSION=\"${FULL_VERSION}\""
+)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

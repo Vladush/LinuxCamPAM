@@ -11,7 +11,7 @@ on:
 
 jobs:
   warm-caches:
-    name: Warm OpenCV & ccache Entries
+    name: Warm OpenCV Caches
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,19 +81,16 @@ jobs:
           path: opencv_static
           key: ${{ runner.os }}-${{ runner.arch }}-opencv-4.12.0-static-asan-${{ hashFiles('scripts/build_opencv.sh') }}
 
-      - name: Warm Arch x86_64 ccache
-        id: arch-ccache
+      - name: Warm Arch x86_64 OpenCV
+        id: arch-opencv
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: .ccache
-          key: arch-x86_64-ccache-${{ hashFiles('scripts/build_opencv.sh', 'arch/PKGBUILD') }}-
-          restore-keys: |
-            arch-x86_64-ccache-${{ hashFiles('scripts/build_opencv.sh', 'arch/PKGBUILD') }}-
-            arch-x86_64-ccache-
+          path: opencv_static
+          key: arch-x86_64-opencv-4.12.0-${{ hashFiles('scripts/build_opencv.sh', 'arch/PKGBUILD') }}
 
       - name: Report cache status and clean up
         run: |
-          rm -rf opencv-source opencv_static .ccache
+          rm -rf opencv-source opencv_static
           echo "opencv-source:  ${{ steps.opencv-source.outputs.cache-matched-key || 'MISS' }}"
           echo "ubuntu-amd64:   ${{ steps.ubuntu-amd64.outputs.cache-matched-key || 'MISS' }}"
           echo "ubuntu-arm64:   ${{ steps.ubuntu-arm64.outputs.cache-matched-key || 'MISS' }}"
@@ -102,7 +99,7 @@ jobs:
           echo "debian-i386:    ${{ steps.debian-i386.outputs.cache-matched-key || 'MISS' }}"
           echo "debian-riscv64: ${{ steps.debian-riscv64.outputs.cache-matched-key || 'MISS' }}"
           echo "clang-amd64:    ${{ steps.clang-amd64.outputs.cache-matched-key || 'MISS' }}"
-          echo "arch-ccache:    ${{ steps.arch-ccache.outputs.cache-matched-key || 'MISS' }}"
+          echo "arch-opencv:    ${{ steps.arch-opencv.outputs.cache-matched-key || 'MISS' }}"
           echo "asan:           ${{ steps.asan.outputs.cache-matched-key || 'MISS' }}"
 
       - name: Fail on a cache miss
@@ -116,7 +113,7 @@ jobs:
           steps.debian-riscv64.outputs.cache-matched-key == '' ||
           steps.clang-amd64.outputs.cache-matched-key == '' ||
           steps.asan.outputs.cache-matched-key == '' ||
-          steps.arch-ccache.outputs.cache-matched-key == ''
+          steps.arch-opencv.outputs.cache-matched-key == ''
         run: |
           echo "::error::At least one cache entry was not restored. The report step lists them."
           exit 1
