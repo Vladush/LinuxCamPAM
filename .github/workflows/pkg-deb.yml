@@ -67,7 +67,7 @@ jobs:
 
       - name: Cache OpenCV Static
         id: cache-opencv
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: opencv_static
           key: deb-${{ inputs.distro }}-${{ inputs.arch }}-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}

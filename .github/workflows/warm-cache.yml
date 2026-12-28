@@ -20,70 +20,70 @@ jobs:
       # uses the path of the job that saves the entry, or it never finds one.
       - name: Warm OpenCV source archive
         id: opencv-source
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: opencv-source/opencv-4.12.0.zip
           key: opencv-source-4.12.0-fa3faf7581f1fa943c9e670cf57dd6ba1c5b4178f363a188a2c8bff1eb28b7e4
 
       - name: Warm Ubuntu amd64 OpenCV
         id: ubuntu-amd64
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: opencv_static
           key: deb-ubuntu-amd64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Warm Ubuntu arm64 OpenCV
         id: ubuntu-arm64
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: opencv_static
           key: deb-ubuntu-arm64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Warm Debian amd64 OpenCV
         id: debian-amd64
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: opencv_static
           key: deb-debian-amd64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Warm Debian arm64 OpenCV
         id: debian-arm64
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: opencv_static
           key: deb-debian-arm64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Warm Debian i386 OpenCV
         id: debian-i386
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: opencv_static
           key: deb-debian-i386-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Warm Debian riscv64 OpenCV
         id: debian-riscv64
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: opencv_static
           key: deb-debian-riscv64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Warm Clang amd64 OpenCV
         id: clang-amd64
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: opencv_static
           key: clang-amd64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Warm ASan OpenCV
         id: asan
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: opencv_static
           key: ${{ runner.os }}-${{ runner.arch }}-opencv-4.12.0-static-asan-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Warm Arch x86_64 ccache
         id: arch-ccache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: arch-x86_64-ccache-${{ hashFiles('scripts/build_opencv.sh', 'arch/PKGBUILD') }}-
