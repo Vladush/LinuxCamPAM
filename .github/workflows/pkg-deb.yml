@@ -15,6 +15,14 @@ on:
       platform:
         required: true
         type: string
+      build_platform:
+        required: false
+        type: string
+        default: ""
+      cross_arch:
+        required: false
+        type: string
+        default: ""
       runner:
         required: true
         type: string
@@ -91,14 +99,16 @@ jobs:
           MAKE_JOBS: ${{ inputs.make_jobs }}
           VALIDATE_CPACK: ${{ inputs.validate_cpack && '1' || '0' }}
           BUILD_IMAGE: ${{ inputs.build_image }}
-          PLATFORM: ${{ inputs.platform }}
+          BUILD_PLATFORM: ${{ inputs.build_platform || inputs.platform }}
+          CROSS_ARCH: ${{ inputs.cross_arch }}
         run: |
           docker_args=(
             run --rm
-            --platform "$PLATFORM"
+            --platform "$BUILD_PLATFORM"
             -v "$GITHUB_WORKSPACE:/src"
             -e "DISTRO=$DISTRO"
             -e "MAKE_JOBS=$MAKE_JOBS"
+            -e "CROSS_ARCH=$CROSS_ARCH"
             -e "VALIDATE_CPACK=$VALIDATE_CPACK"
           )
           if [ -d "${{ runner.temp }}/opencv-source/opencv-4.12.0" ]; then

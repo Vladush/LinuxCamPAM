@@ -250,18 +250,20 @@ jobs:
             arch: i386
             platform: linux/386
             runner: ubuntu-24.04
-            use_qemu: true
+            use_qemu: false
             test_images: "debian:bookworm@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6 debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c"
-            make_jobs: "2"
+            make_jobs: ""
             validate_cpack: false
           - distro: debian
             build_image: debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
             arch: riscv64
             platform: linux/riscv64
+            build_platform: linux/amd64
+            cross_arch: riscv64
             runner: ubuntu-24.04
             use_qemu: true
             test_images: "debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c"
-            make_jobs: "2"
+            make_jobs: ""
             validate_cpack: false
     uses: ./.github/workflows/pkg-deb.yml
     with:
@@ -269,6 +271,8 @@ jobs:
       build_image: ${{ matrix.build_image }}
       arch: ${{ matrix.arch }}
       platform: ${{ matrix.platform }}
+      build_platform: ${{ matrix.build_platform }}
+      cross_arch: ${{ matrix.cross_arch }}
       runner: ${{ matrix.runner }}
       use_qemu: ${{ matrix.use_qemu }}
       test_images: ${{ matrix.test_images }}

@@ -58,7 +58,7 @@ dpkg-deb -R /package.deb /tmp/upgrade
 version=$(dpkg-query -W -f='${Version}' linuxcampam)
 sed -i "s/^Version: .*/Version: $version+lifecycle1/" /tmp/upgrade/DEBIAN/control
 printf '\n; changed vendor default\n' >> /tmp/upgrade/etc/linuxcampam/config.ini
-dpkg-deb --build /tmp/upgrade /tmp/upgrade.deb
+dpkg-deb -Znone --build /tmp/upgrade /tmp/upgrade.deb
 dpkg --force-confold --install /tmp/upgrade.deb
 cmp /tmp/expected.ini /etc/linuxcampam/config.ini
 test "$(dpkg-query -W -f='${Version}' linuxcampam)" = "$version+lifecycle1"
@@ -203,7 +203,7 @@ test -e /tmp/immutable
 dpkg-deb -R /package.deb /tmp/broken
 sed -i "s/^Version: .*/Version: $version+lifecycle2/" /tmp/broken/DEBIAN/control
 sed -i 's/^exit 0$/exit 1/' /tmp/broken/DEBIAN/preinst
-dpkg-deb --build /tmp/broken /tmp/broken.deb
+dpkg-deb -Znone --build /tmp/broken /tmp/broken.deb
 cp "$unit" "$own"
 touch /tmp/unit-enabled
 : > /tmp/chattr.log
