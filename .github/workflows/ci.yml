@@ -37,6 +37,26 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Verify release tag matches package versions
+        if: ${{ github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          tag_ver="${TAG#v}"
+          base_ver="${tag_ver%%-*}"
+          cmake_ver="$(sed -n 's/^project(LinuxCamPAM VERSION \([^[:space:]]*\) .*/\1/p' CMakeLists.txt | head -n 1)"
+          deb_ver="$(sed -n '1s/^linuxcampam (\([^)]*\)).*/\1/p' debian/changelog)"
+          deb_upstream="${deb_ver%%-*}"
+          echo "Tag: ${TAG} (base=${base_ver}), CMake: ${cmake_ver}, debian/changelog: ${deb_ver}"
+          if [ -z "$cmake_ver" ] || [ "$cmake_ver" != "$base_ver" ]; then
+            echo "::error::Tag ${TAG} does not match CMakeLists.txt version (${cmake_ver})"
+            exit 1
+          fi
+          if [ -z "$deb_upstream" ] || [ "$deb_upstream" != "$base_ver" ]; then
+            echo "::error::Tag ${TAG} does not match debian/changelog upstream version (${deb_ver})"
+            exit 1
+          fi
+
       - name: Download models
         run: ./scripts/download_models.sh
 
@@ -481,6 +501,30 @@ jobs:
           pattern: linuxcampam-pkg-*
           path: release-assets
           merge-multiple: true
+
+      - name: Verify release artifacts match tag version
+        if: steps.verify.outputs.publish == 'true'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          tag_ver="${TAG#v}"
+          base_ver="${tag_ver%%-*}"
+          shopt -s nullglob
+          debs=(release-assets/*.deb)
+          if [ "${#debs[@]}" -eq 0 ]; then
+            echo "::error::No .deb artifacts found in release-assets"
+            exit 1
+          fi
+          for deb in "${debs[@]}"; do
+            name="$(basename "$deb")"
+            case "$name" in
+              "linuxcampam_${base_ver}-"*) ;;
+              *)
+                echo "::error::Artifact ${name} does not match tag ${TAG} (expected linuxcampam_${base_ver}-*)"
+                exit 1
+                ;;
+            esac
+          done
 
       - name: Generate checksums
         if: steps.verify.outputs.publish == 'true'
