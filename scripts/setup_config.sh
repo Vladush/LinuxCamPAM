@@ -291,7 +291,10 @@ update_ini() {
 }
 
 # Prints a udev name of camera $1 that stays the same when the video numbers
-# change, or $1 when udev made none that the daemon accepts.
+# change, or $1 when udev made none that the daemon accepts. A by-path name
+# comes first. A by-id name has no number of the USB interface: the colour
+# sensor and the IR sensor of one camera module share it, and the link can
+# point to the other sensor after the next start.
 stable_camera_path() {
     local link
     for link in /dev/v4l/by-path/* /dev/v4l/by-id/*; do
@@ -303,27 +306,60 @@ stable_camera_path() {
     printf '%s\n' "$1"
 }
 
-# Prints the camera that the active [Hardware] line of key $1 names. Prints
-# nothing when there is no such line or when it is empty: the daemon takes both
-# as "no camera named".
-camera_line() {
+# Prints the value of the active "$2 =" line of section $1, without quotes,
+# spaces and comment. Prints nothing when there is no such line or when it is
+# empty: the daemon takes both as "not set".
+ini_value() {
     local active
-    active=$(ini_find Hardware "$1" "$CONFIG_FILE")
+    active=$(ini_find "$1" "$2" "$CONFIG_FILE")
     active=${active%% *}
     [ "$active" -gt 0 ] || return 0
     sed -n "${active}{s/^[^=]*=//;s/[;#].*//;s/[\"[:space:]]//g;p;}" "$CONFIG_FILE"
 }
 
-# The setup never adds a camera to the file and never takes one out.
+# Prints the camera that the [Hardware] line of key $1 names for the daemon.
+camera_line() {
+    ini_value Hardware "$1"
+}
+
+# The setup never names a camera for the daemon (camera_path_ir,
+# camera_path_rgb) on its own, and it never takes one out of the file.
 #
 # The daemon searches for the cameras itself as long as the file names none. It
 # then checks the kind of each camera before each verification, and it refuses
-# a face while an IR camera that was used before is missing. A camera in the
-# file is taken as a decision of the administrator and ends these checks. A
-# setup that saved what it sees would make that decision by accident: with the
-# IR camera switched off it would save the colour camera alone, and a udev
+# a face while an IR camera that was used before is missing. A camera that the
+# file names is taken as a decision of the administrator and ends these checks.
+# A setup that named what it sees would make that decision by accident: with
+# the IR camera switched off it would name the colour camera alone, and a udev
 # by-path name is the name of a USB port, not of a camera.
 #
+# So the setup saves what it finds as a preference (preferred_camera_ir,
+# preferred_camera_rgb). The search and its checks go on; the daemon only takes
+# a preferred camera first when it finds several of a type.
+
+# Saves camera $2 as the preferred camera of key $1, when the file has no
+# preference for it yet. A preference that is there stays: the administrator
+# may have chosen another camera than the first one. Only a name from udev is
+# saved: a number says nothing about the camera after the next start.
+save_preference() {
+    local key=$1 path=$2 current
+    current=$(ini_value Hardware "$key")
+    if [ -n "$current" ]; then
+        # Not when it is another name of the same camera, and not for a camera
+        # that could not be saved anyway.
+        if [[ "$path" == /dev/v4l/by-* ]] && ! [ "$current" -ef "$path" ]; then
+            echo "[Setup] Kept '$key = $current'. The camera that was found now is $path."
+            echo "        Delete the line to save that one at the next run."
+        fi
+        return 0
+    fi
+    if [[ "$path" != /dev/v4l/by-* ]]; then
+        echo "[Setup] udev has no name for $path, so it is not saved as a preferred camera."
+        return 0
+    fi
+    update_ini "Hardware" "$key" "$path" "$CONFIG_FILE"
+}
+
 # Updates the [Hardware] line of key $1 to camera $2, when the file names a
 # camera there.
 save_camera() {
@@ -332,8 +368,9 @@ save_camera() {
     [ -n "$current" ] || return 0
     # A udev name of the file stays in three cases. The camera that was found
     # has none: a number can belong to another camera after the next start. It
-    # is a by-id name: that names the camera itself, and a by-path name only
-    # the port. It still names the camera that was found.
+    # is a by-id name: the setup itself writes by-path names, so somebody chose
+    # this one, and the by-path name would only name a port. It still names the
+    # camera that was found.
     if [[ "$current" == /dev/v4l/by-* ]] &&
        { [[ "$current" == /dev/v4l/by-id/* || "$path" != /dev/v4l/by-* ]] ||
          [ "$current" -ef "$path" ]; }; then
@@ -360,19 +397,35 @@ RGB_PATH=""
 if [ -n "$IR_CAM" ]; then IR_PATH=$(stable_camera_path "$IR_CAM"); fi
 if [ -n "$RGB_CAM" ]; then RGB_PATH=$(stable_camera_path "$RGB_CAM"); fi
 
+# True when the file names cameras for the daemon, so that it does not search.
+NAMED_CAMERAS=false
+if [ -n "$(ini_value Cameras names)$(camera_line camera_path_ir)$(camera_line camera_path_rgb)" ]; then
+    NAMED_CAMERAS=true
+fi
+
+# Records camera $2 of type $1 (ir or rgb): in the line that names it, when the
+# file names cameras, and as a preference for the search otherwise.
+record_camera() {
+    if [ "$NAMED_CAMERAS" = true ]; then
+        save_camera "camera_path_$1" "$2"
+    else
+        save_preference "preferred_camera_$1" "$2"
+    fi
+}
+
 if [ -n "$IR_CAM" ] && [ -n "$RGB_CAM" ]; then
     echo "[Setup] Mode: IR + RGB (Preferred)"
-    save_camera camera_path_ir "$IR_PATH"
-    save_camera camera_path_rgb "$RGB_PATH"
+    record_camera ir "$IR_PATH"
+    record_camera rgb "$RGB_PATH"
     # Keep min_brightness default (40)
 elif [ -n "$IR_CAM" ]; then
     echo "[Setup] Mode: IR Only"
-    save_camera camera_path_ir "$IR_PATH"
+    record_camera ir "$IR_PATH"
     keep_camera_line camera_path_rgb
 elif [ -n "$RGB_CAM" ]; then
     echo "[Setup] Mode: RGB Only"
     echo "[Setup] If this machine has an IR camera, connect it before you enroll a face."
-    save_camera camera_path_rgb "$RGB_PATH"
+    record_camera rgb "$RGB_PATH"
     keep_camera_line camera_path_ir
 else
     echo ""
@@ -402,9 +455,13 @@ else
     fi
 fi
 
-camera_list=$(ini_find Cameras names "$CONFIG_FILE")
-if [ -n "$IR_CAM$RGB_CAM" ] && [ "${camera_list%% *}" -eq 0 ] &&
-   [ -z "$(camera_line camera_path_ir)$(camera_line camera_path_rgb)" ]; then
+if [ "$NAMED_CAMERAS" != true ] &&
+   [ -n "$(ini_value Hardware preferred_camera_ir)$(ini_value Hardware preferred_camera_rgb)" ]; then
+    echo "[Setup] $CONFIG_FILE has the preferred cameras. The daemon still searches"
+    echo "        for the cameras at each start and checks the kind of each camera. It"
+    echo "        takes a preferred camera first when it finds several of a type."
+    echo "        To name a camera yourself, see 'man linuxcampam.conf'."
+elif [ -n "$IR_CAM$RGB_CAM" ] && [ "$NAMED_CAMERAS" != true ]; then
     echo "[Setup] No camera is saved in $CONFIG_FILE. The daemon searches for the cameras"
     echo "        at each start and checks the kind of each camera. To name a camera"
     echo "        yourself, see 'man linuxcampam.conf'."

@@ -261,7 +261,7 @@ The configuration file is at `/etc/linuxcampam/config.ini`. It must have mode `0
 
 > **Need help choosing a config?** Check the [Configuration Decision Tree](docs/USER_FLOWS.md#2-configuration-helper-which-setup-is-right-for-me).
 
-The Debian/Ubuntu installer runs a smart detection script (`linuxcampam-setup-config`) to check your cameras. Arch users run it during the manual setup above. It does not write the cameras into `config.ini`: as long as the file names no camera, the daemon finds them itself at each start. If the file already names cameras under `[Hardware]`, the script updates these lines. You can re-run it at any time, then restart the daemon to load the new settings:
+The Debian/Ubuntu installer runs a smart detection script (`linuxcampam-setup-config`) to check your cameras. Arch users run it during the manual setup above. As long as `config.ini` names no camera, it saves the cameras that have a udev name as preferred cameras (`preferred_camera_ir`, `preferred_camera_rgb`). The daemon still finds the cameras itself at each start and checks them; it takes a preferred camera first when it finds several of a type. If the file already names cameras, the script saves no preference; it only updates `camera_path_*` lines under `[Hardware]`. You can re-run it at any time, then restart the daemon to load the new settings:
 
 ```bash
 sudo linuxcampam-setup-config

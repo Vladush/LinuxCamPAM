@@ -52,6 +52,11 @@ public:
   // True when the configuration names no camera and camera_defs is what a
   // search found. A camera that is absent is not in the list then.
   bool cameras_auto_detected = false;
+  // Cameras that the search takes first when it finds several of a type. They
+  // do not name the cameras: the search and its checks go on, and a preferred
+  // camera that is absent or of the other type is not used.
+  std::string preferred_camera_ir{};
+  std::string preferred_camera_rgb{};
 
   bool save_success = false;
   bool save_fail = false;

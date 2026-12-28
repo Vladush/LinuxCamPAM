@@ -460,6 +460,18 @@ void Configuration::parse_ini_into_self(
     } else {
       // Full auto detect
       cameras_auto_detected = true;
+      // Read only here: with cameras named above they have no effect, and the
+      // warning for a setting that is not used says so.
+      preferred_camera_ir = get("Hardware.preferred_camera_ir", "");
+      if (!preferred_camera_ir.empty() &&
+          !linuxcampam::isValidCameraPath(preferred_camera_ir)) {
+        throw std::invalid_argument("Invalid camera device path for Hardware.preferred_camera_ir: " + preferred_camera_ir);
+      }
+      preferred_camera_rgb = get("Hardware.preferred_camera_rgb", "");
+      if (!preferred_camera_rgb.empty() &&
+          !linuxcampam::isValidCameraPath(preferred_camera_rgb)) {
+        throw std::invalid_argument("Invalid camera device path for Hardware.preferred_camera_rgb: " + preferred_camera_rgb);
+      }
       detectCameras(backend);
     }
   }
@@ -572,7 +584,38 @@ void Configuration::detectCameras(const linuxcampam::ICameraBackend *backend) {
     return;
   }
 
-  std::string ir_p, rgb_p;
+  // The device of a preferred camera, if the search found it with the type
+  // that it is preferred for. A name from udev is a link to the device. So a
+  // preference can only choose among cameras that the search would accept.
+  const auto preferred = [&detected](const std::string &wish,
+                                     bool colour) -> std::string {
+    if (wish.empty()) {
+      return {};
+    }
+    std::string device;
+    if (const auto resolved = linuxcampam::resolveCameraPath(wish)) {
+      device = resolved->canonical_path;
+    }
+    const bool found = std::any_of(
+        detected.begin(), detected.end(), [&](const auto &camera) {
+          const bool right_type =
+              colour ? camera.second != "ir" : camera.second == "ir";
+          return right_type && camera.first == device;
+        });
+    if (!found) {
+      std::string msg = "The preferred camera ";
+      msg += wish;
+      msg += colour ? " was not found as a colour camera."
+                    : " was not found as an IR camera.";
+      msg += " The search picks one.";
+      log_warn(msg);
+      return {};
+    }
+    return device;
+  };
+
+  std::string ir_p = preferred(preferred_camera_ir, false);
+  std::string rgb_p = preferred(preferred_camera_rgb, true);
   for (const auto &[device_path, type] : detected) {
     if (type == "ir" && ir_p.empty())
       ir_p = device_path;

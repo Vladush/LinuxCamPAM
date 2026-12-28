@@ -457,12 +457,10 @@ class CameraConfigTest(unittest.TestCase):
         (self.root / folder / name).symlink_to(self.root / target)
         return self.device(f"{folder}/{name}")
 
-    def assert_no_camera_saved(self, result):
-        values = self.active()
+    def assert_no_camera_named(self, values):
+        """No line names a camera for the daemon, so the daemon searches itself."""
         self.assertNotIn(("Hardware", "camera_path_ir"), values)
         self.assertNotIn(("Hardware", "camera_path_rgb"), values)
-        self.assertIn("No camera is saved", result.stdout)
-        self.assertIn("Config updated", result.stdout)
 
     def device(self, name):
         return str(self.root / name)
@@ -507,23 +505,88 @@ class CameraConfigTest(unittest.TestCase):
     def attribute_changes(self):
         return self.log.read_text().split()
 
-    def test_shipped_config_gets_keep_alive_and_no_camera(self):
-        """A camera in the file ends the search of the daemon, and with it the checks of
-        the cameras. So the setup leaves the cameras out, also when it finds both."""
+    def test_shipped_config_gets_preferred_cameras_and_keep_alive(self):
+        """A line that names a camera ends the search of the daemon, and with it the
+        checks of the cameras. So the setup saves the cameras as preferences for that
+        search, and names none."""
         result = self.succeed()
-        self.assert_no_camera_saved(result)
+        values = self.active()
+        self.assert_no_camera_named(values)
+        self.assertEqual(values["Hardware", "preferred_camera_ir"], self.ir)
+        self.assertEqual(values["Hardware", "preferred_camera_rgb"], self.rgb)
         self.assertIn("Mode: IR + RGB", result.stdout)
-        self.assertIn(self.active()["Performance", "model_keep_alive_sec"], ["0", "60"])
+        self.assertIn("has the preferred cameras", result.stdout)
+        self.assertIn("Config updated", result.stdout)
+        self.assertIn(values["Performance", "model_keep_alive_sec"], ["0", "60"])
         written = iter(self.config.read_text().splitlines())
         self.assertTrue(all(line in written for line in self.shipped.splitlines()),
                         "every shipped line stays, in its order")
 
+    def test_a_later_run_keeps_the_preferred_camera(self):
+        """Also when the name does not fit the camera that is found now: the daemon then
+        searches as if there were no preference, and the administrator decides."""
+        self.succeed()
+        # The camera is now at another port.
+        Path(self.ir).unlink()
+        self.udev_name("by-path", "pci-0000:00:14.0-usb-0:7:1.2-video-index0", "video2")
+        result = self.succeed()
+        self.assertEqual(self.active()["Hardware", "preferred_camera_ir"], self.ir)
+        self.assertIn("Kept 'preferred_camera_ir", result.stdout)
+        self.assertNotIn("Kept 'preferred_camera_rgb", result.stdout)
+
+    def test_preferred_camera_of_the_file_is_kept(self):
+        """The administrator may prefer another camera than the first one."""
+        self.camera("video4", "YUYV")
+        external = self.udev_name("by-path", "pci-0000:00:14.0-usb-0:9:1.0-video-index0", "video4")
+        self.with_hardware(f"preferred_camera_rgb = {external}")
+        result = self.succeed()
+        values = self.active()
+        self.assertEqual(values["Hardware", "preferred_camera_rgb"], external)
+        self.assertEqual(values["Hardware", "preferred_camera_ir"], self.ir)
+        self.assertIn("Kept 'preferred_camera_rgb", result.stdout)
+
+    def test_by_path_name_is_taken_before_a_by_id_name(self):
+        """The two sensors of one camera module share a by-id name, and the link can point
+        to the other sensor after the next start. A by-path name has the interface."""
+        self.udev_name("by-id", "usb-Maker_Module-video-index0", "video2")
+        self.succeed()
+        self.assertEqual(self.active()["Hardware", "preferred_camera_ir"], self.ir)
+
+    def test_a_failed_write_of_a_preferred_camera_is_reported(self):
+        self.mock("sed", f'[ "$1" != -i ] || exit 1\nexec {shutil.which("sed")} "$@"')
+        result = self.run_setup()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not set preferred_camera_ir", result.stderr)
+        self.assertNotIn("Config updated", result.stdout)
+
+    def test_camera_without_a_udev_name_is_not_saved_as_preferred(self):
+        """A number says nothing about the camera after the next start."""
+        Path(self.ir).unlink()
+        result = self.succeed()
+        values = self.active()
+        self.assertNotIn(("Hardware", "preferred_camera_ir"), values)
+        self.assertEqual(values["Hardware", "preferred_camera_rgb"], self.rgb)
+        self.assertIn("udev has no name for", result.stdout)
+
+        Path(self.rgb).unlink()
+        self.config.write_text(self.shipped)
+        result = self.succeed()
+        values = self.active()
+        self.assert_no_camera_named(values)
+        self.assertNotIn(("Hardware", "preferred_camera_ir"), values)
+        self.assertNotIn(("Hardware", "preferred_camera_rgb"), values)
+        self.assertIn("No camera is saved", result.stdout)
+
     def test_camera_lines_of_the_file_are_updated(self):
         self.with_hardware("camera_path_ir = old\ncamera_path_rgb = old")
-        self.succeed()
+        result = self.succeed()
         values = self.active()
         self.assertEqual(values["Hardware", "camera_path_ir"], self.ir)
         self.assertEqual(values["Hardware", "camera_path_rgb"], self.rgb)
+        # The daemon does not search with these lines, so a preference would not be used.
+        self.assertNotIn(("Hardware", "preferred_camera_ir"), values)
+        self.assertNotIn(("Hardware", "preferred_camera_rgb"), values)
+        self.assertNotIn("preferred cameras", result.stdout)
         # The camera is now at another port.
         Path(self.ir).unlink()
         moved = self.udev_name("by-path", "pci-0000:00:14.0-usb-0:7:1.2-video-index0", "video2")
@@ -594,12 +657,18 @@ class CameraConfigTest(unittest.TestCase):
         self.assertEqual(values["Hardware", "camera_path_rgb"], "")
         self.assertEqual(values["Hardware", "camera_path_ir"], "")
         self.assertNotIn("WARNING: kept", result.stdout)
-        self.assertIn("No camera is saved", result.stdout)
+        # The camera that was found is a preference for that search.
+        self.assertEqual(values["Hardware", "preferred_camera_rgb"], self.rgb)
 
-    def test_camera_list_of_the_file_is_not_called_a_search(self):
+    def test_file_with_a_camera_list_gets_no_preferred_camera(self):
+        """With [Cameras] names the daemon does not search, so nothing would use it."""
         self.config.write_text(self.shipped + "\n[Cameras]\nnames = front\n\n[Camera.front]\npath = old\n")
         result = self.succeed()
+        values = self.active()
+        self.assertNotIn(("Hardware", "preferred_camera_ir"), values)
+        self.assertNotIn(("Hardware", "preferred_camera_rgb"), values)
         self.assertNotIn("No camera is saved", result.stdout)
+        self.assertNotIn("preferred cameras", result.stdout)
 
     def test_missing_or_spaced_sections_are_added_once(self):
         for text in ["[Hardware]\n", "[Hardware]\n[ Performance ]\nmodel_keep_alive_sec = 5\n"
@@ -629,22 +698,29 @@ class CameraConfigTest(unittest.TestCase):
         self.assertEqual(values["Hardware", "camera_path_ir"], self.ir)
         self.assertIn(values["Performance", "model_keep_alive_sec"], ["0", "60"])
 
-    def test_colour_camera_alone_is_not_saved(self):
+    def test_colour_camera_alone_is_only_a_preferred_camera(self):
         """The setup may run with the IR camera switched off, or not ready after the start.
-        A file with the colour camera alone would then accept a face without the IR camera."""
+        A line that names the colour camera alone would then accept a face without the IR
+        camera. A preference does not: the daemon still searches and misses the IR camera."""
         (self.root / "video2").unlink()
         for formats in ["YUYV", "GREY\nYUYV", "GREY\nNV12"]:
             with self.subTest(formats=formats):
                 self.config.write_text(self.shipped)
                 self.camera("video0", formats)
                 result = self.succeed()
-                self.assert_no_camera_saved(result)
+                values = self.active()
+                self.assert_no_camera_named(values)
+                self.assertEqual(values["Hardware", "preferred_camera_rgb"], self.rgb)
+                self.assertNotIn(("Hardware", "preferred_camera_ir"), values)
                 self.assertIn("Mode: RGB Only", result.stdout)
 
-    def test_ir_camera_alone_is_not_saved(self):
+    def test_ir_camera_alone_is_only_a_preferred_camera(self):
         (self.root / "video0").unlink()
         result = self.succeed()
-        self.assert_no_camera_saved(result)
+        values = self.active()
+        self.assert_no_camera_named(values)
+        self.assertEqual(values["Hardware", "preferred_camera_ir"], self.ir)
+        self.assertNotIn(("Hardware", "preferred_camera_rgb"), values)
         self.assertIn("Mode: IR Only", result.stdout)
 
     def test_line_of_the_camera_that_was_found_is_updated(self):
@@ -654,6 +730,7 @@ class CameraConfigTest(unittest.TestCase):
         values = self.active()
         self.assertEqual(values["Hardware", "camera_path_rgb"], self.rgb)
         self.assertNotIn(("Hardware", "camera_path_ir"), values)
+        self.assertNotIn(("Hardware", "preferred_camera_rgb"), values)
 
     def test_line_of_a_camera_type_that_was_not_found_is_kept(self):
         """Also when it names the colour camera, as older versions of the setup wrote it:
@@ -666,6 +743,8 @@ class CameraConfigTest(unittest.TestCase):
                 values = self.active()
                 self.assertEqual(values["Hardware", "camera_path_ir"], self.device(name))
                 self.assertNotIn(("Hardware", "camera_path_rgb"), values)
+                # One named camera is enough: the daemon does not search then.
+                self.assertNotIn(("Hardware", "preferred_camera_rgb"), values)
                 self.assertIn("WARNING: kept 'camera_path_ir", result.stdout)
 
     def test_rgb_line_is_kept_when_only_the_ir_camera_is_found(self):

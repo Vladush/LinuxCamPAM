@@ -2204,6 +2204,36 @@ TEST_F(DetectedCamerasTest, ColourCameraOnTheNumberOfTheIrCameraIsNotTheIrCamera
   EXPECT_FALSE(trained.at("embeddings_rgb").at(0).contains("model_version"));
 }
 
+TEST_F(DetectedCamerasTest, PreferredCamerasKeepTheChecksOfTheSearch) {
+  writeBothCamerasProfile("both");
+  // What the camera setup saves when it runs while the IR camera is switched
+  // off: the colour camera alone. A camera_path_rgb line with the same content
+  // would accept this user on the colour camera.
+  std::string colour_only = "[Hardware]\npreferred_camera_rgb=";
+  colour_only += PluggableCameras::kRgbPath;
+  colour_only += '\n';
+  cameras.ir = false;
+  AuthEngine worker;
+  start(worker, colour_only);
+  EXPECT_EQ(worker.verifyUserWithDetails("both").reason, kIrMissing);
+  cameras.ir = true;
+  EXPECT_TRUE(worker.verifyUserWithDetails("both").success);
+
+  // Both cameras are saved. Then a colour camera gets the device of the IR
+  // camera. It is not taken as the IR camera, also not as the preferred one.
+  std::string both = "[Hardware]\npreferred_camera_ir=";
+  both += PluggableCameras::kIrPath;
+  both += "\npreferred_camera_rgb=";
+  both += PluggableCameras::kRgbPath;
+  both += '\n';
+  AuthEngine second;
+  start(second, both);
+  ASSERT_TRUE(second.verifyUserWithDetails("both").success);
+  cameras.ir = false;
+  cameras.colour_on_ir_number = true;
+  EXPECT_EQ(second.verifyUserWithDetails("both").reason, kIrMissing);
+}
+
 TEST_F(DetectedCamerasTest, CameraThatThePolicyDoesNotNeedIsFoundAgainToo) {
   writeBothCamerasProfile("both");
   AuthEngine worker;

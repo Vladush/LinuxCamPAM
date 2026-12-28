@@ -106,6 +106,10 @@ A `;` or `#` starts a comment, unless it is inside single or double quotes. A si
 :   Comma-separated list of hardware backends to try.
     (Default: `OpenCL,CPU`).
 
+**preferred_camera_ir** = *PATH*, **preferred_camera_rgb** = *PATH*
+:   The camera that the automatic search takes first when it finds several of this type (a `/dev/v4l/by-id/...` or `/dev/v4l/by-path/...` symlink, or `/dev/videoN`). `linuxcampam-setup-config` writes these settings.
+    They do not name the cameras: the search and its checks go on, and a preferred camera that is absent or of the other type is not used. They have no effect when this file names cameras (`camera_path_ir`, `camera_path_rgb` or `[Cameras] names`).
+
 **camera_path_ir** = *PATH*
 :   Path to IR camera (e.g., `/dev/video2`, or persistent `/dev/v4l/by-path/...` or `/dev/v4l/by-id/...` symlink).
 
