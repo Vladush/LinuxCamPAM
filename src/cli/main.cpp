@@ -25,7 +25,7 @@ int run_check_kde(bool brief) {
 #endif
 
   if (access(config_path, F_OK) == 0 && access(config_path, R_OK) != 0) {
-    std::cerr << "Error: Configuration file " << config_path << " is unreadable." << '\n';
+    std::cerr << "Error: Configuration file " << config_path << " is unreadable. It must have mode 0644." << '\n';
     return 2;
   }
 

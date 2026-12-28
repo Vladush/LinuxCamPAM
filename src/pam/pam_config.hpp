@@ -187,6 +187,15 @@ resolve_pam_config(const PamConfigState &state,
     if (errno == ENOENT) {
       return resolve_pam_config(state);
     }
+    if (errno == EACCES) {
+      // Screen lockers run this module as the user. Defaults are not used here:
+      // they could be weaker than what the file says.
+      std::string message = "Cannot read ";
+      message += path;
+      message += " as this user. The file must have mode 0644 and its"
+                 " directory mode 0755";
+      throw std::invalid_argument(message);
+    }
     throw std::invalid_argument("Cannot open PAM configuration");
   }
 

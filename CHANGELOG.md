@@ -65,6 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`config.ini` with mode 0600**: A screen locker runs the PAM module as the user and cannot read such a file, so face unlock did not work there and the log did not say why. The log line now names the file and the mode that it needs (`0644`). `linuxcampam-setup-config` makes the file readable, `scripts/install.sh` installs it with mode `0644` whatever the umask is, and the Debian and Arch packages print a warning after an upgrade. An upgrade does not change the mode itself (#98).
+- The configuration guide and the threat model no longer name `0600` as a valid mode for `config.ini`. The file must have mode `0644` and must not hold secrets (#98).
+
 - **Removing a face**: `linuxcampam remove` now removes the label from all face data in the profile, also from that of a camera that is not in `config.ini` now. Before, it could answer `REMOVED` while the IR face data stayed, and that data was valid again when the IR camera was back. `linuxcampam list` also shows the IR and RGB labels when `config.ini` names only one of these two cameras (#96).
 - **Cancelled enrollment**: When `linuxcampam add` ends without saving a label (the overwrite question is not answered with Yes, Ctrl-C at a prompt, end of input after a label that is not valid, a label that the daemon refuses), the capture is now removed from the user file. Before, it stayed there. The daemon has a new command, `DISCARD_PENDING`, for `root` only. Restart the daemon after the upgrade (#96).
 

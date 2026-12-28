@@ -34,7 +34,7 @@ It listens on a UNIX socket (`/run/linuxcampam/socket` by default) for requests 
     The exit status is 0 when both accept the file and 1 when one of them refuses it; the reason is written to standard error.
     A file that does not exist is accepted, because the defaults are used then.
     Run it as root: the check of the owner and the mode of the file is skipped for other users.
-    A file that other users cannot read is accepted with a warning: a screen locker runs the PAM module as the user and cannot read such a file.
+    A file that other users cannot read is accepted with a warning: a screen locker runs the PAM module as the user and cannot read such a file. The file must have mode 0644.
     A setting that is not used, for example a misspelled one, gives a warning and does not change the exit status.
     The daemon is not started. It must be the first argument.
 

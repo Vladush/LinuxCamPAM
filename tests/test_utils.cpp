@@ -222,6 +222,39 @@ TEST(UtilsTest, GetIrEmitterVersionRejectsUnsafeOrMissingPaths) {
 }
 
 #ifdef LINUXCAMPAMD_EXECUTABLE
+// What --check-config writes about an accepted file, standard error included.
+static std::string checkConfigOutput(const fs::path &config) {
+  const std::string log = config.string() + ".log";
+  const std::string command = std::string("\"") + LINUXCAMPAMD_EXECUTABLE +
+                              "\" --check-config \"" + config.string() +
+                              "\" > \"" + log + "\" 2>&1";
+  if (std::system(command.c_str()) != 0) {
+    return "refused";
+  }
+  const std::ifstream in(log);
+  std::ostringstream content;
+  content << in.rdbuf();
+  return content.str();
+}
+
+TEST(UtilsTest, DaemonCheckConfigNamesTheModeThatScreenLockersNeed) {
+  TempScriptDir tmp("linuxcampam-config-mode");
+  ASSERT_FALSE(tmp.dir.empty());
+  const std::string content =
+      "[Cameras]\nnames=cam\n[Camera.cam]\npath=/dev/video0\ntype=rgb\n";
+
+  const fs::path closed = tmp.writeScript("closed.ini", content, 0600);
+  const std::string warning = checkConfigOutput(closed);
+  EXPECT_NE(warning.find("Warning: "), std::string::npos) << warning;
+  EXPECT_NE(warning.find("must have mode 0644"), std::string::npos) << warning;
+
+  const fs::path readable = tmp.writeScript("readable.ini", content, 0644);
+  const std::string accepted = checkConfigOutput(readable);
+  EXPECT_NE(accepted.find("Configuration accepted"), std::string::npos)
+      << accepted;
+  EXPECT_EQ(accepted.find("Warning: "), std::string::npos) << accepted;
+}
+
 TEST(UtilsTest, DaemonCheckConfigReportsWhetherTheConfigIsAccepted) {
   TempScriptDir tmp("linuxcampam-check-config");
   ASSERT_FALSE(tmp.dir.empty());

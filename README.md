@@ -250,7 +250,7 @@ The project is C++17 compliant. While strictly verified on **Ubuntu 24.04**, the
 
 ## Configuration
 
-The configuration file is at `/etc/linuxcampam/config.ini`.
+The configuration file is at `/etc/linuxcampam/config.ini`. It must have mode `0644`, because screen lockers read it as your user.
 
 > **Need help choosing a config?** Check the [Configuration Decision Tree](docs/USER_FLOWS.md#2-configuration-helper-which-setup-is-right-for-me).
 

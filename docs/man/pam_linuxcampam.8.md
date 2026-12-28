@@ -39,6 +39,9 @@ In `auto` mode, the module determines compatibility by scanning `/etc/pam.d/kde`
 
 # FILES
 
+*/etc/linuxcampam/config.ini*
+:   Configuration file, see **linuxcampam.conf**(5). It must have mode 0644, because a screen locker runs this module as the user. If the module cannot read the file, it returns `PAM_AUTHINFO_UNAVAIL` and writes the reason to the system log.
+
 */etc/pam.d/common-auth*
 :   Typical location for enabling this module.
 

@@ -217,7 +217,17 @@ kde_lockscreen = auto
 
 ### Advanced Configuration Security
 
-While standard OS permissions (`0600` / `0644` with `root:root` ownership) prevent unprivileged modification of `/etc/linuxcampam/config.ini`, advanced threats (e.g., rogue root scripts) can be mitigated using the following OS-level hardening techniques:
+`/etc/linuxcampam/config.ini` must belong to `root:root` and have mode `0644`; its directory must have mode `0755`. Do not use mode `0600`. A screen locker such as `kscreenlocker` or `swaylock` runs the PAM module as your user. When it cannot read the file, face unlock does not work there, and the password is used. The system log then names the file and the mode. The module does not use its defaults in this case, because they could be weaker than your settings. To correct the mode, run:
+
+```bash
+sudo chmod 0644 /etc/linuxcampam/config.ini
+```
+
+Every local user can read the file, so do not put secrets into it, for example a password or a token in `lock_command` or `welcome_message`. The settings themselves are safe to read. They show the policy and the limits, but nobody gets in without the face. The face data is stored separately, in a directory that only root can read.
+
+These permissions prevent unprivileged modification. Advanced threats (e.g., rogue root scripts) can be mitigated using the following OS-level hardening techniques:
+
+##
 
 #### 1. The Immutable Flag (`chattr`) - *Highly Recommended*
 

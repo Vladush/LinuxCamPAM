@@ -208,8 +208,9 @@ static int check_config(const char *config_path) {
   if (!missing && ::stat(config_path, &st) == 0 &&
       (st.st_mode & S_IROTH) == 0) {
     std::cerr << "Warning: " << config_path
-              << " is not readable for other users. A screen locker that runs"
-                 " as the user cannot use face authentication then."
+              << " is not readable for other users. It must have mode 0644: a"
+                 " screen locker runs the PAM module as the user and cannot use"
+                 " face authentication otherwise."
               << '\n';
   }
   for (const auto &name : config.unused_settings) {
