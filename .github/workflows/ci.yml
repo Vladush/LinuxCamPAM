@@ -3,6 +3,10 @@ name: CI
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 on:
   push:
     branches: [master]
@@ -204,7 +208,7 @@ jobs:
 
   package-deb:
     name: Package (${{ matrix.distro }}/${{ matrix.arch }})
-    needs: [download-models, download-opencv-source]
+    needs: [download-models, download-opencv-source, build-clang, build-asan]
     strategy:
       fail-fast: false
       matrix:
@@ -334,7 +338,7 @@ jobs:
 
   build-arch-linux:
     name: Build Arch Linux (makepkg)
-    needs: [download-models, download-opencv-source]
+    needs: [download-models, download-opencv-source, build-clang, build-asan]
     runs-on: ubuntu-latest
     container:
       image: archlinux:base-devel@sha256:754e5935939a70ad97ee24578ecab61bd0d04575d9d6ad0a4063bda57c825d36
