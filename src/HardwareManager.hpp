@@ -32,20 +32,29 @@ private:
     std::string i2c_address;
     std::string hid_id;
     std::string previous_hid_driver;
+    std::optional<std::string> original_wakeup_;
+    bool seized_ = false;
 
     [[nodiscard]] static bool write_sysfs(const std::string& path, std::string_view value);
     [[nodiscard]] bool resolve_hid_device();
     void resolve_current_driver();
+    // The file "sensor_wakeup_<address>" in state_dir_. It holds the wakeup
+    // value from before the first seize, while the sensor is seized. After an
+    // unclean exit the value in sysfs is the "disabled" of this daemon, and
+    // the next start takes the original from this file.
+    [[nodiscard]] std::filesystem::path wakeup_state_file() const;
     std::filesystem::path sys_i2c_path_;
     std::filesystem::path sys_hid_path_;
     std::filesystem::path dev_path_;
+    std::filesystem::path state_dir_;
 
 public:
     explicit HardwareManager(
         std::string addr,
         std::filesystem::path sys_i2c_path = "/sys/bus/i2c/devices",
         std::filesystem::path sys_hid_path = "/sys/bus/hid/devices",
-        std::filesystem::path dev_path = "/dev"
+        std::filesystem::path dev_path = "/dev",
+        std::filesystem::path state_dir = "/run/linuxcampam"
     );
 
     HardwareManager(const HardwareManager&) = delete;

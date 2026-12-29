@@ -1,6 +1,7 @@
 #pragma once
 
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 class ScopedWorker {
@@ -9,8 +10,11 @@ class ScopedWorker {
 public:
     ScopedWorker() noexcept = default;
 
-    template<typename Function, typename... Args>
-    explicit ScopedWorker(Function&& f, Args&&... args)
+    template <typename Function, typename... Args,
+              std::enable_if_t<!std::is_same_v<std::decay_t<Function>,
+                                               ScopedWorker>,
+                               int> = 0>
+    explicit ScopedWorker(Function &&f, Args &&...args)
         : thread_(std::forward<Function>(f), std::forward<Args>(args)...) {}
 
     ~ScopedWorker() {
@@ -24,7 +28,8 @@ public:
 
     ScopedWorker(ScopedWorker&& other) noexcept : thread_(std::exchange(other.thread_, {})) {}
 
-    ScopedWorker& operator=(ScopedWorker&& other) noexcept {
+    // NOLINTNEXTLINE(cppcoreguidelines-noexcept-move-operations,performance-noexcept-move-constructor)
+    ScopedWorker& operator=(ScopedWorker&& other) {
         if (this != &other) {
             if (thread_.joinable()) {
                 thread_.join();

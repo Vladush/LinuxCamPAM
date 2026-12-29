@@ -2,7 +2,7 @@ post_install() {
     echo "======================================================================"
     echo " LinuxCamPAM installed successfully!"
     echo " "
-    echo " 1. Configure your cameras:"
+    echo " 1. Run the camera setup:"
     echo "    sudo linuxcampam-setup-config"
     echo " "
     echo " 2. Enable and start the background daemon:"
@@ -22,9 +22,42 @@ post_install() {
     echo "======================================================================"
 }
 
+post_remove() {
+    echo "LinuxCamPAM was removed. These directories are kept and can hold"
+    echo "biometric data:"
+    echo "  /etc/linuxcampam/users   face data of enrolled users"
+    echo "  /var/log/linuxcampam     face images, if saving images was on"
+    echo "Delete them as root if you do not need them any more."
+}
+
 post_upgrade() {
     if [ -d /run/systemd/system ]; then
         echo "Restarting LinuxCamPAM if it is running..."
         systemctl try-restart linuxcampam.service || true
+    fi
+
+    # Ask the new daemon whether it and the PAM module accept the installed
+    # config. If not, the service does not start, or logins quietly fall back
+    # to the password. Exit status 1 is the answer "refused".
+    local check_status=0
+    local check_output=""
+    if [ -x /usr/bin/linuxcampamd ]; then
+        check_output=$(timeout 20 /usr/bin/linuxcampamd --check-config \
+            /etc/linuxcampam/config.ini 2>&1) || check_status=$?
+    fi
+    if [ "$check_status" -eq 1 ]; then
+        echo "======================================================================"
+        echo " WARNING: this version of LinuxCamPAM refuses"
+        echo " /etc/linuxcampam/config.ini:"
+        printf '%s\n' "$check_output"
+        echo " Face authentication is off until the file is corrected. Logins"
+        echo " fall back to the password."
+        echo " The 'Breaking' entries of the changelog list the settings that are"
+        echo " checked more strictly now. After the correction run:"
+        echo "   sudo systemctl restart linuxcampam"
+        echo "======================================================================"
+    elif [ "$check_status" -eq 0 ]; then
+        # Accepted, but with something that the administrator should know.
+        printf '%s\n' "$check_output" | grep '^Warning:' || true
     fi
 }

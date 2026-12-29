@@ -111,6 +111,27 @@ TEST(CameraDetectionTest, DetectMixedDevices) {
   EXPECT_EQ(cameras[1].second, "rgb");
 }
 
+TEST(CameraDetectionTest, DescribeCamerasListsTypeAndDeviceInTheOrderOfTheSearch) {
+  MockCameraBackend mock;
+  // Given out of order: the search sorts the devices.
+  mock.paths = {"/dev/video4", "/dev/video2", "/dev/video0", "/dev/video1"};
+  mock.is_video["/dev/video0"] = true;
+  mock.formats["/dev/video0"] = {V4L2_PIX_FMT_MJPEG};
+  // A node that is not for capture, as the metadata node of a camera.
+  mock.is_video["/dev/video1"] = false;
+  mock.is_video["/dev/video2"] = true;
+  mock.formats["/dev/video2"] = {V4L2_PIX_FMT_GREY};
+  mock.is_video["/dev/video4"] = true;
+  mock.formats["/dev/video4"] = {0}; // Unknown format
+
+  EXPECT_EQ(describeCameras(mock),
+            "rgb /dev/video0\nir /dev/video2\ngeneric /dev/video4\n");
+
+  // No camera: no line.
+  MockCameraBackend empty;
+  EXPECT_EQ(describeCameras(empty), "");
+}
+
 // --- poll_remaining_ms ---
 // Verify timeout shrinking for the IR poll loop. Prevents infinite blocking.
 

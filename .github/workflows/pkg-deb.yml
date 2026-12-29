@@ -15,6 +15,14 @@ on:
       platform:
         required: true
         type: string
+      build_platform:
+        required: false
+        type: string
+        default: ""
+      cross_arch:
+        required: false
+        type: string
+        default: ""
       runner:
         required: true
         type: string
@@ -42,11 +50,11 @@ jobs:
     name: Build & Test (${{ inputs.distro }}/${{ inputs.arch }})
     runs-on: ${{ inputs.runner }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up QEMU
         if: inputs.use_qemu
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
         with:
           platforms: ${{ inputs.platform }}
           cache-image: false
@@ -54,27 +62,27 @@ jobs:
 
       - name: Set up QEMU (Retry)
         if: inputs.use_qemu && failure()
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
         with:
           platforms: ${{ inputs.platform }}
           cache-image: false
 
       - name: Retrieve models
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ai-models
           path: models
 
       - name: Cache OpenCV Static
         id: cache-opencv
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: opencv_static
           key: deb-${{ inputs.distro }}-${{ inputs.arch }}-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Retrieve OpenCV source
         if: steps.cache-opencv.outputs.cache-hit != 'true'
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: opencv-source
           path: ${{ runner.temp }}/opencv-source
@@ -91,14 +99,16 @@ jobs:
           MAKE_JOBS: ${{ inputs.make_jobs }}
           VALIDATE_CPACK: ${{ inputs.validate_cpack && '1' || '0' }}
           BUILD_IMAGE: ${{ inputs.build_image }}
-          PLATFORM: ${{ inputs.platform }}
+          BUILD_PLATFORM: ${{ inputs.build_platform || inputs.platform }}
+          CROSS_ARCH: ${{ inputs.cross_arch }}
         run: |
           docker_args=(
             run --rm
-            --platform "$PLATFORM"
+            --platform "$BUILD_PLATFORM"
             -v "$GITHUB_WORKSPACE:/src"
             -e "DISTRO=$DISTRO"
             -e "MAKE_JOBS=$MAKE_JOBS"
+            -e "CROSS_ARCH=$CROSS_ARCH"
             -e "VALIDATE_CPACK=$VALIDATE_CPACK"
           )
           if [ -d "${{ runner.temp }}/opencv-source/opencv-4.12.0" ]; then
@@ -111,8 +121,17 @@ jobs:
           TEST_IMAGES: ${{ inputs.test_images }}
           PLATFORM: ${{ inputs.platform }}
           BUILD_IMAGE: ${{ inputs.build_image }}
+          BUILD_PLATFORM: ${{ inputs.build_platform || inputs.platform }}
           VALIDATE_CPACK: ${{ inputs.validate_cpack && '1' || '0' }}
         run: |
+          if [ "$BUILD_PLATFORM" != "$PLATFORM" ]; then
+            # Classic Docker image store cannot hold two platforms under one
+            # manifest-list digest; drop the host-arch build image first.
+            build_img_id="$(docker image inspect --format '{{.Id}}' "$BUILD_IMAGE" 2>/dev/null || true)"
+            if [ -n "$build_img_id" ]; then
+              docker image rm -f "$build_img_id"
+            fi
+          fi
           for img in $TEST_IMAGES; do
             echo "=== Testing on $img ($PLATFORM) ==="
             DEBIAN_TEST_IMAGE="$img" DEBIAN_TEST_PLATFORM="$PLATFORM" \
@@ -125,7 +144,7 @@ jobs:
           fi
 
       - name: Upload package artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: linuxcampam-pkg-${{ inputs.distro }}-${{ inputs.arch }}
           path: dist/linuxcampam_*.deb

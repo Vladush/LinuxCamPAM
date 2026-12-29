@@ -11,80 +11,86 @@ on:
 
 jobs:
   warm-caches:
-    name: Warm OpenCV & ccache Entries
+    name: Warm OpenCV Caches
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # The version of a cache entry includes its path strings. Each restore
+      # uses the path of the job that saves the entry, or it never finds one.
       - name: Warm OpenCV source archive
         id: opencv-source
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/warm/opencv-source
+          path: opencv-source/opencv-4.12.0.zip
           key: opencv-source-4.12.0-fa3faf7581f1fa943c9e670cf57dd6ba1c5b4178f363a188a2c8bff1eb28b7e4
 
       - name: Warm Ubuntu amd64 OpenCV
         id: ubuntu-amd64
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/warm/ubuntu-amd64
+          path: opencv_static
           key: deb-ubuntu-amd64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Warm Ubuntu arm64 OpenCV
         id: ubuntu-arm64
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/warm/ubuntu-arm64
+          path: opencv_static
           key: deb-ubuntu-arm64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Warm Debian amd64 OpenCV
         id: debian-amd64
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/warm/debian-amd64
+          path: opencv_static
           key: deb-debian-amd64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Warm Debian arm64 OpenCV
         id: debian-arm64
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/warm/debian-arm64
+          path: opencv_static
           key: deb-debian-arm64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Warm Debian i386 OpenCV
         id: debian-i386
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/warm/debian-i386
+          path: opencv_static
           key: deb-debian-i386-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Warm Debian riscv64 OpenCV
         id: debian-riscv64
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/warm/debian-riscv64
+          path: opencv_static
           key: deb-debian-riscv64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
       - name: Warm Clang amd64 OpenCV
         id: clang-amd64
-        uses: actions/cache/restore@v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/warm/clang-amd64
+          path: opencv_static
           key: clang-amd64-opencv-4.12.0-portable-${{ hashFiles('scripts/build_opencv.sh') }}
 
-      - name: Warm Arch x86_64 ccache
-        id: arch-ccache
-        uses: actions/cache/restore@v5
+      - name: Warm ASan OpenCV
+        id: asan
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ${{ runner.temp }}/warm/arch-ccache
-          key: arch-x86_64-ccache-${{ hashFiles('scripts/build_opencv.sh', 'arch/PKGBUILD') }}-
-          restore-keys: |
-            arch-x86_64-ccache-${{ hashFiles('scripts/build_opencv.sh', 'arch/PKGBUILD') }}-
-            arch-x86_64-ccache-
+          path: opencv_static
+          key: ${{ runner.os }}-${{ runner.arch }}-opencv-4.12.0-static-asan-${{ hashFiles('scripts/build_opencv.sh') }}
+
+      - name: Warm Arch x86_64 OpenCV
+        id: arch-opencv
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: opencv_static
+          key: arch-x86_64-opencv-4.12.0-${{ hashFiles('scripts/build_opencv.sh', 'arch/PKGBUILD') }}
 
       - name: Report cache status and clean up
         run: |
-          rm -rf "${{ runner.temp }}/warm"
+          rm -rf opencv-source opencv_static
           echo "opencv-source:  ${{ steps.opencv-source.outputs.cache-matched-key || 'MISS' }}"
           echo "ubuntu-amd64:   ${{ steps.ubuntu-amd64.outputs.cache-matched-key || 'MISS' }}"
           echo "ubuntu-arm64:   ${{ steps.ubuntu-arm64.outputs.cache-matched-key || 'MISS' }}"
@@ -93,4 +99,21 @@ jobs:
           echo "debian-i386:    ${{ steps.debian-i386.outputs.cache-matched-key || 'MISS' }}"
           echo "debian-riscv64: ${{ steps.debian-riscv64.outputs.cache-matched-key || 'MISS' }}"
           echo "clang-amd64:    ${{ steps.clang-amd64.outputs.cache-matched-key || 'MISS' }}"
-          echo "arch-ccache:    ${{ steps.arch-ccache.outputs.cache-matched-key || 'MISS' }}"
+          echo "arch-opencv:    ${{ steps.arch-opencv.outputs.cache-matched-key || 'MISS' }}"
+          echo "asan:           ${{ steps.asan.outputs.cache-matched-key || 'MISS' }}"
+
+      - name: Fail on a cache miss
+        if: >-
+          steps.opencv-source.outputs.cache-matched-key == '' ||
+          steps.ubuntu-amd64.outputs.cache-matched-key == '' ||
+          steps.ubuntu-arm64.outputs.cache-matched-key == '' ||
+          steps.debian-amd64.outputs.cache-matched-key == '' ||
+          steps.debian-arm64.outputs.cache-matched-key == '' ||
+          steps.debian-i386.outputs.cache-matched-key == '' ||
+          steps.debian-riscv64.outputs.cache-matched-key == '' ||
+          steps.clang-amd64.outputs.cache-matched-key == '' ||
+          steps.asan.outputs.cache-matched-key == '' ||
+          steps.arch-opencv.outputs.cache-matched-key == ''
+        run: |
+          echo "::error::At least one cache entry was not restored. The report step lists them."
+          exit 1

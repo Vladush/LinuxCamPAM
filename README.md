@@ -64,6 +64,8 @@ sudo apt install ./linuxcampam_*.deb
 
 That's it! `apt` handles all dependencies for you.
 
+To upgrade, run the same command with the newer file. An upgrade keeps your choices. A module that you unticked in `pam-auth-update` stays off. A disabled or stopped service is not started. A `config.ini` that you locked is locked again.
+
 ### Option B: Build from Source (Quickest System Build)
 
 This installer targets Kubuntu, Ubuntu, and Debian. For Arch Linux, use the [makepkg self-build instructions](#arch-linux-build-community-add-on) below.
@@ -75,7 +77,7 @@ This installer targets Kubuntu, Ubuntu, and Debian. For Arch Linux, use the [mak
    ```
 
 2. **Compile Dependencies (Static OpenCV)**:
-   This takes ~15-20 minutes but ensures a stable, portable build.
+   This takes ~15-20 minutes but ensures a stable, portable build. The libraries are built with the stack protector and `_FORTIFY_SOURCE`. Run the script again if your `opencv_static` directory was built before this was added.
 
    ```bash
    ./scripts/build_opencv.sh
@@ -90,8 +92,12 @@ This installer targets Kubuntu, Ubuntu, and Debian. For Arch Linux, use the [mak
 This compiles the code and installs binaries to `/usr/local/bin`. It also:
 
 - **Backs up** your existing PAM configuration.
-- **Auto-configures** your cameras.
-- **Enables** the module automatically.
+- **Checks** your cameras.
+- **Enables** the module automatically, as the last step.
+
+If the camera setup fails, for example without a camera, the installer prints a warning and installs the rest. Run `sudo ./scripts/setup_config.sh` later.
+
+On Debian and Ubuntu you can also use `make install`, after `make deps` and `make models`. It installs under `/usr`, where PAM looks for its modules. `make uninstall` removes the files of `make install` and of `./scripts/install.sh`, under `/usr` and `/usr/local`, with the models and `/var/log/linuxcampam`. It keeps `/etc/linuxcampam` unless you add `CONFIRM_PURGE=1`. Remove a package install with `apt remove linuxcampam` instead.
 
 > [!NOTE]
 > **Silent Installation:** This script is designed to be fully automated and **non-interactive**. It will not ask for confirmation before backing up files or enabling the module.
@@ -120,7 +126,7 @@ Then install the generated package:
 sudo apt install ./linuxcampam_*.deb
 ```
 
-The package installation will automatically backup your PAM config, configure the cameras, and enable the module.
+Each installation and upgrade saves a copy of your PAM files to `/var/backups/linuxcampam`; it replaces the copy before it. The first installation also runs the camera setup and enables the module.
 
 ### Build Options (CMake)
 
@@ -128,6 +134,7 @@ When building from source, you can customize the compilation by passing variable
 
 | CMake Option | Default | Description |
 | :--- | :--- | :--- |
+| `-DINSTALL_GIT_HOOKS=ON` | `OFF` | For developers. Installs the pre-push hook into your checkout, see [CONTRIBUTING](CONTRIBUTING.md#git-pre-push-hook). |
 | `-DDISABLE_WELCOME_MESSAGE=ON` | `OFF` | Completely strips the welcome message logic from the compiled PAM module and executable. This provides maximum stealth and security, ignoring any INI or PAM arguments. |
 
 > [!TIP]
@@ -152,7 +159,7 @@ Run `makepkg` as your normal user; it requests elevated privileges to install de
 **Post-Installation (Arch Linux):**
 The package leaves initial service activation and PAM configuration to you. Complete these steps in order:
 
-1. **Configure your cameras:**
+1. **Run the camera setup:**
 
    ```bash
    sudo linuxcampam-setup-config
@@ -250,11 +257,11 @@ The project is C++17 compliant. While strictly verified on **Ubuntu 24.04**, the
 
 ## Configuration
 
-The configuration file is at `/etc/linuxcampam/config.ini`.
+The configuration file is at `/etc/linuxcampam/config.ini`. It must have mode `0644`, because screen lockers read it as your user.
 
 > **Need help choosing a config?** Check the [Configuration Decision Tree](docs/USER_FLOWS.md#2-configuration-helper-which-setup-is-right-for-me).
 
-The Debian/Ubuntu installer runs a smart detection script (`linuxcampam-setup-config`) to auto-configure your cameras. Arch users run it during the manual setup above. You can re-run it at any time, then restart the daemon to load the new settings:
+The Debian/Ubuntu installer runs a smart detection script (`linuxcampam-setup-config`) to check your cameras. Arch users run it during the manual setup above. As long as `config.ini` names no camera, it saves the cameras that have a udev name as preferred cameras (`preferred_camera_ir`, `preferred_camera_rgb`). The daemon still finds the cameras itself at each start and checks them; it takes a preferred camera first when it finds several of a type. If the file already names cameras, the script saves no preference; it only updates `camera_path_*` lines under `[Hardware]`. You can re-run it at any time, then restart the daemon to load the new settings:
 
 ```bash
 sudo linuxcampam-setup-config
@@ -263,7 +270,7 @@ sudo systemctl restart linuxcampam
 
 *(Note: To lock the configuration non-interactively in automated deployments, append the `--lock` flag).*
 
-> **IR Camera Note:** If your IR camera implies it's working but doesn't light up, you likely need to configure the emitter. This project relies on the excellent **[linux-enable-ir-emitter](https://github.com/EmixamPP/linux-enable-ir-emitter)** tool for this. Run `scripts/install_ir_emitter.sh` to install it (it will use a patched version from <https://github.com/Vladush/linux-enable-ir-emitter> by default). That script needs `apt-get`. On Arch Linux, install `linux-enable-ir-emitter` from the AUR and set `ir_emitter_path` under `[Paths]` in `/etc/linuxcampam/config.ini` to `/usr/bin/linux-enable-ir-emitter`.
+> **IR Camera Note:** If your IR camera implies it's working but doesn't light up, you likely need to configure the emitter. This project relies on the excellent **[linux-enable-ir-emitter](https://github.com/EmixamPP/linux-enable-ir-emitter)** tool for this. `sudo linuxcampam-setup-config` offers to install it. You can also run the installer yourself: `sudo bash /usr/share/linuxcampam/install_ir_emitter.sh` after a package install, or `sudo ./scripts/install_ir_emitter.sh` in a source checkout. It builds the upstream release 6.1.2 from a pinned commit, in a directory below `/root` that it removes at the end (`LINUXCAMPAM_BUILD_PARENT` names another place that only root can write to). That script needs `apt-get`. On Arch Linux, install `linux-enable-ir-emitter` from the AUR and set `ir_emitter_path` under `[Paths]` in `/etc/linuxcampam/config.ini` to `/usr/bin/linux-enable-ir-emitter`.
 
 For advanced policies (e.g., Mandatory IR + Optional RGB), see the [Configuration Guide](docs/CONFIGURATION.md).
 
@@ -307,8 +314,8 @@ Shows the version of both the CLI client and the running daemon service.
 ```bash
 linuxcampam version
 # Output:
-# Client Version: 0.9.7.5+ga8f02f6
-# Daemon Version: 0.9.7.5+ga8f02f6
+# Client Version: 0.10.1+ga8f02f6
+# Daemon Version: 0.10.1+ga8f02f6
 ```
 
 ## Debugging

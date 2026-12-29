@@ -13,7 +13,9 @@ case "$mode" in
         # An empty directory prevents inspecting an old package by accident.
         cpack --config "$build/CPackConfig.cmake" -G DEB -B "$temp/packages"
         packages=("$temp"/packages/*.deb)
-        [ "${#packages[@]}" -eq 1 ] && [ -f "${packages[0]}" ]
+        # Two commands: `set -e` ignores a failure on the left side of `&&`.
+        [ "${#packages[@]}" -eq 1 ]
+        [ -f "${packages[0]}" ]
         package=${packages[0]}
         dpkg-deb -e "$package" "$temp/control"
         [ "$(grep -cx '/etc/linuxcampam/config.ini' "$temp/control/conffiles")" -eq 1 ]

@@ -1,7 +1,9 @@
 #include "common/ipc_protocol.hpp"
 #include "service/deadline_worker.hpp"
+#include "json.hpp"
 #include <fstream>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <csignal>
 
@@ -23,6 +25,25 @@ int main() {
         for (;;) pause();
       }
       for (;;) pause();
+    }
+    if (request.rfind('{', 0) == 0) {
+      // A request in JSON, as the supervisor sends it. The test puts the
+      // reply that it wants in place of the user name.
+      const auto data = nlohmann::json::parse(request);
+      const auto answer = data.at("user").get<std::string>();
+      if (!linuxcampam::protocol::send_message(DeadlineWorker::CHANNEL_FD, answer, 2000)) return 0;
+      continue;
+    }
+    if (request.rfind("fd ", 0) == 0) {
+      // Says what a descriptor number is in this process, so that a test can
+      // see whether a pipe of the supervisor reached the worker.
+      struct stat st {};
+      const char *kind = "closed";
+      if (fstat(std::stoi(request.substr(3)), &st) == 0) {
+        kind = S_ISFIFO(st.st_mode) ? "pipe" : S_ISSOCK(st.st_mode) ? "socket" : "other";
+      }
+      if (!linuxcampam::protocol::send_message(DeadlineWorker::CHANNEL_FD, kind, 2000)) return 0;
+      continue;
     }
     if (!linuxcampam::protocol::send_message(DeadlineWorker::CHANNEL_FD, std::to_string(getpid()), 2000)) return 0;
   }
