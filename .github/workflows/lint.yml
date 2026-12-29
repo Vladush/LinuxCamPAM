@@ -9,22 +9,37 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     name: Lint & Analysis
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y cppcheck pandoc
+          sudo apt-get install -y cppcheck pandoc clang-tidy clang-format \
+            cmake libopencv-dev libpam0g-dev nlohmann-json3-dev \
+            libgtest-dev libgmock-dev libudev-dev libhidapi-dev pkg-config
           sudo npm install -g markdownlint-cli
+
+      - name: Configure for clang-tidy
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Debug
+
+      - name: Run clang-tidy
+        # Scope to production sources; the test suite has pre-existing
+        # guideline warnings that are tracked separately.
+        run: |
+          git ls-files -z 'src/*.cpp' 'src/**/*.cpp' | xargs -0 -P "$(nproc)" -n 1 clang-tidy -p build
 
       - name: Run Cppcheck (Static Analysis)
         # Enable all checks except detailed information. Suppress missingInclude checks for system includes.
-        run: cppcheck --enable=warning,performance,portability,style --error-exitcode=1 --force --suppress=missingIncludeSystem --suppress=unusedFunction --suppress=knownConditionTrueFalse --suppress="*:include/json.hpp" -DPAM_IT_DIR=\"/tmp\" -DLINUXCAMPAM_TEST_PAM_DIR=\"/tmp\" -DLINUXCAMPAM_TEST_SOCKET_PATH=\"/tmp/sock\" -DLINUXCAMPAM_VERSION=\"1.0\" -DDEADLINE_WORKER_FIXTURE=\"/tmp/worker\" -DLINUXCAMPAMD_EXECUTABLE=\"/tmp/daemon\" -I include src tests
+        run: cppcheck -j"$(nproc)" --enable=warning,performance,portability,style --error-exitcode=1 --inline-suppr --force --suppress=missingIncludeSystem --suppress=unusedFunction --suppress=knownConditionTrueFalse --suppress="*:include/json.hpp" -DPAM_IT_DIR=\"/tmp\" -DLINUXCAMPAM_TEST_PAM_DIR=\"/tmp\" -DLINUXCAMPAM_TEST_SOCKET_PATH=\"/tmp/sock\" -DLINUXCAMPAM_VERSION=\"1.0\" -DDEADLINE_WORKER_FIXTURE=\"/tmp/worker\" -DLINUXCAMPAMD_EXECUTABLE=\"/tmp/daemon\" -I include src tests
 
       - name: Run Markdown Lint
         # Check all markdown files in root and docs/

@@ -240,6 +240,26 @@ exit "$code"
         ):
             self.assertIn(expected, args)
 
+    def configure_args(self, env):
+        src = self.root / "opencv-src"
+        src.mkdir()
+        (src / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.16)\n")
+        result = self.run_script({"OPENCV_SOURCE_DIR": str(src), **env})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return self.cmake_log.read_text().splitlines()
+
+    def test_static_libraries_are_hardened(self):
+        # dh and makepkg export their own flags to the test run.
+        args = self.configure_args({"CFLAGS": "", "CXXFLAGS": ""})
+        flags = " -fstack-protector-strong -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2"
+        self.assertIn(f"CMAKE_C_FLAGS={flags}", args)
+        self.assertIn(f"CMAKE_CXX_FLAGS={flags}", args)
+
+    def test_keeps_the_flags_and_the_fortify_level_of_the_caller(self):
+        args = self.configure_args({"CFLAGS": "-O2 -Wp,-D_FORTIFY_SOURCE=3", "CXXFLAGS": "-O2"})
+        self.assertIn("CMAKE_C_FLAGS=-O2 -Wp,-D_FORTIFY_SOURCE=3 -fstack-protector-strong", args)
+        self.assertIn("CMAKE_CXX_FLAGS=-O2 -fstack-protector-strong", args)
+
 
 if __name__ == "__main__":
     unittest.main()

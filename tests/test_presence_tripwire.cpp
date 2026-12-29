@@ -4,6 +4,8 @@
 #include <chrono>
 #include <future>
 #include <mutex>
+#include <stdexcept>
+#include <vector>
 #include <gtest/gtest.h>
 
 // --- Mocks ---
@@ -164,5 +166,27 @@ TEST_F(PresenceTripwireTest, ReadErrorRevokesPreviouslyReportedPresence) {
   }));
   ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
   tripwire.stop();
+  EXPECT_EQ(reports, (std::vector<bool>{true, false}));
+}
+
+TEST_F(PresenceTripwireTest, ThrowingCallbackRevokesPresenceBeforeTheThreadStops) {
+  ParsingFactory factory;
+  auto ops = makePassthroughOps();
+  // One packet, then nothing: only the tripwire itself can revoke.
+  int reads = 0;
+  ops.read_timeout = [&](hid_device*, uint8_t*, size_t, int) { return reads++ == 0 ? 1 : 0; };
+  std::promise<void> revoked;
+  auto future = revoked.get_future();
+  std::vector<bool> reports;
+  PresenceTripwire tripwire(factory, std::move(ops));
+  ASSERT_TRUE(tripwire.start("/dev/fake", HardwareId("ValidId"), [&](bool present, int) {
+    reports.push_back(present);
+    if (present) throw std::runtime_error("callback failed");
+    revoked.set_value();
+  }));
+  ASSERT_EQ(future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  tripwire.stop();
+  // "Present" was reported and the callback threw; the daemon must not be
+  // left with it.
   EXPECT_EQ(reports, (std::vector<bool>{true, false}));
 }

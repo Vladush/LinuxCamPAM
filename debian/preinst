@@ -4,7 +4,79 @@ set -e
 case "$1" in
     install|upgrade)
         TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-        
+        STATE_DIR=/var/lib/linuxcampam
+        CONFIG=/etc/linuxcampam/config.ini
+        mkdir -p "$STATE_DIR"
+        # A mark of an earlier run would name a unit of an older version.
+        rm -f "$STATE_DIR/unit-backup"
+
+        # "install" with an old version: the package was removed and its config
+        # files stayed. postinst turns PAM and the service on again.
+        if [ "$1" = "install" ] && [ -n "$2" ]; then
+            : > "$STATE_DIR/reinstall"
+        fi
+
+        # dpkg cannot replace an immutable conffile. Clear the flag that
+        # linuxcampam-setup-config offers to set. postinst sets it again.
+        if [ -f "$CONFIG" ] && command -v lsattr >/dev/null 2>&1 &&
+           lsattr "$CONFIG" 2>/dev/null | cut -c 5 | grep -q i; then
+            echo preinst > "$STATE_DIR/config-immutable"
+            if ! chattr -i "$CONFIG"; then
+                # The file is still locked, so nothing has to lock it again.
+                rm -f "$STATE_DIR/config-immutable"
+                echo "Cannot clear the immutable flag of $CONFIG." >&2
+                echo "Run 'chattr -i $CONFIG' and try again." >&2
+                exit 1
+            fi
+        fi
+
+        # The static unit of older versions. $1 is what stands before the
+        # names of the programs.
+        static_unit() {
+            cat <<EOF
+[Unit]
+Description=LinuxCamPAM Facial Authentication Service
+After=network.target
+
+[Service]
+ExecStartPre=-${1}linux-enable-ir-emitter run
+ExecStart=${1}detect_opencl.sh ${1}linuxcampamd
+Restart=always
+User=root
+Group=root
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        }
+
+        # True when $1 is a unit that LinuxCamPAM wrote, not one of the
+        # administrator.
+        written_by_linuxcampam() {
+            # The mark that scripts/install.sh writes.
+            grep -q '^# Installed by LinuxCamPAM scripts/install\.sh' "$1" && return 0
+            # It starts a daemon in /usr/local/bin, which is moved aside below,
+            # so it cannot start after this install.
+            grep -Eq '^ExecStart=.*/usr/local/bin/linuxcampamd([[:space:]]|$)' "$1" && return 0
+            content=$(cat "$1")
+            # An unchanged copy of the unit of the installed package.
+            for packaged in /usr/lib/systemd/system/linuxcampam.service \
+                            /lib/systemd/system/linuxcampam.service; do
+                if [ -f "$packaged" ] && [ "$content" = "$(cat "$packaged")" ]; then
+                    return 0
+                fi
+            done
+            # An unchanged static unit that older versions of install.sh and of
+            # the package used.
+            for prefix in /usr/bin/ '/usr/bin/env '; do
+                if [ "$content" = "$(static_unit "$prefix")" ]; then
+                    return 0
+                fi
+            done
+            return 1
+        }
+
+
         archive_conflict() {
             FILE="$1"
             if [ -f "$FILE" ]; then
@@ -23,9 +95,26 @@ case "$1" in
         # Check for check_opencl.sh if it was installed there manually
         archive_conflict "/usr/local/bin/detect_opencl.sh"
         
-        # Check for manual service overrides
-        # /etc/systemd/system takes precedence over /lib/systemd/system (where package installs)
-        archive_conflict "/etc/systemd/system/linuxcampam.service"
+        # /etc/systemd/system takes precedence over the unit of this package.
+        # Only a unit that LinuxCamPAM wrote is moved aside: the same path holds
+        # an administrator's own unit ("systemctl edit --full").
+        UNIT=/etc/systemd/system/linuxcampam.service
+        if [ -f "$UNIT" ]; then
+            if written_by_linuxcampam "$UNIT"; then
+                # The links that enable the service point to this file.
+                # postinst makes them again.
+                if [ -d /run/systemd/system ] &&
+                   systemctl is-enabled --quiet linuxcampam.service; then
+                    : > "$STATE_DIR/unit-moved"
+                fi
+                # postrm puts the unit back when this install is aborted.
+                echo "$UNIT.bak_$TIMESTAMP" > "$STATE_DIR/unit-backup"
+                archive_conflict "$UNIT"
+            else
+                echo "Keeping $UNIT. It replaces the unit of this package."
+                echo "If you did not write it, move it away and run 'systemctl daemon-reload'."
+            fi
+        fi
         
         # Check for manually installed PAM module
         archive_conflict "/usr/local/lib/security/pam_linuxcampam.so"

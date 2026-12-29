@@ -81,6 +81,7 @@ C4Component
   Container_Boundary(daemon, "linuxcampamd") {
     Component(main, "Main / Entrypoint", "src/service/main.cpp", "Signal handling, daemon lifecycle, and setup.")
     Component(ipc_server, "IPC Server", "src/common/ipc_protocol.hpp", "Listens on UNIX socket, parses incoming commands.")
+    Component(request_handler, "Request Handler", "src/service/request_handler.cpp", "Rate limit, permission checks, and command dispatch.")
     Component(auth_engine, "Auth Engine", "src/service/auth_engine.cpp", "Orchestrates face detection, alignment, recognition, and matching logic.")
     Component(camera_mgr, "Camera Manager", "src/service/camera.cpp", "Interfaces with V4L2 to control hardware, read frames, and manage exposure.")
     Component(config_mgr, "Config Manager", "src/service/config.cpp", "Parses and provides configuration state.")
@@ -94,7 +95,8 @@ C4Component
   Rel(main, ipc_server, "Initializes")
   Rel(main, hardware_mgr, "Initializes sensor")
   Rel(main, tripwire, "Starts presence polling")
-  Rel(ipc_server, auth_engine, "Dispatches tasks to")
+  Rel(ipc_server, request_handler, "Passes requests to")
+  Rel(request_handler, auth_engine, "Dispatches tasks to")
   
   Rel(auth_engine, camera_mgr, "Requests frames")
   Rel(auth_engine, config_mgr, "Reads policy")
@@ -189,7 +191,7 @@ LinuxCamPAM relies heavily on Linux filesystem and process boundaries for securi
 
 * **Process Isolation**: The PAM module runs in the user-space context of the calling application (e.g., `sudo`). It possesses zero biometric processing capabilities and relies entirely on the IPC socket.
 * **Root Daemon**: `linuxcampamd` runs as root. This is strictly required to read from `/dev/video*` and write to the restricted root-owned JSON databases (`0700` and `0600`). A future architectural enhancement plans to isolate this via a dedicated `linuxcampam` service user.
-* **IPC Socket**: Located at `/run/linuxcampam/socket` with `0666` permissions. While world-writable, the daemon meticulously sanitizes input strings (usernames) and enforces `SO_PEERCRED` checks. `ADD_USER`, `SET_LABEL`, `TRAIN_USER`, and `TRAIN_NEW` require the caller to be `root`, because they create or change a face credential; `SET_LOG_LEVEL` is also root-only. Other per-user operations (`AUTH_REQUEST`, `TEST_AUTH`, `LIST_EMBEDDINGS`, `REMOVE_EMBEDDING`) require the caller to be `root` or match the target user's UID. The socket returns rich text responses (`AUTH_SUCCESS`, `AUTH_FAIL`, `ENROLL_SUCCESS`, etc.) and config data, while ensuring no raw biometric data is ever transmitted over the socket.
+* **IPC Socket**: Located at `/run/linuxcampam/socket` with `0666` permissions. While world-writable, the daemon meticulously sanitizes input strings (usernames) and enforces `SO_PEERCRED` checks. `ADD_USER`, `SET_LABEL`, `TRAIN_USER`, and `TRAIN_NEW` require the caller to be `root`, because they create or change a face credential; `DISCARD_PENDING`, which drops a capture that has no label yet, requires `root` too; `SET_LOG_LEVEL` is also root-only. Other per-user operations (`AUTH_REQUEST`, `TEST_AUTH`, `LIST_EMBEDDINGS`, `REMOVE_EMBEDDING`) require the caller to be `root` or match the target user's UID. The socket returns rich text responses (`AUTH_SUCCESS`, `AUTH_FAIL`, `ENROLL_SUCCESS`, etc.) and config data, while ensuring no raw biometric data is ever transmitted over the socket.
 
 ---
 

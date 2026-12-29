@@ -5,8 +5,8 @@
 #include <optional>
 
 struct SensorState {
-    int confidence_cm;
-    bool human_present;
+    int confidence_cm = 0;
+    bool human_present = false;
 };
 
 class SensorParser {
